@@ -19,7 +19,7 @@ reset, resumes on the same branch).
 
    | File | Source |
    |---|---|
-   | `package.json` | `templates/package.json` — pins this harness by tag |
+   | `package.json` | `templates/package.json` — pins this harness by tag over `git+https` (the loop machine's git credentials must read this private repo) |
    | `config.json` | `templates/config.json` — see Config |
    | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
    | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |

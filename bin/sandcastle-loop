@@ -3,7 +3,15 @@
 # Run from the repo root: ./.sandcastle/node_modules/.bin/sandcastle-loop <start|stop|watch|status|check>
 set -euo pipefail
 
-HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# npm installs this file as a symlink in node_modules/.bin; resolve it to the
+# package directory (readlink -f is not on every macOS).
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+HARNESS_DIR="$(cd "$(dirname "$SOURCE")/.." && pwd)"
 
 # nvm is not on PATH in non-interactive shells (ssh, tmux): pick the newest
 # installed node, otherwise tsx fails.

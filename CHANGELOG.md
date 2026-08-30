@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- `sandcastle-loop` resolves its own symlink in `node_modules/.bin`, so the package's `tsx` is found.
+- Template pins the harness over `git+https`, not ssh.
+
 ## 0.1.0
 
 Initial extraction from `honzapav/portuni/.sandcastle` (state of 2026-08-30).
