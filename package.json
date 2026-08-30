@@ -1,0 +1,36 @@
+{
+  "name": "@honzapav/sandcastle-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Config-driven RALPH loop on top of @ai-hero/sandcastle: launcher, supervisor, prompt core. One copy for every repo, per-repo behaviour in .sandcastle/config.json.",
+  "repository": "github:honzapav/sandcastle-harness",
+  "bin": {
+    "sandcastle-loop": "bin/sandcastle-loop"
+  },
+  "files": [
+    "bin",
+    "src",
+    "prompt",
+    "templates",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test src/*.test.mts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ai-hero/sandcastle": "^0.12.0",
+    "tsx": "^4.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}

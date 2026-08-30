@@ -1,0 +1,25 @@
+{
+  "project": "myrepo",
+  "image": "sandcastle:myrepo",
+  "keychain": {
+    "claudeToken": "sandcastle.claude-code.oauth-token",
+    "githubToken": "sandcastle.myrepo.github-pat"
+  },
+  "model": "claude-sonnet-5",
+  "branchPrefix": "ralph/backlog",
+  "maxIterations": 10,
+  "maxRuns": 24,
+  "idleTimeoutSeconds": 1200,
+  "sandboxSetup": ["npm ci"],
+  "sandboxEnv": {},
+  "hostPreStart": [],
+  "labels": {
+    "ready": "ready-for-agent",
+    "tracking": "ralph-tracking",
+    "humanOnly": "human-only"
+  },
+  "commitPrefix": "RALPH",
+  "promptProject": ".sandcastle/prompt.project.md",
+  "mainBranch": "main",
+  "requireMain": true
+}

@@ -1,0 +1,9 @@
+{
+  "name": "myrepo-sandcastle",
+  "private": true,
+  "type": "module",
+  "description": "Sandcastle loop for this repo. Launch from the repo root: ./.sandcastle/node_modules/.bin/sandcastle-loop start",
+  "dependencies": {
+    "@honzapav/sandcastle-harness": "github:honzapav/sandcastle-harness#v0.1.0"
+  }
+}

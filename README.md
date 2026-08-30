@@ -1,0 +1,172 @@
+# sandcastle-harness
+
+One RALPH loop for every repo. The launcher, the supervisor and the prompt
+core live here and are versioned; a repo carries only `.sandcastle/config.json`,
+its Dockerfile and a short project section for the prompt. A fix lands once
+and reaches every repo through a version bump.
+
+Built on [`@ai-hero/sandcastle`](https://github.com/mattpocock/sandcastle):
+the agent (Claude Code, subscription auth) runs in a Docker container over a
+bind-mounted git worktree, works through GitHub issues labelled
+`ready-for-agent` one per iteration, commits to a batch branch
+`ralph/backlog-YYYY-MM-DD`, pushes, opens or updates one PR per batch and
+never merges. The supervisor survives Claude usage limits (waits for the
+reset, resumes on the same branch).
+
+## Install into a repo
+
+1. Files in `<repo>/.sandcastle/`:
+
+   | File | Source |
+   |---|---|
+   | `package.json` | `templates/package.json` — pins this harness by tag |
+   | `config.json` | `templates/config.json` — see Config |
+   | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
+   | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |
+   | `README.md` | optional, repo-specific notes |
+
+   Add to the repo `.gitignore`:
+
+   ```
+   .sandcastle/logs/
+   .sandcastle/worktrees/
+   .sandcastle/node_modules/
+   .sandcastle/prompt.generated.md
+   ```
+
+2. GitHub labels: `ready-for-agent`, `ralph-tracking`, `human-only` (names
+   configurable). A `ralph-tracking` issue is optional; it orders a batch and
+   prescribes the PR title. It never limits scope: the agent works every open
+   `ready-for-agent` issue.
+
+3. Keychain entries on the machine that runs the loop (values never on disk;
+   over ssh unlock the login keychain in the same `ssh -t` command):
+
+   ```bash
+   ssh -t <host> 'security unlock-keychain ~/Library/Keychains/login.keychain-db && \
+     security add-generic-password -U -s sandcastle.claude-code.oauth-token -a "$USER" -w && \
+     security add-generic-password -U -s sandcastle.<project>.github-pat -a "$USER" -w'
+   ```
+
+   Claude token: `claude setup-token` under the account the loop should bill.
+   GitHub: a fine-grained PAT with the repo selected under *Only select
+   repositories* and Contents, Issues, Pull requests: read and write. A
+   public repo is readable by any PAT, writable only when selected. One PAT
+   per repo; a PAT shared between loops silently gives every loop the same
+   permissions.
+
+4. `(cd .sandcastle && npm ci)`, then build the image:
+
+   ```bash
+   ./.sandcastle/node_modules/.bin/sandcastle docker build-image \
+     --image-name sandcastle:<project> --dockerfile .sandcastle/Dockerfile
+   ```
+
+## Config
+
+`.sandcastle/config.json`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `project` | required | Short id; tmux socket and session are `sandcastle-<project>` |
+| `image` | `sandcastle:<project>` | Docker image |
+| `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token |
+| `keychain.githubToken` | required | Keychain service of the GitHub PAT |
+| `model` | `claude-sonnet-5` | Claude model; `SANDCASTLE_MODEL` overrides |
+| `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; `SANDCASTLE_BRANCH` pins one |
+| `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
+| `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
+| `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
+| `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
+| `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
+| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly` |
+| `commitPrefix` | `RALPH` | Commit message prefix |
+| `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
+| `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
+| `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
+
+`SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
+
+## Operate
+
+From the repo root on the loop machine (`-t` because the launcher may prompt
+for the login keychain password):
+
+```bash
+ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop start'
+ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop watch'    # detach Ctrl-b d
+ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop status'
+ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop stop'
+ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop check'    # preflight only
+```
+
+`start` runs the preflight (tools, Keychain entries, working tree on
+`mainBranch` and equal to origin, Docker daemon and image, `hostPreStart`),
+then opens a tmux session on the per-project socket whose command reads both
+tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
+`.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
+(agent). `stop` kills the session; the worktree and the batch branch stay and
+the next `start` on the same day resumes them.
+
+### How the tokens travel
+
+The loop process reads the tokens itself, inside the tmux command. A session
+created on an already-running tmux server inherits that server's environment
+from when it started, not the launcher's shell, so tokens exported by a
+launcher never reach the supervisor and, on a server shared with another
+loop, would be that loop's tokens. Each project has its own socket on top of
+that so `watch`/`stop` never touch another loop. Inside the container the
+tokens arrive as environment (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`); no file
+carries them. A `.sandcastle/.env` with a non-empty value makes `start` refuse.
+
+## Prompt
+
+`prompt/core.md` is shared: context (open issues, tracking issues, recent
+commits), grounding, issue selection, workflow, rules, done. The repo's
+`prompt.project.md` is inserted under `# Project` and holds what differs per
+repo: the gate command, test locations, what counts as documentation, repo
+rules (UI language, security boundaries, what only a human can verify). The
+assembled prompt is written to `.sandcastle/prompt.generated.md` at each
+supervisor start; do not edit it.
+
+Tracking issues (`ralph-tracking`): order and dependencies for the issues
+they list, operating rules, the batch PR title. All open tracking issues
+apply; the newest one's PR title wins. Issues no tracking issue mentions are
+still in scope and are picked by number.
+
+## Upgrade
+
+Tag a release here (`git tag v0.2.0 && git push --tags`), then in each repo
+bump the tag in `.sandcastle/package.json`, run `(cd .sandcastle && npm install)`
+and commit `package.json` + `package-lock.json`. On the loop machine `git pull
+--ff-only` and `(cd .sandcastle && npm ci)`; the image needs a rebuild only when
+the repo's Dockerfile changed.
+
+## Troubleshooting
+
+- **`git push` → 403 while `gh auth status` looks fine.** The PAT the container
+  holds cannot write to this repo. Check from inside the running container,
+  not on the host (the host `gh` login is a different token):
+  `docker exec <container> gh api "user/repos?visibility=private&affiliation=owner" --jq '.[].full_name'`
+  lists the repos the token can access; a public repo missing from a PAT's
+  selection is readable but not writable. Fix the PAT's repository selection
+  or its Contents permission. The agent's commits are safe in the worktree;
+  the next iteration pushes them.
+- **Loop runs with another project's token.** Both loops on one tmux socket
+  (harness versions before 0.1.0). Upgrade; the launcher now reads tokens
+  inside the tmux command and uses a per-project socket.
+- **`Keychain read failed inside the tmux session`.** The login keychain
+  locked between preflight and the tmux command, or the entry names in
+  `config.json` differ from the Keychain. Run `sandcastle-loop check` over
+  `ssh -t` and start again.
+- **Agent outputs COMPLETE with issues left.** Issues blocked by an open
+  predecessor (tracking issue dependency list) or labelled `human-only` are
+  not workable; everything else is. Prompt core 0.1.0 states that a
+  tracking issue never bounds the scope.
+- **`Could not fetch from origin (reusing worktree ...)`** in `loop.log` is
+  the host git talking to origin with the host credentials; harmless, the
+  agent syncs with `origin/<main>` inside the container.
+- **`Missing Docker image`.** Build it with the command the launcher prints.
+  Over ssh run `docker logout` first if the credential helper fails on a
+  locked keychain.

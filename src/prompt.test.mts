@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { normalizeConfig } from "./config.mts";
+import { COMPLETE_SIGNAL, assemblePrompt, writePrompt } from "./prompt.mts";
+
+function repoWithProjectSection(section: string): string {
+  const root = mkdtempSync(join(tmpdir(), "harness-prompt-"));
+  mkdirSync(join(root, ".sandcastle"));
+  writeFileSync(join(root, ".sandcastle/prompt.project.md"), section);
+  return root;
+}
+
+const config = normalizeConfig({
+  project: "demo",
+  keychain: { githubToken: "sandcastle.demo.github-pat" },
+  labels: { ready: "agent-ready", tracking: "batch", humanOnly: "humans" },
+  commitPrefix: "BOT",
+  mainBranch: "develop",
+});
+
+test("fills labels, prefix, main branch and the project section", () => {
+  const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
+  const prompt = assemblePrompt(config, root);
+  assert.match(prompt, /--label agent-ready --limit 100/);
+  assert.match(prompt, /--label batch --limit 10/);
+  assert.match(prompt, /Never pick a `humans` issue/);
+  assert.match(prompt, /--grep="BOT"/);
+  assert.match(prompt, /`BOT: <summary>`/);
+  assert.match(prompt, /git merge origin\/develop/);
+  assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);
+  assert.ok(prompt.includes(COMPLETE_SIGNAL));
+  assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
+});
+
+test("leaves {{SCOPE}} for sandcastle", () => {
+  const root = repoWithProjectSection("x");
+  assert.match(assemblePrompt(config, root), /\{\{SCOPE\}\}/);
+});
+
+test("fails without a project section", () => {
+  const root = mkdtempSync(join(tmpdir(), "harness-prompt-"));
+  assert.throws(() => assemblePrompt(config, root), /prompt\.project\.md not found/);
+});
+
+test("writes the generated prompt under .sandcastle", () => {
+  const root = repoWithProjectSection("section");
+  const path = writePrompt(config, root);
+  assert.equal(path, join(root, ".sandcastle/prompt.generated.md"));
+  assert.match(readFileSync(path, "utf8"), /section/);
+});

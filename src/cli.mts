@@ -1,0 +1,234 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, type HarnessConfig } from "./config.mts";
+
+// Launcher. `start` runs the fail-fast checks on the host and opens a tmux
+// session whose command reads the tokens from the Keychain and starts the
+// supervisor (`run`). Everything prints to the operator's terminal; token
+// values never do.
+
+const BIN = fileURLToPath(new URL("../bin/sandcastle-loop", import.meta.url));
+const ENV_FILE = ".sandcastle/.env";
+const IMAGE_BUILD_HINT = (image: string) =>
+  `  ./.sandcastle/node_modules/.bin/sandcastle docker build-image --image-name ${image} --dockerfile .sandcastle/Dockerfile`;
+
+class StartError extends Error {}
+
+function socket(config: HarnessConfig): string {
+  return `sandcastle-${config.project}`;
+}
+
+function tmux(config: HarnessConfig, args: string[], opts: { inherit?: boolean } = {}): { status: number | null; stdout: string } {
+  const result = spawnSync("tmux", ["-L", socket(config), ...args], {
+    encoding: "utf8",
+    stdio: opts.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
+  });
+  return { status: result.status, stdout: result.stdout ?? "" };
+}
+
+function sessionAlive(config: HarnessConfig): boolean {
+  return tmux(config, ["has-session", "-t", socket(config)]).status === 0;
+}
+
+function sh(command: string, args: string[]): string {
+  return execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function keychainReadable(service: string): boolean {
+  const result = spawnSync("security", ["find-generic-password", "-s", service, "-w"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return result.status === 0 && (result.stdout ?? "").trim() !== "";
+}
+
+function requireTool(name: string): void {
+  const result = spawnSync("sh", ["-c", `command -v ${name}`], { stdio: "ignore" });
+  if (result.status !== 0) throw new StartError(`Missing ${name} on PATH.`);
+}
+
+function checkEnvFile(): void {
+  if (!existsSync(ENV_FILE)) return;
+  const withValue = readFileSync(ENV_FILE, "utf8")
+    .split("\n")
+    .find((line) => /^[A-Z_]+=.+/.test(line));
+  if (withValue) {
+    throw new StartError(`${ENV_FILE} must not carry values (found ${withValue.split("=")[0]}=...); secrets live in the Keychain.`);
+  }
+}
+
+function checkKeychain(config: HarnessConfig): void {
+  const services = [config.keychain.claudeToken, config.keychain.githubToken];
+  if (services.every(keychainReadable)) return;
+  // Over ssh the login keychain is locked; unlocking prompts for the login
+  // password (needs a TTY: ssh -t).
+  spawnSync("security", ["unlock-keychain", resolve(homedir(), "Library/Keychains/login.keychain-db")], { stdio: "inherit" });
+  for (const service of services) {
+    if (!keychainReadable(service)) {
+      throw new StartError(
+        `Keychain entry ${service} is missing or unreadable. Add it:\n` +
+          `  security add-generic-password -U -s ${service} -a "$USER" -w`,
+      );
+    }
+  }
+}
+
+// The agent branches off HEAD of this clone, so HEAD must be exactly
+// origin/<main>: on the main branch, clean, fast-forwarded. A clone that is
+// AHEAD (local commits) is refused, otherwise those commits would leak into
+// the agent's batch PR.
+function checkMainTree(config: HarnessConfig): void {
+  if (!config.requireMain) return;
+  const main = config.mainBranch;
+  const head = sh("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (head !== main) throw new StartError(`Main working tree must have '${main}' checked out (is on ${head}).`);
+  if (sh("git", ["status", "--porcelain", "--untracked-files=no"]) !== "") {
+    throw new StartError("Main working tree has uncommitted changes to tracked files; commit, stash or discard them first.");
+  }
+  spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit" });
+  const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], { stdio: "inherit" });
+  if (merge.status !== 0) throw new StartError(`Could not fast-forward ${main} to origin/${main}.`);
+  if (sh("git", ["rev-parse", "HEAD"]) !== sh("git", ["rev-parse", `origin/${main}`])) {
+    const ahead = sh("git", ["rev-list", "--count", `origin/${main}..HEAD`]);
+    throw new StartError(`HEAD is ahead of origin/${main} (${ahead} local commits). Push or drop them first.`);
+  }
+}
+
+function checkDocker(config: HarnessConfig): void {
+  if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
+    throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
+  }
+  if (spawnSync("docker", ["image", "inspect", config.image], { stdio: "ignore" }).status !== 0) {
+    throw new StartError(`Missing Docker image ${config.image}. Build it:\n${IMAGE_BUILD_HINT(config.image)}`);
+  }
+}
+
+function runHostPreStart(config: HarnessConfig): void {
+  for (const command of config.hostPreStart) {
+    console.log(`hostPreStart: ${command}`);
+    const result = spawnSync("sh", ["-c", command], { stdio: "inherit" });
+    if (result.status !== 0) throw new StartError(`hostPreStart command failed (${result.status}): ${command}`);
+  }
+}
+
+// The loop process reads its own tokens: the Keychain is unlocked by the
+// checks above, and the tmux server runs as the same user. A session created
+// on an already-running tmux server inherits that server's environment, not
+// this process's, so exporting the tokens here would be dropped or, on a
+// server shared with another loop, replaced by that loop's tokens. PATH is
+// passed for the same reason.
+function loopCommand(config: HarnessConfig): string {
+  const path = process.env.PATH ?? "";
+  if (path.includes("'")) throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
+  return [
+    `export PATH='${path}'`,
+    `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${config.keychain.claudeToken}' -w)"`,
+    `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
+    `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
+    `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
+    `  exit 1`,
+    `fi`,
+    `caffeinate -is '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
+  ].join("\n");
+}
+
+function start(config: HarnessConfig): void {
+  for (const tool of ["tmux", "docker", "caffeinate", "security", "git"]) requireTool(tool);
+  checkEnvFile();
+  checkKeychain(config);
+  checkMainTree(config);
+  checkDocker(config);
+  if (sessionAlive(config)) {
+    throw new StartError(`Session ${socket(config)} is already running: sandcastle-loop watch`);
+  }
+  runHostPreStart(config);
+  mkdirSync(".sandcastle/logs", { recursive: true });
+
+  const session = socket(config);
+  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config)], { inherit: true });
+  if (created.status !== 0) throw new StartError("tmux new-session failed.");
+  spawnSync("sleep", ["2"]);
+  if (!sessionAlive(config)) {
+    throw new StartError(`Loop exited right after start: the tokens could not be read inside tmux (see ${LOOP_LOG_PATH}).`);
+  }
+  console.log(`Loop running in tmux session ${session} (socket ${session}), branch ${batchBranch(config)}. Log: ${LOOP_LOG_PATH}`);
+  console.log(`Watch: ./.sandcastle/node_modules/.bin/sandcastle-loop watch   (detach Ctrl-b d)`);
+  console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop`);
+}
+
+function stop(config: HarnessConfig): void {
+  if (!sessionAlive(config)) {
+    console.log(`No session ${socket(config)} running.`);
+    return;
+  }
+  tmux(config, ["kill-session", "-t", socket(config)]);
+  console.log(`Session ${socket(config)} stopped. The worktree and batch branch stay; the next start resumes them.`);
+}
+
+function watch(config: HarnessConfig): void {
+  if (!sessionAlive(config)) throw new StartError(`No session ${socket(config)} running.`);
+  const result = tmux(config, ["attach", "-t", socket(config)], { inherit: true });
+  process.exit(result.status ?? 0);
+}
+
+function status(config: HarnessConfig): void {
+  const branch = batchBranch(config);
+  console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
+  console.log(`branch ${branch}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`);
+  if (existsSync(LOOP_LOG_PATH)) {
+    const tail = readFileSync(LOOP_LOG_PATH, "utf8").trim().split("\n").slice(-5);
+    console.log(`last loop.log lines:\n  ${tail.join("\n  ")}`);
+  }
+}
+
+function usage(): never {
+  console.error("usage: sandcastle-loop <start|stop|watch|status|check>");
+  process.exit(2);
+}
+
+async function main(): Promise<void> {
+  const command = process.argv[2];
+  if (!command) usage();
+  const config = loadConfig();
+  switch (command) {
+    case "start":
+      start(config);
+      return;
+    case "stop":
+      stop(config);
+      return;
+    case "watch":
+      watch(config);
+      return;
+    case "status":
+      status(config);
+      return;
+    case "check":
+      for (const tool of ["tmux", "docker", "caffeinate", "security", "git"]) requireTool(tool);
+      checkEnvFile();
+      checkKeychain(config);
+      checkMainTree(config);
+      checkDocker(config);
+      console.log(`Preflight passed for ${config.project} (image ${config.image}, socket ${socket(config)}).`);
+      return;
+    case "run": {
+      // Internal: the tmux command runs this in the session.
+      const { runSupervisor } = await import("./supervisor.mts");
+      await runSupervisor(config);
+      return;
+    }
+    default:
+      usage();
+  }
+}
+
+main().catch((e: unknown) => {
+  if (e instanceof StartError || e instanceof ConfigError) {
+    console.error(e.message);
+    process.exit(1);
+  }
+  throw e;
+});

@@ -1,0 +1,189 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+// Per-repo behaviour of the loop. Everything else (launcher, supervisor,
+// prompt core) is shared and versioned in this package.
+export interface HarnessConfig {
+  /** Short id; tmux socket and session are `sandcastle-<project>`. */
+  project: string;
+  /** Docker image the agent runs in. Default `sandcastle:<project>`. */
+  image: string;
+  /** macOS Keychain service names the loop reads its tokens from. */
+  keychain: {
+    claudeToken: string;
+    githubToken: string;
+  };
+  /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
+  model: string;
+  /** Batch branch is `<branchPrefix>-YYYY-MM-DD`. `SANDCASTLE_BRANCH` overrides. */
+  branchPrefix: string;
+  /** Iterations per run. `SANDCASTLE_MAX_ITERATIONS` overrides. */
+  maxIterations: number;
+  /** Runs per supervisor lifetime. `SANDCASTLE_MAX_RUNS` overrides. */
+  maxRuns: number;
+  /** Agent idle timeout; long for repos whose first build is quiet for minutes. */
+  idleTimeoutSeconds: number;
+  /** Commands run inside the sandbox after `gh auth setup-git`, before the agent starts. */
+  sandboxSetup: string[];
+  /** Non-secret environment injected into the sandbox. */
+  sandboxEnv: Record<string, string>;
+  /** Host commands the launcher runs before the tmux session starts (e.g. a scratch DB). */
+  hostPreStart: string[];
+  /** GitHub labels the prompt queries. */
+  labels: {
+    ready: string;
+    tracking: string;
+    humanOnly: string;
+  };
+  /** Commit message prefix; also the completion marker's grep key. */
+  commitPrefix: string;
+  /** Repo-relative path of the project section appended to the prompt core. */
+  promptProject: string;
+  /** Branch the agent branches from and merges back into via PR. */
+  mainBranch: string;
+  /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
+  requireMain: boolean;
+}
+
+export const CONFIG_PATH = ".sandcastle/config.json";
+export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
+export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
+
+export class ConfigError extends Error {}
+
+const DEFAULTS = {
+  model: "claude-sonnet-5",
+  branchPrefix: "ralph/backlog",
+  maxIterations: 10,
+  maxRuns: 24,
+  idleTimeoutSeconds: 1800,
+  sandboxSetup: [] as string[],
+  sandboxEnv: {} as Record<string, string>,
+  hostPreStart: [] as string[],
+  labels: { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only" },
+  commitPrefix: "RALPH",
+  promptProject: ".sandcastle/prompt.project.md",
+  mainBranch: "main",
+  requireMain: true,
+};
+
+const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringList(value: unknown, key: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || v.trim() === "")) {
+    throw new ConfigError(`${key} must be an array of non-empty strings`);
+  }
+  return value as string[];
+}
+
+function positiveInt(value: unknown, key: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new ConfigError(`${key} must be a positive integer`);
+  }
+  return value;
+}
+
+function nonEmptyString(value: unknown, key: string, fallback?: string): string {
+  if (value === undefined) {
+    if (fallback !== undefined) return fallback;
+    throw new ConfigError(`${key} is required`);
+  }
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new ConfigError(`${key} must be a non-empty string`);
+  }
+  return value;
+}
+
+/** Validates a parsed config object and fills defaults. */
+export function normalizeConfig(raw: unknown): HarnessConfig {
+  if (!isRecord(raw)) throw new ConfigError("config must be a JSON object");
+
+  const project = nonEmptyString(raw.project, "project");
+  if (!ID_RE.test(project)) {
+    throw new ConfigError("project must match /^[a-z0-9][a-z0-9-]*$/ (it names the tmux socket)");
+  }
+
+  const keychainRaw = raw.keychain;
+  if (!isRecord(keychainRaw)) throw new ConfigError("keychain must be an object with claudeToken and githubToken");
+  const keychain = {
+    claudeToken: nonEmptyString(keychainRaw.claudeToken, "keychain.claudeToken", "sandcastle.claude-code.oauth-token"),
+    githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
+  };
+
+  const labelsRaw = raw.labels === undefined ? {} : raw.labels;
+  if (!isRecord(labelsRaw)) throw new ConfigError("labels must be an object");
+  const labels = {
+    ready: nonEmptyString(labelsRaw.ready, "labels.ready", DEFAULTS.labels.ready),
+    tracking: nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),
+    humanOnly: nonEmptyString(labelsRaw.humanOnly, "labels.humanOnly", DEFAULTS.labels.humanOnly),
+  };
+
+  const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;
+  if (!isRecord(sandboxEnvRaw) || Object.values(sandboxEnvRaw).some((v) => typeof v !== "string")) {
+    throw new ConfigError("sandboxEnv must be an object of string values");
+  }
+  for (const key of Object.keys(sandboxEnvRaw)) {
+    if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
+      throw new ConfigError(`sandboxEnv.${key} looks like a secret; secrets live in the Keychain, not in config.json`);
+    }
+  }
+
+  const requireMain = raw.requireMain === undefined ? DEFAULTS.requireMain : raw.requireMain;
+  if (typeof requireMain !== "boolean") throw new ConfigError("requireMain must be a boolean");
+
+  return {
+    project,
+    image: nonEmptyString(raw.image, "image", `sandcastle:${project}`),
+    keychain,
+    model: nonEmptyString(raw.model, "model", DEFAULTS.model),
+    branchPrefix: nonEmptyString(raw.branchPrefix, "branchPrefix", DEFAULTS.branchPrefix),
+    maxIterations: positiveInt(raw.maxIterations, "maxIterations", DEFAULTS.maxIterations),
+    maxRuns: positiveInt(raw.maxRuns, "maxRuns", DEFAULTS.maxRuns),
+    idleTimeoutSeconds: positiveInt(raw.idleTimeoutSeconds, "idleTimeoutSeconds", DEFAULTS.idleTimeoutSeconds),
+    sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),
+    sandboxEnv: sandboxEnvRaw as Record<string, string>,
+    hostPreStart: stringList(raw.hostPreStart, "hostPreStart"),
+    labels,
+    commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
+    promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
+    mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
+    requireMain,
+  };
+}
+
+/** Reads and validates `<repoRoot>/.sandcastle/config.json`. */
+export function loadConfig(repoRoot: string = process.cwd()): HarnessConfig {
+  const path = resolve(repoRoot, CONFIG_PATH);
+  if (!existsSync(path)) {
+    throw new ConfigError(`${CONFIG_PATH} not found; run from the repo root (template: templates/config.json in the harness package)`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    throw new ConfigError(`${CONFIG_PATH} is not valid JSON: ${(e as Error).message}`);
+  }
+  return normalizeConfig(parsed);
+}
+
+/** Run-time knobs: environment variables override config values. */
+export function applyEnvOverrides(config: HarnessConfig, env: NodeJS.ProcessEnv = process.env): HarnessConfig {
+  const out = { ...config };
+  if (env.SANDCASTLE_MODEL) out.model = env.SANDCASTLE_MODEL;
+  if (env.SANDCASTLE_MAX_ITERATIONS) out.maxIterations = positiveInt(Number(env.SANDCASTLE_MAX_ITERATIONS), "SANDCASTLE_MAX_ITERATIONS", config.maxIterations);
+  if (env.SANDCASTLE_MAX_RUNS) out.maxRuns = positiveInt(Number(env.SANDCASTLE_MAX_RUNS), "SANDCASTLE_MAX_RUNS", config.maxRuns);
+  return out;
+}
+
+/** Batch branch for today unless `SANDCASTLE_BRANCH` pins one (multi-day batches). */
+export function batchBranch(config: HarnessConfig, env: NodeJS.ProcessEnv = process.env, now: Date = new Date()): string {
+  if (env.SANDCASTLE_BRANCH) return env.SANDCASTLE_BRANCH;
+  const today = now.toLocaleDateString("sv-SE"); // YYYY-MM-DD
+  return `${config.branchPrefix}-${today}`;
+}

@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ConfigError, applyEnvOverrides, batchBranch, normalizeConfig } from "./config.mts";
+
+const minimal = { project: "portuni", keychain: { githubToken: "sandcastle.portuni.github-pat" } };
+
+test("fills defaults from a minimal config", () => {
+  const c = normalizeConfig(minimal);
+  assert.equal(c.image, "sandcastle:portuni");
+  assert.equal(c.keychain.claudeToken, "sandcastle.claude-code.oauth-token");
+  assert.equal(c.model, "claude-sonnet-5");
+  assert.equal(c.maxIterations, 10);
+  assert.equal(c.maxRuns, 24);
+  assert.deepEqual(c.labels, { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only" });
+  assert.equal(c.commitPrefix, "RALPH");
+  assert.equal(c.mainBranch, "main");
+  assert.equal(c.requireMain, true);
+  assert.deepEqual(c.sandboxSetup, []);
+});
+
+test("keeps explicit values", () => {
+  const c = normalizeConfig({
+    ...minimal,
+    image: "sandcastle:custom",
+    model: "claude-opus-5",
+    sandboxSetup: ["pnpm install --frozen-lockfile"],
+    sandboxEnv: { TEST_DATABASE_URL: "postgresql://x" },
+    hostPreStart: ["npx supabase db reset --local"],
+    labels: { ready: "agent-ready" },
+    requireMain: false,
+  });
+  assert.equal(c.image, "sandcastle:custom");
+  assert.equal(c.model, "claude-opus-5");
+  assert.deepEqual(c.sandboxSetup, ["pnpm install --frozen-lockfile"]);
+  assert.deepEqual(c.sandboxEnv, { TEST_DATABASE_URL: "postgresql://x" });
+  assert.deepEqual(c.hostPreStart, ["npx supabase db reset --local"]);
+  assert.equal(c.labels.ready, "agent-ready");
+  assert.equal(c.labels.tracking, "ralph-tracking");
+  assert.equal(c.requireMain, false);
+});
+
+test("rejects missing or malformed fields", () => {
+  assert.throws(() => normalizeConfig({}), ConfigError);
+  assert.throws(() => normalizeConfig({ project: "Bad Name", keychain: minimal.keychain }), /project must match/);
+  assert.throws(() => normalizeConfig({ project: "x" }), /keychain/);
+  assert.throws(() => normalizeConfig({ ...minimal, maxIterations: 0 }), /positive integer/);
+  assert.throws(() => normalizeConfig({ ...minimal, sandboxSetup: ["", "ok"] }), /sandboxSetup/);
+  assert.throws(() => normalizeConfig({ ...minimal, requireMain: "yes" }), /requireMain/);
+});
+
+test("refuses secrets in sandboxEnv", () => {
+  assert.throws(() => normalizeConfig({ ...minimal, sandboxEnv: { GH_TOKEN: "abc" } }), /looks like a secret/);
+  assert.throws(() => normalizeConfig({ ...minimal, sandboxEnv: { OPENAI_API_KEY: "abc" } }), /looks like a secret/);
+});
+
+test("environment overrides model and limits", () => {
+  const c = applyEnvOverrides(normalizeConfig(minimal), {
+    SANDCASTLE_MODEL: "claude-opus-5",
+    SANDCASTLE_MAX_ITERATIONS: "3",
+    SANDCASTLE_MAX_RUNS: "2",
+  });
+  assert.equal(c.model, "claude-opus-5");
+  assert.equal(c.maxIterations, 3);
+  assert.equal(c.maxRuns, 2);
+});
+
+test("batch branch is dated unless pinned", () => {
+  const c = normalizeConfig(minimal);
+  const now = new Date(2026, 7, 30, 12);
+  assert.equal(batchBranch(c, {}, now), "ralph/backlog-2026-08-30");
+  assert.equal(batchBranch(c, { SANDCASTLE_BRANCH: "ralph/backlog-2026-08-28" }, now), "ralph/backlog-2026-08-28");
+});

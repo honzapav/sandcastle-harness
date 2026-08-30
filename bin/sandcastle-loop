@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Entry point installed into <repo>/.sandcastle/node_modules/.bin by npm.
+# Run from the repo root: ./.sandcastle/node_modules/.bin/sandcastle-loop <start|stop|watch|status|check>
+set -euo pipefail
+
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# nvm is not on PATH in non-interactive shells (ssh, tmux): pick the newest
+# installed node, otherwise tsx fails.
+if ! command -v node >/dev/null 2>&1; then
+  NVM_NODE="$(ls -d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | sort -V | tail -1)"
+  [[ -n "$NVM_NODE" ]] && export PATH="$NVM_NODE:$PATH"
+fi
+# ssh sessions get a minimal PATH: Homebrew (tmux, docker CLI) and the Docker
+# credential helper (/usr/local/bin, symlink into Docker.app) are missing.
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin"
+
+# tsx is a dependency of this package; npm hoists it next to the package or
+# keeps it nested, so look in both places.
+for candidate in "$HARNESS_DIR/node_modules/.bin/tsx" "$HARNESS_DIR/../../.bin/tsx"; do
+  if [[ -x "$candidate" ]]; then TSX="$candidate"; break; fi
+done
+if [[ -z "${TSX:-}" ]]; then
+  echo "tsx not found next to the harness; run (cd .sandcastle && npm ci)" >&2
+  exit 1
+fi
+
+exec "$TSX" "$HARNESS_DIR/src/cli.mts" "$@"

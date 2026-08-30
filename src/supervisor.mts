@@ -1,0 +1,151 @@
+import { execFileSync } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { claudeCode, run } from "@ai-hero/sandcastle";
+import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
+import { applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
+import { isLimitError, parseResetWaitMs } from "./limit.mts";
+import { COMPLETE_SIGNAL, writePrompt } from "./prompt.mts";
+
+// Supervisor: run() in a limit-survival loop. A Claude subscription usage
+// limit aborts the run; the supervisor waits for the reset and continues on
+// the same branch. Started by the launcher inside tmux (`sandcastle-loop run`).
+
+const LIMIT_FALLBACK_MS = 30 * 60_000;
+// Exponential backoff for non-limit failures, ~5 h in total.
+const FAILURE_BACKOFFS_MIN = [5, 10, 20, 40, 80, 160];
+
+function log(message: string): void {
+  console.log(`[loop ${new Date().toISOString()}] ${message}`);
+}
+
+function git(args: string[]): string {
+  return execFileSync("git", args, { encoding: "utf8" }).trim();
+}
+
+// Progress is measured by movement of the batch branch ref, not by run()'s
+// return value.
+function branchTip(branch: string): string {
+  try {
+    return git(["rev-parse", "--verify", "--quiet", branch]);
+  } catch {
+    return "";
+  }
+}
+
+function requireToken(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`${name} is not set; the launcher reads it from the Keychain inside the tmux command`);
+  }
+  return value;
+}
+
+export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string = process.cwd()): Promise<never> {
+  const config = applyEnvOverrides(baseConfig);
+  const branch = batchBranch(config);
+  const claudeToken = requireToken("CLAUDE_CODE_OAUTH_TOKEN");
+  const githubToken = requireToken("GH_TOKEN");
+
+  // Git refuses to check out one branch in two worktrees. The agent gets the
+  // batch branch in its own worktree under .sandcastle/worktrees/, so the main
+  // working tree must not sit on it.
+  const checkedOut = git(["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (checkedOut === branch) {
+    log(`The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`);
+    process.exit(1);
+  }
+
+  const promptFile = writePrompt(config, repoRoot);
+
+  let otherFailures = 0;
+  let limitWaits = 0;
+
+  for (let runNumber = 1; runNumber <= config.maxRuns; runNumber++) {
+    log(`Run ${runNumber}/${config.maxRuns} starting (model=${config.model}, maxIterations=${config.maxIterations}, branch=${branch}).`);
+
+    let stdout = "";
+    let failed: Error | null = null;
+    let completed = false;
+    const tipBefore = branchTip(branch);
+
+    try {
+      const result = await run({
+        name: `worker-${runNumber}`,
+        // Isolated Docker container over a bind-mounted worktree. The tokens
+        // travel as container env, never via files.
+        sandbox: docker({
+          imageName: config.image,
+          env: {
+            CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
+            GH_TOKEN: githubToken,
+            ...config.sandboxEnv,
+          },
+        }),
+        // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
+        agent: claudeCode(config.model),
+        promptFile,
+        // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
+        promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
+        maxIterations: config.maxIterations,
+        idleTimeoutSeconds: config.idleTimeoutSeconds,
+        completionSignal: COMPLETE_SIGNAL,
+        branchStrategy: { type: "branch", branch },
+        hooks: {
+          sandbox: {
+            onSandboxReady: [
+              // gh auth setup-git wires GH_TOKEN into git (branch push, PR).
+              { command: "gh auth setup-git" },
+              ...config.sandboxSetup.map((command) => ({ command })),
+            ],
+          },
+        },
+      });
+      stdout = result.stdout;
+      completed = result.completionSignal !== undefined;
+      log(`Run finished: ${result.iterations.length} iterations, ${result.commits.length} commits.`);
+    } catch (e) {
+      failed = e instanceof Error ? e : new Error(String(e));
+      stdout = failed.message;
+      log(`Run failed: ${failed.message.slice(0, 300)}`);
+    }
+
+    if (completed) {
+      log("Agent reported COMPLETE, backlog empty.");
+      process.exit(0);
+    }
+
+    const probe = stdout.slice(-4000);
+    if (isLimitError(probe)) {
+      limitWaits = branchTip(branch) !== tipBefore ? 1 : limitWaits + 1;
+      if (limitWaits > 6) {
+        log("Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.");
+        process.exit(1);
+      }
+      const waitMs = parseResetWaitMs(probe) ?? LIMIT_FALLBACK_MS;
+      log(`Usage limit, waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`);
+      otherFailures = 0;
+      await sleep(waitMs);
+      continue;
+    }
+
+    if (failed) {
+      otherFailures = branchTip(branch) !== tipBefore ? 1 : otherFailures + 1;
+      limitWaits = 0;
+      if (otherFailures > FAILURE_BACKOFFS_MIN.length) {
+        log("Sixth consecutive failure without branch movement: stopping, needs manual intervention.");
+        process.exit(1);
+      }
+      const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
+      log(`Non-limit failure ${otherFailures}/${FAILURE_BACKOFFS_MIN.length}, pausing ${backoffMin} minutes.`);
+      await sleep(backoffMin * 60_000);
+      continue;
+    }
+
+    otherFailures = 0;
+    limitWaits = 0;
+    log("maxIterations exhausted without COMPLETE, continuing with another run.");
+  }
+
+  log(`${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`);
+  process.exit(1);
+}
