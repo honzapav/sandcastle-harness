@@ -95,7 +95,10 @@ export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string 
             onSandboxReady: [
               // gh auth setup-git wires GH_TOKEN into git (branch push, PR).
               { command: "gh auth setup-git" },
-              ...config.sandboxSetup.map((command) => ({ command })),
+              // Sandcastle's default hook timeout is 60 s; a cold `npm ci`
+              // or a first cargo fetch exceeds it and would burn the whole
+              // iteration, so setup commands get 10 minutes each.
+              ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
             ],
           },
         },

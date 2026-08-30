@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Sandbox setup commands get a 10-minute timeout each (sandcastle's 60 s default aborted iterations on a cold `npm ci`).
+
 ## 0.1.1
 
 - `sandcastle-loop` resolves its own symlink in `node_modules/.bin`, so the package's `tsx` is found.
