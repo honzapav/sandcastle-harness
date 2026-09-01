@@ -85,8 +85,32 @@ reset, resumes on the same branch).
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
+| `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
 `SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
+
+### Notifications
+
+With `notify` set, the supervisor runs the command on the host at every
+lifecycle event: `run-started`, `run-finished`, `complete`, `run-failed`,
+`limit-wait`, and `stopped` (any terminal stop that needs a human). The
+command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
+`SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
+its environment. The transport is the command's business; a failing or
+hanging notify is killed after 10 s and never delays or fails the loop.
+
+Push to a phone via [ntfy.sh](https://ntfy.sh) (subscribe to the topic in the
+ntfy app; pick an unguessable topic name — whoever knows it can read and post):
+
+```json
+"notify": "curl -s -m 5 -H \"Title: sandcastle $SANDCASTLE_PROJECT\" -d \"$SANDCASTLE_EVENT: $SANDCASTLE_MESSAGE\" ntfy.sh/my-unguessable-topic"
+```
+
+Local banner when the loop runs on your own Mac:
+
+```json
+"notify": "osascript -e \"display notification \\\"$SANDCASTLE_MESSAGE\\\" with title \\\"sandcastle $SANDCASTLE_PROJECT: $SANDCASTLE_EVENT\\\"\""
+```
 
 ## Operate
 

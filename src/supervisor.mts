@@ -4,6 +4,7 @@ import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
 import { isLimitError, parseResetWaitMs } from "./limit.mts";
+import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, writePrompt } from "./prompt.mts";
 
 // Supervisor: run() in a limit-survival loop. A Claude subscription usage
@@ -40,9 +41,32 @@ function requireToken(name: string): string {
   return value;
 }
 
-export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string = process.cwd()): Promise<never> {
+/** The slice of sandcastle's run() result the supervisor reads. */
+export interface AgentRunResult {
+  stdout: string;
+  completionSignal: string | undefined;
+  iterations: unknown[];
+  commits: unknown[];
+}
+
+/** Injection points for tests; production uses the defaults. */
+export interface SupervisorDeps {
+  runAgent?: (options: Parameters<typeof run>[0]) => Promise<AgentRunResult>;
+  exit?: (code: number) => never;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export async function runSupervisor(
+  baseConfig: HarnessConfig,
+  repoRoot: string = process.cwd(),
+  deps: SupervisorDeps = {},
+): Promise<never> {
+  const runAgent = deps.runAgent ?? run;
+  const exit: (code: number) => never = deps.exit ?? process.exit;
+  const wait = deps.sleep ?? ((ms: number) => sleep(ms));
   const config = applyEnvOverrides(baseConfig);
   const branch = batchBranch(config);
+  const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
   const claudeToken = requireToken("CLAUDE_CODE_OAUTH_TOKEN");
   const githubToken = requireToken("GH_TOKEN");
 
@@ -52,7 +76,7 @@ export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string 
   const checkedOut = git(["rev-parse", "--abbrev-ref", "HEAD"]);
   if (checkedOut === branch) {
     log(`The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`);
-    process.exit(1);
+    exit(1);
   }
 
   const promptFile = writePrompt(config, repoRoot);
@@ -61,7 +85,15 @@ export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string 
   let limitWaits = 0;
 
   for (let runNumber = 1; runNumber <= config.maxRuns; runNumber++) {
-    log(`Run ${runNumber}/${config.maxRuns} starting (model=${config.model}, maxIterations=${config.maxIterations}, branch=${branch}).`);
+    const runId = `${runNumber}/${config.maxRuns}`;
+    // notify() runs the user's command from config and never throws; awaiting
+    // it caps the added latency at the notify timeout and guarantees terminal
+    // events go out before exit().
+    const notify = (event: Parameters<typeof notifier.send>[0], message: string) => notifier.send(event, message, runId);
+
+    const startMessage = `Run ${runId} starting (model=${config.model}, maxIterations=${config.maxIterations}, branch=${branch}).`;
+    log(startMessage);
+    await notify("run-started", startMessage);
 
     let stdout = "";
     let failed: Error | null = null;
@@ -69,7 +101,7 @@ export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string 
     const tipBefore = branchTip(branch);
 
     try {
-      const result = await run({
+      const result = await runAgent({
         name: `worker-${runNumber}`,
         // Isolated Docker container over a bind-mounted worktree. The tokens
         // travel as container env, never via files.
@@ -105,29 +137,38 @@ export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string 
       });
       stdout = result.stdout;
       completed = result.completionSignal !== undefined;
-      log(`Run finished: ${result.iterations.length} iterations, ${result.commits.length} commits.`);
+      const finishMessage = `Run finished: ${result.iterations.length} iterations, ${result.commits.length} commits.`;
+      log(finishMessage);
+      await notify("run-finished", finishMessage);
     } catch (e) {
       failed = e instanceof Error ? e : new Error(String(e));
       stdout = failed.message;
-      log(`Run failed: ${failed.message.slice(0, 300)}`);
+      const failMessage = `Run failed: ${failed.message.slice(0, 300)}`;
+      log(failMessage);
+      await notify("run-failed", failMessage);
     }
 
     if (completed) {
       log("Agent reported COMPLETE, backlog empty.");
-      process.exit(0);
+      await notify("complete", "Agent reported COMPLETE, backlog empty.");
+      exit(0);
     }
 
     const probe = stdout.slice(-4000);
     if (isLimitError(probe)) {
       limitWaits = branchTip(branch) !== tipBefore ? 1 : limitWaits + 1;
       if (limitWaits > 6) {
-        log("Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.");
-        process.exit(1);
+        const message = "Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.";
+        log(message);
+        await notify("stopped", message);
+        exit(1);
       }
       const waitMs = parseResetWaitMs(probe) ?? LIMIT_FALLBACK_MS;
-      log(`Usage limit, waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`);
+      const waitMessage = `Usage limit, waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`;
+      log(waitMessage);
+      await notify("limit-wait", waitMessage);
       otherFailures = 0;
-      await sleep(waitMs);
+      await wait(waitMs);
       continue;
     }
 
@@ -135,12 +176,14 @@ export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string 
       otherFailures = branchTip(branch) !== tipBefore ? 1 : otherFailures + 1;
       limitWaits = 0;
       if (otherFailures > FAILURE_BACKOFFS_MIN.length) {
-        log("Sixth consecutive failure without branch movement: stopping, needs manual intervention.");
-        process.exit(1);
+        const message = "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
+        log(message);
+        await notify("stopped", message);
+        exit(1);
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
       log(`Non-limit failure ${otherFailures}/${FAILURE_BACKOFFS_MIN.length}, pausing ${backoffMin} minutes.`);
-      await sleep(backoffMin * 60_000);
+      await wait(backoffMin * 60_000);
       continue;
     }
 
@@ -149,6 +192,8 @@ export async function runSupervisor(baseConfig: HarnessConfig, repoRoot: string 
     log("maxIterations exhausted without COMPLETE, continuing with another run.");
   }
 
-  log(`${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`);
-  process.exit(1);
+  const exhaustedMessage = `${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`;
+  log(exhaustedMessage);
+  await notifier.send("stopped", exhaustedMessage, `${config.maxRuns}/${config.maxRuns}`);
+  exit(1);
 }

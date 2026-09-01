@@ -48,6 +48,14 @@ test("rejects missing or malformed fields", () => {
   assert.throws(() => normalizeConfig({ ...minimal, requireMain: "yes" }), /requireMain/);
 });
 
+test("notify is optional and must be a non-empty string", () => {
+  assert.equal(normalizeConfig(minimal).notify, undefined);
+  const c = normalizeConfig({ ...minimal, notify: "curl -s ntfy.sh/topic" });
+  assert.equal(c.notify, "curl -s ntfy.sh/topic");
+  assert.throws(() => normalizeConfig({ ...minimal, notify: "" }), /notify/);
+  assert.throws(() => normalizeConfig({ ...minimal, notify: 42 }), /notify/);
+});
+
 test("refuses secrets in sandboxEnv", () => {
   assert.throws(() => normalizeConfig({ ...minimal, sandboxEnv: { GH_TOKEN: "abc" } }), /looks like a secret/);
   assert.throws(() => normalizeConfig({ ...minimal, sandboxEnv: { OPENAI_API_KEY: "abc" } }), /looks like a secret/);

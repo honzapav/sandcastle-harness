@@ -43,6 +43,12 @@ export interface HarnessConfig {
   mainBranch: string;
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
   requireMain: boolean;
+  /**
+   * Shell command the supervisor runs on loop lifecycle events (run-started,
+   * run-finished, complete, run-failed, limit-wait, stopped). Gets the event
+   * in SANDCASTLE_EVENT/MESSAGE/PROJECT/BRANCH/RUN. Unset: no notifications.
+   */
+  notify?: string;
 }
 
 export const CONFIG_PATH = ".sandcastle/config.json";
@@ -154,6 +160,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
+    notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
   };
 }
 

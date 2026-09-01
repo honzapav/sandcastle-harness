@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Optional `notify` config field: a shell command the supervisor runs on loop
+  lifecycle events (`run-started`, `run-finished`, `complete`, `run-failed`,
+  `limit-wait`, `stopped`) with the event in `SANDCASTLE_EVENT`/`MESSAGE`/
+  `PROJECT`/`BRANCH`/`RUN`. Transport-agnostic; unset means no notifications.
+  A failing or hanging notify is killed after 10 s and never affects the loop.
+  (#1)
+
 ## 0.1.2
 
 - Sandbox setup commands get a 10-minute timeout each (sandcastle's 60 s default aborted iterations on a cold `npm ci`).
