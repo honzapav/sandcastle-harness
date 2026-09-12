@@ -187,8 +187,12 @@ still in scope and are picked by number.
 ## Upgrade
 
 Tag a release here (`git tag v0.2.0 && git push --tags`), then in each repo
-bump the tag in `.sandcastle/package.json`, run `(cd .sandcastle && npm install)`
-and commit `package.json` + `package-lock.json`. On the loop machine `git pull
+bump the tag in `.sandcastle/package.json`, regenerate the lockfile
+(`cd .sandcastle && rm -rf package-lock.json node_modules && npm install`;
+a plain `npm install` keeps the old commit sha in `package-lock.json` and
+`npm ci` on the loop machine then installs the old version) and commit
+`package.json` + `package-lock.json`. Check the resolved sha in the lockfile
+against `git rev-parse <tag>` here. On the loop machine `git pull
 --ff-only` and `(cd .sandcastle && npm ci)`; the image needs a rebuild only when
 the repo's Dockerfile changed.
 
