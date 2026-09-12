@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Host-mode preflight accepts gh as the credential helper under `credential.https://github.com.helper` (what `gh auth setup-git` writes), not only `credential.helper`.
+
 ## 0.3.1
 
 - Host-mode supervisor test typechecks (v0.3.0 shipped with a `tsc` error in the test file only).

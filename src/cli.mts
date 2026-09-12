@@ -100,7 +100,9 @@ function checkMainTree(config: HarnessConfig): void {
 // Host mode: the agent's git push goes through the machine's git, so gh must
 // be the credential helper (it serves GH_TOKEN from the environment when set).
 function checkHostGit(): void {
-  const helpers = spawnSync("git", ["config", "--global", "--get-all", "credential.helper"], { encoding: "utf8" }).stdout ?? "";
+  // gh auth setup-git writes credential.https://github.com.helper, a plain
+  // credential.helper also counts.
+  const helpers = spawnSync("git", ["config", "--global", "--get-regexp", "^credential(\\..*)?\\.helper$"], { encoding: "utf8" }).stdout ?? "";
   if (!/gh auth git-credential/.test(helpers)) {
     throw new StartError("Host mode needs gh as the git credential helper: run `gh auth setup-git` once on this machine.");
   }
