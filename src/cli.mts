@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, type HarnessConfig } from "./config.mts";
+import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, type HarnessConfig } from "./config.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -97,6 +97,28 @@ function checkMainTree(config: HarnessConfig): void {
   }
 }
 
+// Host mode: the agent's git push goes through the machine's git, so gh must
+// be the credential helper (it serves GH_TOKEN from the environment when set).
+function checkHostGit(): void {
+  const helpers = spawnSync("git", ["config", "--global", "--get-all", "credential.helper"], { encoding: "utf8" }).stdout ?? "";
+  if (!/gh auth git-credential/.test(helpers)) {
+    throw new StartError("Host mode needs gh as the git credential helper: run `gh auth setup-git` once on this machine.");
+  }
+}
+
+function requiredTools(config: HarnessConfig): string[] {
+  const shared = ["tmux", "caffeinate", "security", "git", "gh"];
+  return config.sandbox === "host" ? [...shared, "claude"] : [...shared, "docker"];
+}
+
+function checkSandbox(config: HarnessConfig): void {
+  if (config.sandbox === "host") {
+    checkHostGit();
+    return;
+  }
+  checkDocker(config);
+}
+
 function checkDocker(config: HarnessConfig): void {
   if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
     throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
@@ -136,11 +158,11 @@ function loopCommand(config: HarnessConfig): string {
 }
 
 function start(config: HarnessConfig): void {
-  for (const tool of ["tmux", "docker", "caffeinate", "security", "git"]) requireTool(tool);
+  for (const tool of requiredTools(config)) requireTool(tool);
   checkEnvFile();
   checkKeychain(config);
   checkMainTree(config);
-  checkDocker(config);
+  checkSandbox(config);
   if (sessionAlive(config)) {
     throw new StartError(`Session ${socket(config)} is already running: sandcastle-loop watch`);
   }
@@ -154,7 +176,8 @@ function start(config: HarnessConfig): void {
   if (!sessionAlive(config)) {
     throw new StartError(`Loop exited right after start: the tokens could not be read inside tmux (see ${LOOP_LOG_PATH}).`);
   }
-  console.log(`Loop running in tmux session ${session} (socket ${session}), branch ${batchBranch(config)}. Log: ${LOOP_LOG_PATH}`);
+  const where = config.sandbox === "host" ? `on the host (Claude config in ${CLAUDE_HOME_PATH})` : `in Docker image ${config.image}`;
+  console.log(`Loop running in tmux session ${session} (socket ${session}), branch ${batchBranch(config)}, agent ${where}. Log: ${LOOP_LOG_PATH}`);
   console.log(`Watch: ./.sandcastle/node_modules/.bin/sandcastle-loop watch   (detach Ctrl-b d)`);
   console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop`);
 }
@@ -207,12 +230,14 @@ async function main(): Promise<void> {
       status(config);
       return;
     case "check":
-      for (const tool of ["tmux", "docker", "caffeinate", "security", "git"]) requireTool(tool);
+      for (const tool of requiredTools(config)) requireTool(tool);
       checkEnvFile();
       checkKeychain(config);
       checkMainTree(config);
-      checkDocker(config);
-      console.log(`Preflight passed for ${config.project} (image ${config.image}, socket ${socket(config)}).`);
+      checkSandbox(config);
+      console.log(
+        `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}).`,
+      );
       return;
     case "run": {
       // Internal: the tmux command runs this in the session.

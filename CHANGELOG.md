@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- `sandbox` config field: `docker` (default, unchanged) or `host`, which runs
+  the agent directly on the loop machine through sandcastle's `noSandbox()`
+  for repos whose toolchain only exists there (Xcode, macOS SDKs). Host mode
+  gives the agent a private `CLAUDE_CONFIG_DIR` (`.sandcastle/claude-home/`),
+  requires `claude` on `PATH` and gh as git's credential helper, skips the
+  Docker checks and does not run `gh auth setup-git`.
+
 ## 0.2.0
 
 - Optional `notify` config field: a shell command the supervisor runs on loop

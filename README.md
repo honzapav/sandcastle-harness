@@ -32,6 +32,7 @@ reset, resumes on the same branch).
    .sandcastle/worktrees/
    .sandcastle/node_modules/
    .sandcastle/prompt.generated.md
+   .sandcastle/claude-home/
    ```
 
 2. GitHub labels: `ready-for-agent`, `ralph-tracking`, `human-only` (names
@@ -55,12 +56,14 @@ reset, resumes on the same branch).
    per repo; a PAT shared between loops silently gives every loop the same
    permissions.
 
-4. `(cd .sandcastle && npm ci)`, then build the image:
+4. `(cd .sandcastle && npm ci)`, then build the image (`sandbox: docker`):
 
    ```bash
    ./.sandcastle/node_modules/.bin/sandcastle docker build-image \
      --image-name sandcastle:<project> --dockerfile .sandcastle/Dockerfile
    ```
+
+   With `sandbox: host` there is no image and no Dockerfile; see Host mode.
 
 ## Config
 
@@ -69,7 +72,8 @@ reset, resumes on the same branch).
 | Key | Default | Meaning |
 |---|---|---|
 | `project` | required | Short id; tmux socket and session are `sandcastle-<project>` |
-| `image` | `sandcastle:<project>` | Docker image |
+| `sandbox` | `docker` | `docker`: isolated container over the worktree. `host`: the agent runs directly on the loop machine — see Host mode |
+| `image` | `sandcastle:<project>` | Docker image (`sandbox: docker`) |
 | `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
 | `model` | `claude-sonnet-5` | Claude model; `SANDCASTLE_MODEL` overrides |
@@ -88,6 +92,27 @@ reset, resumes on the same branch).
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
 `SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
+
+### Host mode
+
+`"sandbox": "host"` runs the agent on the loop machine itself, for repos whose
+toolchain exists only there (Xcode and the macOS SDKs for a Swift app). The
+agent gets the same worktree under `.sandcastle/worktrees/` and the same
+tokens, as its process environment. What differs:
+
+- No isolation. Claude Code runs with `--dangerously-skip-permissions` as the
+  login user; everything that user can reach, the agent can reach. Use it on a
+  machine that holds nothing the agent must not touch.
+- `CLAUDE_CONFIG_DIR` points at `.sandcastle/claude-home/` (gitignored), so the
+  agent sees none of the machine's own Claude profile: no MCP servers, hooks,
+  skills or memory. The directory is created empty at each supervisor start.
+- `claude` must be on `PATH` (checked at start), and git's global credential
+  helper must be gh (`gh auth setup-git`, once per machine; checked at start).
+  gh serves `GH_TOKEN` from the environment, so pushes and PRs use the loop's
+  PAT, not the machine's gh login.
+- `sandboxSetup` commands run on the host in the worktree; `gh auth setup-git`
+  is not run (it would rewrite the machine's global git config).
+- Docker is not required or checked.
 
 ### Notifications
 
@@ -191,6 +216,9 @@ the repo's Dockerfile changed.
 - **`Could not fetch from origin (reusing worktree ...)`** in `loop.log` is
   the host git talking to origin with the host credentials; harmless, the
   agent syncs with `origin/<main>` inside the container.
+- **`Host mode needs gh as the git credential helper`.** Run `gh auth setup-git`
+  on the loop machine once; the launcher checks for `gh auth git-credential`
+  in the global `credential.helper`.
 - **`Missing Docker image`.** Build it with the command the launcher prints.
   Over ssh run `docker logout` first if the credential helper fails on a
   locked keychain.

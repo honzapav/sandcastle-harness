@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
-import { applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
+import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
+import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
 import { isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, writePrompt } from "./prompt.mts";
@@ -81,6 +84,25 @@ export async function runSupervisor(
 
   const promptFile = writePrompt(config, repoRoot);
 
+  // The tokens travel as agent environment, never via files. Docker: container
+  // env. Host: process env of the agent, plus a private Claude config dir so
+  // the agent inherits none of the machine's MCP servers, hooks or skills.
+  const agentEnv = {
+    CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
+    GH_TOKEN: githubToken,
+    ...config.sandboxEnv,
+  };
+  const claudeHome = resolve(repoRoot, CLAUDE_HOME_PATH);
+  if (config.sandbox === "host") mkdirSync(claudeHome, { recursive: true });
+  const makeSandbox = () =>
+    config.sandbox === "host"
+      ? noSandbox({ env: { ...agentEnv, CLAUDE_CONFIG_DIR: claudeHome } })
+      : docker({ imageName: config.image, env: agentEnv });
+  // gh auth setup-git wires GH_TOKEN into git inside the container (branch
+  // push, PR). On the host git already uses gh as its credential helper
+  // (checked at start); rewriting the global config there is not ours to do.
+  const setupCommands = config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }];
+
   let otherFailures = 0;
   let limitWaits = 0;
 
@@ -103,16 +125,7 @@ export async function runSupervisor(
     try {
       const result = await runAgent({
         name: `worker-${runNumber}`,
-        // Isolated Docker container over a bind-mounted worktree. The tokens
-        // travel as container env, never via files.
-        sandbox: docker({
-          imageName: config.image,
-          env: {
-            CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
-            GH_TOKEN: githubToken,
-            ...config.sandboxEnv,
-          },
-        }),
+        sandbox: makeSandbox(),
         // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
         agent: claudeCode(config.model),
         promptFile,
@@ -125,8 +138,7 @@ export async function runSupervisor(
         hooks: {
           sandbox: {
             onSandboxReady: [
-              // gh auth setup-git wires GH_TOKEN into git (branch push, PR).
-              { command: "gh auth setup-git" },
+              ...setupCommands,
               // Sandcastle's default hook timeout is 60 s; a cold `npm ci`
               // or a first cargo fetch exceeds it and would burn the whole
               // iteration, so setup commands get 10 minutes each.

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
 import { COMPLETE_SIGNAL } from "./prompt.mts";
-import { runSupervisor, type AgentRunResult } from "./supervisor.mts";
+import { runSupervisor, type AgentRunResult, type SupervisorDeps } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
@@ -112,4 +112,51 @@ test("without notify in config the supervisor behaves as before", async () => {
     runSupervisor(config, root, { ...baseDeps, runAgent: async () => okResult() }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
+});
+
+test("host mode runs the agent without a container, with a private Claude config dir and no gh auth setup-git", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({ project: "hostproj", keychain: { githubToken: "test.github" }, sandbox: "host", maxRuns: 1 });
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.ok(seen);
+  const sandbox = seen.sandbox as { tag: string; env: Record<string, string> };
+  assert.equal(sandbox.tag, "none");
+  assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, join(root, ".sandcastle", "claude-home"));
+  assert.equal(sandbox.env.GH_TOKEN, process.env.GH_TOKEN);
+  assert.ok(existsSync(join(root, ".sandcastle", "claude-home")));
+  const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);
+  assert.deepEqual(commands, []);
+});
+
+test("docker mode keeps the container sandbox and gh auth setup-git", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({ project: "dockerproj", keychain: { githubToken: "test.github" }, sandboxSetup: ["npm ci"], maxRuns: 1 });
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.ok(seen);
+  const sandbox = seen.sandbox as { tag: string; env: Record<string, string> };
+  assert.notEqual(sandbox.tag, "none");
+  assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, undefined);
+  const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);
+  assert.deepEqual(commands, ["gh auth setup-git", "npm ci"]);
+  assert.ok(!existsSync(join(root, ".sandcastle", "claude-home")));
 });

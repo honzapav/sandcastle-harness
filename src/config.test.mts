@@ -78,3 +78,12 @@ test("batch branch is dated unless pinned", () => {
   assert.equal(batchBranch(c, {}, now), "ralph/backlog-2026-08-30");
   assert.equal(batchBranch(c, { SANDCASTLE_BRANCH: "ralph/backlog-2026-08-28" }, now), "ralph/backlog-2026-08-28");
 });
+
+test("sandbox defaults to docker and accepts host", () => {
+  assert.equal(normalizeConfig(minimal).sandbox, "docker");
+  assert.equal(normalizeConfig({ ...minimal, sandbox: "host" }).sandbox, "host");
+});
+
+test("rejects an unknown sandbox", () => {
+  assert.throws(() => normalizeConfig({ ...minimal, sandbox: "podman" }), ConfigError);
+});

@@ -6,7 +6,13 @@ import { resolve } from "node:path";
 export interface HarnessConfig {
   /** Short id; tmux socket and session are `sandcastle-<project>`. */
   project: string;
-  /** Docker image the agent runs in. Default `sandcastle:<project>`. */
+  /**
+   * Where the agent runs. `docker`: an isolated container over the bind-mounted
+   * worktree (default). `host`: directly on the loop machine (no isolation),
+   * for repos whose toolchain only exists there (Xcode, macOS SDKs).
+   */
+  sandbox: "docker" | "host";
+  /** Docker image the agent runs in (`sandbox: docker`). Default `sandcastle:<project>`. */
   image: string;
   /** macOS Keychain service names the loop reads its tokens from. */
   keychain: {
@@ -54,10 +60,13 @@ export interface HarnessConfig {
 export const CONFIG_PATH = ".sandcastle/config.json";
 export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
 export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
+/** Claude Code config dir for `sandbox: host`: the agent must not see the machine's own profile. */
+export const CLAUDE_HOME_PATH = ".sandcastle/claude-home";
 
 export class ConfigError extends Error {}
 
 const DEFAULTS = {
+  sandbox: "docker" as const,
   model: "claude-sonnet-5",
   branchPrefix: "ralph/backlog",
   maxIterations: 10,
@@ -140,11 +149,15 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     }
   }
 
+  const sandbox = raw.sandbox === undefined ? DEFAULTS.sandbox : raw.sandbox;
+  if (sandbox !== "docker" && sandbox !== "host") throw new ConfigError('sandbox must be "docker" or "host"');
+
   const requireMain = raw.requireMain === undefined ? DEFAULTS.requireMain : raw.requireMain;
   if (typeof requireMain !== "boolean") throw new ConfigError("requireMain must be a boolean");
 
   return {
     project,
+    sandbox,
     image: nonEmptyString(raw.image, "image", `sandcastle:${project}`),
     keychain,
     model: nonEmptyString(raw.model, "model", DEFAULTS.model),
