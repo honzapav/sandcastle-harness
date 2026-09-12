@@ -129,7 +129,7 @@ test("host mode runs the agent without a container, with a private Claude config
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.ok(seen);
-  const sandbox = seen.sandbox as { tag: string; env: Record<string, string> };
+  const sandbox = seen.sandbox as unknown as { tag: string; env: Record<string, string> };
   assert.equal(sandbox.tag, "none");
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, join(root, ".sandcastle", "claude-home"));
   assert.equal(sandbox.env.GH_TOKEN, process.env.GH_TOKEN);
@@ -153,7 +153,7 @@ test("docker mode keeps the container sandbox and gh auth setup-git", async () =
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.ok(seen);
-  const sandbox = seen.sandbox as { tag: string; env: Record<string, string> };
+  const sandbox = seen.sandbox as unknown as { tag: string; env: Record<string, string> };
   assert.notEqual(sandbox.tag, "none");
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, undefined);
   const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);

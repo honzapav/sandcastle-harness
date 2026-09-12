@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Host-mode supervisor test typechecks (v0.3.0 shipped with a `tsc` error in the test file only).
+
 ## 0.3.0
 
 - `sandbox` config field: `docker` (default, unchanged) or `host`, which runs
