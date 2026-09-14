@@ -19,6 +19,7 @@ const config = normalizeConfig({
   labels: { ready: "agent-ready", tracking: "batch", humanOnly: "humans" },
   commitPrefix: "BOT",
   mainBranch: "develop",
+  instructionsFile: "AGENTS.md",
 });
 
 test("fills labels, prefix, main branch and the project section", () => {
@@ -32,6 +33,8 @@ test("fills labels, prefix, main branch and the project section", () => {
   assert.match(prompt, /--grep="BOT"/);
   assert.match(prompt, /`BOT: <summary>`/);
   assert.match(prompt, /git merge origin\/develop/);
+  assert.match(prompt, /Read before writing code: `AGENTS\.md`/);
+  assert.doesNotMatch(prompt, /CLAUDE\.md/);
   assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);
   assert.ok(prompt.includes(COMPLETE_SIGNAL));
   assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);

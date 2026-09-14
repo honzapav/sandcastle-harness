@@ -14,6 +14,7 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.maxRuns, 24);
   assert.deepEqual(c.labels, { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only" });
   assert.equal(c.commitPrefix, "RALPH");
+  assert.equal(c.instructionsFile, "CLAUDE.md");
   assert.equal(c.mainBranch, "main");
   assert.equal(c.requireMain, true);
   assert.deepEqual(c.sandboxSetup, []);
@@ -28,8 +29,10 @@ test("keeps explicit values", () => {
     sandboxEnv: { TEST_DATABASE_URL: "postgresql://x" },
     hostPreStart: ["npx supabase db reset --local"],
     labels: { ready: "agent-ready" },
+    instructionsFile: "AGENTS.md",
     requireMain: false,
   });
+  assert.equal(c.instructionsFile, "AGENTS.md");
   assert.equal(c.image, "sandcastle:custom");
   assert.equal(c.model, "claude-opus-5");
   assert.deepEqual(c.sandboxSetup, ["pnpm install --frozen-lockfile"]);

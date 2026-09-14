@@ -18,7 +18,7 @@ Tracking issues add order, dependencies and operating rules for the issues they 
 
 # Ground yourself first (every iteration)
 
-Read before writing code: `CLAUDE.md` (repo truth: dev loop, release conventions, security rules, gotchas), the issue body and its comments via `gh issue view <N> --comments` (re-read every iteration; review is asynchronous), and the design spec the issue links to.
+Read before writing code: `{{INSTRUCTIONS_FILE}}` (repo truth: dev loop, release conventions, security rules, gotchas), the issue body and its comments via `gh issue view <N> --comments` (re-read every iteration; review is asynchronous), and the design spec the issue links to.
 
 # Task
 

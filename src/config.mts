@@ -52,6 +52,8 @@ export interface HarnessConfig {
   commitPrefix: string;
   /** Repo-relative path of the project section appended to the prompt core. */
   promptProject: string;
+  /** Agent instruction file the prompt tells the agent to read first (`CLAUDE.md`, `AGENTS.md`). */
+  instructionsFile: string;
   /** Branch the agent branches from and merges back into via PR. */
   mainBranch: string;
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
@@ -85,6 +87,7 @@ const DEFAULTS = {
   labels: { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only" },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
+  instructionsFile: "CLAUDE.md",
   mainBranch: "main",
   requireMain: true,
 };
@@ -112,6 +115,7 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
     "labels",
     "commitPrefix",
     "promptProject",
+    "instructionsFile",
     "mainBranch",
     "requireMain",
     "notify",
@@ -228,6 +232,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     labels,
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
+    instructionsFile: nonEmptyString(raw.instructionsFile, "instructionsFile", DEFAULTS.instructionsFile),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),

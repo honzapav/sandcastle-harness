@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `instructionsFile` config field (default `CLAUDE.md`): the instruction file the prompt core tells the agent to read first, so a repo driven by `AGENTS.md` does not point the agent at a file it does not have.
 - The loop continues on the newest batch branch whose PR into `mainBranch` is still open instead of opening a new dated branch and PR every day; a new dated branch starts only when no batch is under review. `SANDCASTLE_BRANCH` still pins one. `start` and `status` show which branch applies.
 - Optional `maxHours` config field (`SANDCASTLE_MAX_HOURS` overrides): a wall-clock deadline from supervisor start. Past it the loop stops with a `stopped` notification instead of starting another run or entering a limit wait or backoff that would end after the deadline.
 - The `run-finished` message names the issues the run's commits close (`3 commits closing #12, #15`), read from the commit messages' closing keywords.

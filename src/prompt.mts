@@ -26,6 +26,7 @@ export function assemblePrompt(config: HarnessConfig, repoRoot: string): string 
     LABEL_HUMAN_ONLY: config.labels.humanOnly,
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
+    INSTRUCTIONS_FILE: config.instructionsFile,
     PROJECT_SECTION: project,
   };
   const out = core.replace(/\{\{([A-Z_]+)\}\}/g, (match, key: string) => {

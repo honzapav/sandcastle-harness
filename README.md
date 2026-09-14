@@ -90,6 +90,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `labels` | see above | `ready`, `tracking`, `humanOnly` |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
+| `instructionsFile` | `CLAUDE.md` | Instruction file the prompt tells the agent to read first (`AGENTS.md` for repos written for other agents) |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
@@ -186,8 +187,8 @@ carries them. A `.sandcastle/.env` with a non-empty value makes `start` refuse.
 ## Prompt
 
 `prompt/core.md` is shared: context (open issues as number, title and
-labels; tracking issues; recent commits), grounding (the picked issue is
-read with `gh issue view`), issue selection, workflow, rules, done. The repo's
+labels; tracking issues; recent commits), grounding (`instructionsFile`,
+the picked issue via `gh issue view`), issue selection, workflow, rules, done. The repo's
 `prompt.project.md` is inserted under `# Project` and holds what differs per
 repo: the gate command, test locations, what counts as documentation, repo
 rules (UI language, security boundaries, what only a human can verify). The
