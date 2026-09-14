@@ -4,6 +4,10 @@
   "image": "sandcastle:myrepo",
   "keychain": {
     "claudeToken": "sandcastle.claude-code.oauth-token",
+    "claudeTokens": {
+      "osobni": "sandcastle.claude-code.oauth-token",
+      "tempo": "sandcastle.claude-code.oauth-token.tempo"
+    },
     "githubToken": "sandcastle.myrepo.github-pat"
   },
   "model": "claude-sonnet-5",

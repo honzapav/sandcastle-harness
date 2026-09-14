@@ -50,6 +50,11 @@ reset, resumes on the same branch).
    ```
 
    Claude token: `claude setup-token` under the account the loop should bill.
+   One entry per account you want to be able to run on, named in
+   `keychain.claudeTokens`; `sandcastle-loop start <profile>` picks between
+   them. The token carries the account on its own -- the loop never reads a
+   `CLAUDE_CONFIG_DIR` profile directory, so which profile minted the token is
+   the only thing that decides what it bills.
    GitHub: a fine-grained PAT with the repo selected under *Only select
    repositories* and Contents, Issues, Pull requests: read and write. A
    public repo is readable by any PAT, writable only when selected. One PAT
@@ -74,7 +79,8 @@ reset, resumes on the same branch).
 | `project` | required | Short id; tmux socket and session are `sandcastle-<project>` |
 | `sandbox` | `docker` | `docker`: isolated container over the worktree. `host`: the agent runs directly on the loop machine — see Host mode |
 | `image` | `sandcastle:<project>` | Docker image (`sandbox: docker`) |
-| `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token |
+| `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token used when `start` gets no profile |
+| `keychain.claudeTokens` | `{}` | Profile -> Keychain service, selected by `start <profile>`. An unknown profile is refused, never defaulted |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
 | `model` | `claude-sonnet-5` | Claude model; `SANDCASTLE_MODEL` overrides |
 | `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; `SANDCASTLE_BRANCH` pins one |
@@ -149,6 +155,11 @@ ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop stat
 ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop stop'
 ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop check'    # preflight only
 ```
+
+`start <profile>` runs on that profile's Claude token (a key of
+`keychain.claudeTokens`); without one it uses `keychain.claudeToken`, as
+before. The profile is a Keychain lookup only -- one loop per project either
+way, so switching accounts means `stop` and `start <other>`.
 
 `start` runs the preflight (tools, Keychain entries, working tree on
 `mainBranch` and equal to origin, Docker daemon and image, `hostPreStart`),

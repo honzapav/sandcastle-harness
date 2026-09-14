@@ -16,7 +16,14 @@ export interface HarnessConfig {
   image: string;
   /** macOS Keychain service names the loop reads its tokens from. */
   keychain: {
+    /** Claude token used when `start` is given no profile. */
     claudeToken: string;
+    /**
+     * Claude token per profile, selected by `sandcastle-loop start <profile>`.
+     * The profile decides which account the loop bills and logs against; it is
+     * only a Keychain lookup, the agent itself never sees a profile directory.
+     */
+    claudeTokens: Record<string, string>;
     githubToken: string;
   };
   /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
@@ -104,6 +111,19 @@ function positiveInt(value: unknown, key: string, fallback: number): number {
   return value;
 }
 
+function claudeTokens(value: unknown): Record<string, string> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new ConfigError("keychain.claudeTokens must be an object of profile -> Keychain service name");
+  const out: Record<string, string> = {};
+  for (const [profile, service] of Object.entries(value)) {
+    if (!ID_RE.test(profile)) {
+      throw new ConfigError(`keychain.claudeTokens key '${profile}' must match /^[a-z0-9][a-z0-9-]*$/ (it is typed as a start argument)`);
+    }
+    out[profile] = nonEmptyString(service, `keychain.claudeTokens.${profile}`);
+  }
+  return out;
+}
+
 function nonEmptyString(value: unknown, key: string, fallback?: string): string {
   if (value === undefined) {
     if (fallback !== undefined) return fallback;
@@ -128,6 +148,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   if (!isRecord(keychainRaw)) throw new ConfigError("keychain must be an object with claudeToken and githubToken");
   const keychain = {
     claudeToken: nonEmptyString(keychainRaw.claudeToken, "keychain.claudeToken", "sandcastle.claude-code.oauth-token"),
+    claudeTokens: claudeTokens(keychainRaw.claudeTokens),
     githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
   };
 
@@ -206,4 +227,22 @@ export function batchBranch(config: HarnessConfig, env: NodeJS.ProcessEnv = proc
   if (env.SANDCASTLE_BRANCH) return env.SANDCASTLE_BRANCH;
   const today = now.toLocaleDateString("sv-SE"); // YYYY-MM-DD
   return `${config.branchPrefix}-${today}`;
+}
+
+/**
+ * Keychain service holding the Claude token for this start. No profile keeps
+ * today's single-entry behaviour; a profile must be one this repo declares,
+ * so a typo cannot silently fall back to another account's token.
+ */
+export function resolveClaudeTokenService(config: HarnessConfig, profile?: string): string {
+  if (profile === undefined) return config.keychain.claudeToken;
+  const known = Object.keys(config.keychain.claudeTokens);
+  if (known.length === 0) {
+    throw new ConfigError(`No profiles configured: add keychain.claudeTokens to ${CONFIG_PATH} before starting with '${profile}'.`);
+  }
+  const service = config.keychain.claudeTokens[profile];
+  if (service === undefined) {
+    throw new ConfigError(`Unknown profile '${profile}'. Configured: ${known.sort().join(", ")}.`);
+  }
+  return service;
 }

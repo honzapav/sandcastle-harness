@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, type HarnessConfig } from "./config.mts";
+import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, resolveClaudeTokenService, type HarnessConfig } from "./config.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -60,8 +60,8 @@ function checkEnvFile(): void {
   }
 }
 
-function checkKeychain(config: HarnessConfig): void {
-  const services = [config.keychain.claudeToken, config.keychain.githubToken];
+function checkKeychain(config: HarnessConfig, claudeService: string): void {
+  const services = [claudeService, config.keychain.githubToken];
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
@@ -144,12 +144,12 @@ function runHostPreStart(config: HarnessConfig): void {
 // this process's, so exporting the tokens here would be dropped or, on a
 // server shared with another loop, replaced by that loop's tokens. PATH is
 // passed for the same reason.
-function loopCommand(config: HarnessConfig): string {
+function loopCommand(config: HarnessConfig, claudeService: string): string {
   const path = process.env.PATH ?? "";
   if (path.includes("'")) throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
   return [
     `export PATH='${path}'`,
-    `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${config.keychain.claudeToken}' -w)"`,
+    `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${claudeService}' -w)"`,
     `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
     `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
     `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
@@ -159,10 +159,11 @@ function loopCommand(config: HarnessConfig): string {
   ].join("\n");
 }
 
-function start(config: HarnessConfig): void {
+function start(config: HarnessConfig, profile?: string): void {
+  const claudeService = resolveClaudeTokenService(config, profile);
   for (const tool of requiredTools(config)) requireTool(tool);
   checkEnvFile();
-  checkKeychain(config);
+  checkKeychain(config, claudeService);
   checkMainTree(config);
   checkSandbox(config);
   if (sessionAlive(config)) {
@@ -172,14 +173,16 @@ function start(config: HarnessConfig): void {
   mkdirSync(".sandcastle/logs", { recursive: true });
 
   const session = socket(config);
-  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config)], { inherit: true });
+  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config, claudeService)], { inherit: true });
   if (created.status !== 0) throw new StartError("tmux new-session failed.");
   spawnSync("sleep", ["2"]);
   if (!sessionAlive(config)) {
     throw new StartError(`Loop exited right after start: the tokens could not be read inside tmux (see ${LOOP_LOG_PATH}).`);
   }
   const where = config.sandbox === "host" ? `on the host (Claude config in ${CLAUDE_HOME_PATH})` : `in Docker image ${config.image}`;
-  console.log(`Loop running in tmux session ${session} (socket ${session}), branch ${batchBranch(config)}, agent ${where}. Log: ${LOOP_LOG_PATH}`);
+  console.log(
+    `Loop running in tmux session ${session} (socket ${session}), branch ${batchBranch(config)}, agent ${where}, Claude token ${profile ?? "default"} (${claudeService}). Log: ${LOOP_LOG_PATH}`,
+  );
   console.log(`Watch: ./.sandcastle/node_modules/.bin/sandcastle-loop watch   (detach Ctrl-b d)`);
   console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop`);
 }
@@ -210,17 +213,19 @@ function status(config: HarnessConfig): void {
 }
 
 function usage(): never {
-  console.error("usage: sandcastle-loop <start|stop|watch|status|check>");
+  console.error("usage: sandcastle-loop <start|stop|watch|status|check> [profile]");
+  console.error("  profile: a key of keychain.claudeTokens, picking which account's Claude token the loop runs on");
   process.exit(2);
 }
 
 async function main(): Promise<void> {
   const command = process.argv[2];
   if (!command) usage();
+  const profile = process.argv[3];
   const config = loadConfig();
   switch (command) {
     case "start":
-      start(config);
+      start(config, profile);
       return;
     case "stop":
       stop(config);
@@ -231,16 +236,18 @@ async function main(): Promise<void> {
     case "status":
       status(config);
       return;
-    case "check":
+    case "check": {
+      const claudeService = resolveClaudeTokenService(config, profile);
       for (const tool of requiredTools(config)) requireTool(tool);
       checkEnvFile();
-      checkKeychain(config);
+      checkKeychain(config, claudeService);
       checkMainTree(config);
       checkSandbox(config);
       console.log(
-        `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}).`,
+        `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
       );
       return;
+    }
     case "run": {
       // Internal: the tmux command runs this in the session.
       const { runSupervisor } = await import("./supervisor.mts");

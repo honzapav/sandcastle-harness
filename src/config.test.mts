@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ConfigError, applyEnvOverrides, batchBranch, normalizeConfig } from "./config.mts";
+import { ConfigError, applyEnvOverrides, batchBranch, normalizeConfig, resolveClaudeTokenService } from "./config.mts";
 
 const minimal = { project: "portuni", keychain: { githubToken: "sandcastle.portuni.github-pat" } };
 
@@ -86,4 +86,47 @@ test("sandbox defaults to docker and accepts host", () => {
 
 test("rejects an unknown sandbox", () => {
   assert.throws(() => normalizeConfig({ ...minimal, sandbox: "podman" }), ConfigError);
+});
+
+const withProfiles = {
+  ...minimal,
+  keychain: {
+    githubToken: "sandcastle.portuni.github-pat",
+    claudeTokens: {
+      osobni: "sandcastle.claude-code.oauth-token",
+      tempo: "sandcastle.claude-code.oauth-token.tempo",
+      jrd: "sandcastle.claude-code.oauth-token.jrd",
+    },
+  },
+};
+
+test("no profiles configured by default", () => {
+  assert.deepEqual(normalizeConfig(minimal).keychain.claudeTokens, {});
+});
+
+test("a profile selects its own Keychain service", () => {
+  const c = normalizeConfig(withProfiles);
+  assert.equal(resolveClaudeTokenService(c, "tempo"), "sandcastle.claude-code.oauth-token.tempo");
+  assert.equal(resolveClaudeTokenService(c, "jrd"), "sandcastle.claude-code.oauth-token.jrd");
+});
+
+test("no profile keeps the single-entry default", () => {
+  assert.equal(resolveClaudeTokenService(normalizeConfig(withProfiles)), "sandcastle.claude-code.oauth-token");
+  assert.equal(resolveClaudeTokenService(normalizeConfig(minimal)), "sandcastle.claude-code.oauth-token");
+});
+
+test("an unknown profile is refused, never silently defaulted", () => {
+  const c = normalizeConfig(withProfiles);
+  assert.throws(() => resolveClaudeTokenService(c, "tepmo"), (e: unknown) => e instanceof ConfigError && /Configured: jrd, osobni, tempo/.test((e as Error).message));
+});
+
+test("a profile without any claudeTokens map is refused", () => {
+  assert.throws(() => resolveClaudeTokenService(normalizeConfig(minimal), "tempo"), ConfigError);
+});
+
+test("rejects a profile key that cannot be typed as an argument", () => {
+  assert.throws(
+    () => normalizeConfig({ ...minimal, keychain: { githubToken: "g", claudeTokens: { "Tempo Osobni": "s" } } }),
+    ConfigError,
+  );
 });
