@@ -41,8 +41,8 @@ function eventLines(path: string): string[] {
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n") : [];
 }
 
-const okResult = (): AgentRunResult => ({ stdout: "", completionSignal: COMPLETE_SIGNAL, iterations: [1], commits: [] });
-const incompleteResult = (): AgentRunResult => ({ stdout: "", completionSignal: undefined, iterations: [1], commits: [] });
+const okResult = (): AgentRunResult => ({ stdout: "", completionSignal: COMPLETE_SIGNAL, iterations: [{}], commits: [] });
+const incompleteResult = (): AgentRunResult => ({ stdout: "", completionSignal: undefined, iterations: [{}], commits: [] });
 
 const baseDeps = {
   exit: (code: number): never => {
@@ -144,6 +144,51 @@ test("limit wording in the output of a finished run is not a limit", async () =>
     "run-started 2/2 testproj",
     "run-finished 2/2 testproj",
     "complete 2/2 testproj",
+  ]);
+});
+
+test("logs each iteration's token consumption and sums it into run-finished", async () => {
+  const root = makeRepoRoot();
+  const messages = join(root, "messages.txt");
+  const config = normalizeConfig({
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    notify: `[ "$SANDCASTLE_EVENT" = run-finished ] && printf '%s\\n' "$SANDCASTLE_MESSAGE" >> ${messages}; true`,
+  });
+  const assistant = (id: string, usage: Record<string, number>) => JSON.stringify({ type: "assistant", message: { id, usage } });
+  const session1 = join(root, "s1.jsonl");
+  writeFileSync(session1, [
+    assistant("m1", { input_tokens: 10, cache_creation_input_tokens: 1000, cache_read_input_tokens: 0, output_tokens: 100 }),
+    assistant("m1", { input_tokens: 10, cache_creation_input_tokens: 1000, cache_read_input_tokens: 0, output_tokens: 100 }),
+    assistant("m2", { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 1000, output_tokens: 200 }),
+  ].join("\n"));
+  const logged: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => logged.push(line);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async () => ({
+          ...okResult(),
+          iterations: [
+            { sessionFilePath: session1 },
+            { usage: { inputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 2000, outputTokens: 50 } },
+            {},
+          ],
+        }),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    console.log = original;
+  }
+  assert.ok(logged.some((l) => l.includes("Iteration 1/3 tokens: in 20, cache write 1.0k, cache read 1.0k, out 300.")), logged.join("\n"));
+  assert.ok(logged.some((l) => l.includes("Iteration 2/3 tokens: in 5, cache write 0, cache read 2.0k, out 50.")), logged.join("\n"));
+  assert.ok(logged.some((l) => l.includes("Iteration 3/3 tokens: no usage data")), logged.join("\n"));
+  assert.deepEqual(eventLines(messages), [
+    "Run finished: 3 iterations, 0 commits, tokens in 25, cache write 1.0k, cache read 3.0k, out 350 (1 iterations without data).",
   ]);
 });
 

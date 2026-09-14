@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
@@ -9,6 +9,7 @@ import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } 
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, writePrompt } from "./prompt.mts";
+import { ZERO_USAGE, addUsage, formatUsage, parseSessionTotals, type TokenUsage } from "./usage.mts";
 
 // Supervisor: run() in a limit-survival loop. A Claude subscription usage
 // limit aborts the run; the supervisor waits for the reset and continues on
@@ -44,12 +45,50 @@ function requireToken(name: string): string {
   return value;
 }
 
+/** The slice of sandcastle's IterationResult the supervisor reads. */
+export interface AgentIteration {
+  /** Host path of the captured session JSONL; the source of the iteration's consumption. */
+  sessionFilePath?: string;
+  /** Last assistant message only (context window at the end); fallback when no session was captured. */
+  usage?: TokenUsage;
+}
+
 /** The slice of sandcastle's run() result the supervisor reads. */
 export interface AgentRunResult {
   stdout: string;
   completionSignal: string | undefined;
-  iterations: unknown[];
+  iterations: AgentIteration[];
   commits: unknown[];
+}
+
+function iterationUsage(iteration: AgentIteration): TokenUsage | undefined {
+  if (iteration.sessionFilePath && existsSync(iteration.sessionFilePath)) {
+    try {
+      const total = parseSessionTotals(readFileSync(iteration.sessionFilePath, "utf8"));
+      if (total) return total;
+    } catch {
+      // unreadable session file: fall through to the snapshot
+    }
+  }
+  return iteration.usage;
+}
+
+/** Logs each iteration's consumption; returns the run total and how many iterations had no data. */
+function logUsage(iterations: AgentIteration[]): { total: TokenUsage; unknown: number } {
+  let total = ZERO_USAGE;
+  let unknown = 0;
+  iterations.forEach((iteration, index) => {
+    const usage = iterationUsage(iteration);
+    const label = `Iteration ${index + 1}/${iterations.length} tokens`;
+    if (!usage) {
+      unknown++;
+      log(`${label}: no usage data (session not captured).`);
+      return;
+    }
+    total = addUsage(total, usage);
+    log(`${label}: ${formatUsage(usage)}.`);
+  });
+  return { total, unknown };
 }
 
 /** Injection points for tests; production uses the defaults. */
@@ -147,7 +186,9 @@ export async function runSupervisor(
         },
       });
       completed = result.completionSignal !== undefined;
-      const finishMessage = `Run finished: ${result.iterations.length} iterations, ${result.commits.length} commits.`;
+      const usage = logUsage(result.iterations);
+      const usageNote = usage.unknown === result.iterations.length ? "tokens unknown" : `tokens ${formatUsage(usage.total)}${usage.unknown ? ` (${usage.unknown} iterations without data)` : ""}`;
+      const finishMessage = `Run finished: ${result.iterations.length} iterations, ${result.commits.length} commits, ${usageNote}.`;
       log(finishMessage);
       await notify("run-finished", finishMessage);
     } catch (e) {

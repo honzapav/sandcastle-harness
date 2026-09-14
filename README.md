@@ -161,8 +161,10 @@ newer tag than the one running (see Upgrade), then runs the preflight (tools, Ke
 image when it is missing or older than `.sandcastle/Dockerfile`,
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
-`.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
-(agent). `stop` kills the session; the worktree and the batch branch stay and
+`.sandcastle/logs/loop.log` (supervisor, including one `Iteration N/M tokens`
+line per iteration: input, cache write, cache read, output, summed over the
+captured Claude session) and `.sandcastle/logs/<branch>-worker-N.log`
+(agent). The `run-finished` notification carries the run's token total. `stop` kills the session; the worktree and the batch branch stay and
 the next `start` on the same day resumes them.
 
 ### How the tokens travel

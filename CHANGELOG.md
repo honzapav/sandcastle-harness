@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Token consumption is logged per iteration in `loop.log` (summed over the captured session JSONL, deduplicated by message id) and the run total goes into the `run-finished` message.
 - Prompt core lists the backlog as number, title and labels only; the agent reads the issue it picked with `gh issue view <N> --comments`. Bodies and comments of the whole backlog no longer enter the context every iteration.
 - `start` and `check` build the Docker image when it is missing or `.sandcastle/Dockerfile` is newer than the image (same `sandcastle docker build-image` call the README documented as a manual step).
 - `start` and `check` compare the harness tag pinned in `.sandcastle/package.json` with the installed version; on a mismatch they run `npm ci` in `.sandcastle` and restart from the fresh install. A lockfile still resolving the old commit is reported with the regenerate command instead of looping.
