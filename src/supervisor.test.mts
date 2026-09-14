@@ -147,7 +147,7 @@ test("limit wording in the output of a finished run is not a limit", async () =>
   ]);
 });
 
-test("logs each iteration's token consumption and sums it into run-finished", async () => {
+test("run-finished carries per-iteration token totals and the issues the commits close", async () => {
   const root = makeRepoRoot();
   const messages = join(root, "messages.txt");
   const config = normalizeConfig({
@@ -177,7 +177,9 @@ test("logs each iteration's token consumption and sums it into run-finished", as
             { usage: { inputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 2000, outputTokens: 50 } },
             {},
           ],
+          commits: [{ sha: "a1" }, { sha: "b2" }, { sha: "c3" }],
         }),
+        commitMessage: (sha) => ({ a1: "RALPH: retry on 429\n\nRefs #40", b2: "RALPH: auth fail-fast\n\nCloses #15", c3: "RALPH: unknown keys\n\nfixes #12" })[sha] ?? "",
       }),
       (e: unknown) => e instanceof ExitError && e.code === 0,
     );
@@ -188,7 +190,7 @@ test("logs each iteration's token consumption and sums it into run-finished", as
   assert.ok(logged.some((l) => l.includes("Iteration 2/3 tokens: in 5, cache write 0, cache read 2.0k, out 50.")), logged.join("\n"));
   assert.ok(logged.some((l) => l.includes("Iteration 3/3 tokens: no usage data")), logged.join("\n"));
   assert.deepEqual(eventLines(messages), [
-    "Run finished: 3 iterations, 0 commits, tokens in 25, cache write 1.0k, cache read 3.0k, out 350 (1 iterations without data).",
+    "Run finished: 3 iterations, 3 commits closing #12, #15, tokens in 25, cache write 1.0k, cache read 3.0k, out 350 (1 iterations without data).",
   ]);
 });
 

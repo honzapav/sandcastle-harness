@@ -7,6 +7,7 @@ import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
+import { closedIssues, formatIssues } from "./issues.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, writePrompt } from "./prompt.mts";
 import { ZERO_USAGE, addUsage, formatUsage, parseSessionTotals, type TokenUsage } from "./usage.mts";
@@ -23,8 +24,8 @@ function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${message}`);
 }
 
-function git(args: string[]): string {
-  return execFileSync("git", args, { encoding: "utf8" }).trim();
+function git(args: string[], cwd?: string): string {
+  return execFileSync("git", args, { encoding: "utf8", cwd }).trim();
 }
 
 // Progress is measured by movement of the batch branch ref, not by run()'s
@@ -58,7 +59,8 @@ export interface AgentRunResult {
   stdout: string;
   completionSignal: string | undefined;
   iterations: AgentIteration[];
-  commits: unknown[];
+  /** SHAs only; the messages come from git (the worktree shares the repo's object store). */
+  commits: { sha: string }[];
 }
 
 function iterationUsage(iteration: AgentIteration): TokenUsage | undefined {
@@ -96,6 +98,8 @@ export interface SupervisorDeps {
   runAgent?: (options: Parameters<typeof run>[0]) => Promise<AgentRunResult>;
   exit?: (code: number) => never;
   sleep?: (ms: number) => Promise<void>;
+  /** Full commit message of a SHA in the repo; "" when unreadable. */
+  commitMessage?: (sha: string) => string;
 }
 
 export async function runSupervisor(
@@ -106,6 +110,15 @@ export async function runSupervisor(
   const runAgent = deps.runAgent ?? run;
   const exit: (code: number) => never = deps.exit ?? process.exit;
   const wait = deps.sleep ?? ((ms: number) => sleep(ms));
+  const commitMessage =
+    deps.commitMessage ??
+    ((sha: string) => {
+      try {
+        return git(["show", "-s", "--format=%B", sha], repoRoot);
+      } catch {
+        return "";
+      }
+    });
   const config = applyEnvOverrides(baseConfig);
   const branch = batchBranch(config);
   const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
@@ -188,7 +201,9 @@ export async function runSupervisor(
       completed = result.completionSignal !== undefined;
       const usage = logUsage(result.iterations);
       const usageNote = usage.unknown === result.iterations.length ? "tokens unknown" : `tokens ${formatUsage(usage.total)}${usage.unknown ? ` (${usage.unknown} iterations without data)` : ""}`;
-      const finishMessage = `Run finished: ${result.iterations.length} iterations, ${result.commits.length} commits, ${usageNote}.`;
+      const closed = closedIssues(result.commits.map((commit) => commitMessage(commit.sha)));
+      const commitsNote = `${result.commits.length} commits${closed.length ? ` closing ${formatIssues(closed)}` : ""}`;
+      const finishMessage = `Run finished: ${result.iterations.length} iterations, ${commitsNote}, ${usageNote}.`;
       log(finishMessage);
       await notify("run-finished", finishMessage);
     } catch (e) {

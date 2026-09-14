@@ -164,7 +164,9 @@ tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
 `.sandcastle/logs/loop.log` (supervisor, including one `Iteration N/M tokens`
 line per iteration: input, cache write, cache read, output, summed over the
 captured Claude session) and `.sandcastle/logs/<branch>-worker-N.log`
-(agent). The `run-finished` notification carries the run's token total. `stop` kills the session; the worktree and the batch branch stay and
+(agent). The `run-finished` notification carries the issues the run's commits
+close (`Closes #N` and the other GitHub closing keywords) and the run's token
+total. `stop` kills the session; the worktree and the batch branch stay and
 the next `start` on the same day resumes them.
 
 ### How the tokens travel
