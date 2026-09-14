@@ -84,6 +84,43 @@ const DEFAULTS = {
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
+// Every key config.json may carry. A key outside this list is a typo or a
+// field from another harness version; silently ignoring it means the loop
+// runs with a default the operator believes they overrode.
+const KNOWN_KEYS: Record<string, readonly string[]> = {
+  "": [
+    "project",
+    "sandbox",
+    "image",
+    "keychain",
+    "model",
+    "branchPrefix",
+    "maxIterations",
+    "maxRuns",
+    "idleTimeoutSeconds",
+    "sandboxSetup",
+    "sandboxEnv",
+    "hostPreStart",
+    "labels",
+    "commitPrefix",
+    "promptProject",
+    "mainBranch",
+    "requireMain",
+    "notify",
+  ],
+  keychain: ["claudeToken", "githubToken"],
+  labels: ["ready", "tracking", "humanOnly"],
+};
+
+function rejectUnknownKeys(value: Record<string, unknown>, section: string): void {
+  const known = KNOWN_KEYS[section];
+  const unknown = Object.keys(value).filter((key) => !known.includes(key));
+  if (unknown.length === 0) return;
+  const where = section === "" ? "config" : section;
+  const names = unknown.map((key) => (section === "" ? key : `${section}.${key}`)).join(", ");
+  throw new ConfigError(`unknown ${where} key${unknown.length > 1 ? "s" : ""}: ${names} (known: ${known.join(", ")})`);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -118,6 +155,7 @@ function nonEmptyString(value: unknown, key: string, fallback?: string): string 
 /** Validates a parsed config object and fills defaults. */
 export function normalizeConfig(raw: unknown): HarnessConfig {
   if (!isRecord(raw)) throw new ConfigError("config must be a JSON object");
+  rejectUnknownKeys(raw, "");
 
   const project = nonEmptyString(raw.project, "project");
   if (!ID_RE.test(project)) {
@@ -126,6 +164,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
 
   const keychainRaw = raw.keychain;
   if (!isRecord(keychainRaw)) throw new ConfigError("keychain must be an object with claudeToken and githubToken");
+  rejectUnknownKeys(keychainRaw, "keychain");
   const keychain = {
     claudeToken: nonEmptyString(keychainRaw.claudeToken, "keychain.claudeToken", "sandcastle.claude-code.oauth-token"),
     githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
@@ -133,6 +172,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
 
   const labelsRaw = raw.labels === undefined ? {} : raw.labels;
   if (!isRecord(labelsRaw)) throw new ConfigError("labels must be an object");
+  rejectUnknownKeys(labelsRaw, "labels");
   const labels = {
     ready: nonEmptyString(labelsRaw.ready, "labels.ready", DEFAULTS.labels.ready),
     tracking: nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),

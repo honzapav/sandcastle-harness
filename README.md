@@ -91,6 +91,9 @@ with a limit message waits for the reset and resumes on the same branch).
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
+Unknown keys are refused at start (`unknown config key: ...`), so a typo
+cannot silently leave a default in force.
+
 `SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
 
 ### Host mode

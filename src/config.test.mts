@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { ConfigError, applyEnvOverrides, batchBranch, normalizeConfig } from "./config.mts";
 
@@ -86,4 +87,16 @@ test("sandbox defaults to docker and accepts host", () => {
 
 test("rejects an unknown sandbox", () => {
   assert.throws(() => normalizeConfig({ ...minimal, sandbox: "podman" }), ConfigError);
+});
+
+test("rejects unknown keys instead of ignoring them", () => {
+  assert.throws(() => normalizeConfig({ ...minimal, maxIteration: 5 }), /unknown config key: maxIteration \(known: project, /);
+  assert.throws(() => normalizeConfig({ ...minimal, foo: 1, bar: 2 }), /unknown config keys: foo, bar/);
+  assert.throws(() => normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, github: "x" } }), /unknown keychain key: keychain.github/);
+  assert.throws(() => normalizeConfig({ ...minimal, labels: { ready: "r", human: "h" } }), /unknown labels key: labels.human/);
+});
+
+test("the template config carries only known keys", () => {
+  const template = JSON.parse(readFileSync(new URL("../templates/config.json", import.meta.url), "utf8"));
+  assert.doesNotThrow(() => normalizeConfig(template));
 });
