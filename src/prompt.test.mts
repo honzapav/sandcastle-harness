@@ -24,7 +24,9 @@ const config = normalizeConfig({
 test("fills labels, prefix, main branch and the project section", () => {
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assemblePrompt(config, root);
-  assert.match(prompt, /--label agent-ready --limit 100/);
+  assert.match(prompt, /--label agent-ready --limit 100 --json number,title,labels /);
+  assert.doesNotMatch(prompt, /--label agent-ready [^\n]*--json [a-z,]*(body|comments)/, "the backlog list must not pull issue bodies or comments into every iteration");
+  assert.match(prompt, /gh issue view <N> --comments/);
   assert.match(prompt, /--label batch --limit 10/);
   assert.match(prompt, /Never pick a `humans` issue/);
   assert.match(prompt, /--grep="BOT"/);

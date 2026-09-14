@@ -2,9 +2,9 @@
 
 ## Open, agent-ready issues
 
-!`gh issue list --state open --label {{LABEL_READY}} --limit 100 --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`
+!`gh issue list --state open --label {{LABEL_READY}} --limit 100 --json number,title,labels --jq '[.[] | {number, title, labels: [.labels[].name]}]'`
 
-This list is the sole source of truth for what work exists. Each issue carries its own acceptance criteria (Gherkin) and QA procedure; implement what the issue asks for, nothing more.
+This list is the sole source of truth for what work exists. It carries numbers, titles and labels only; the body of the issue you pick (acceptance criteria in Gherkin, QA procedure) and its comments come from `gh issue view <N> --comments`, read after you have picked. Implement what the issue asks for, nothing more.
 
 ## Tracking issues
 
@@ -18,7 +18,7 @@ Tracking issues add order, dependencies and operating rules for the issues they 
 
 # Ground yourself first (every iteration)
 
-Read before writing code: `CLAUDE.md` (repo truth: dev loop, release conventions, security rules, gotchas), the issue body and its comments (re-read every iteration; review is asynchronous), and the design spec the issue links to.
+Read before writing code: `CLAUDE.md` (repo truth: dev loop, release conventions, security rules, gotchas), the issue body and its comments via `gh issue view <N> --comments` (re-read every iteration; review is asynchronous), and the design spec the issue links to.
 
 # Task
 

@@ -178,8 +178,9 @@ carries them. A `.sandcastle/.env` with a non-empty value makes `start` refuse.
 
 ## Prompt
 
-`prompt/core.md` is shared: context (open issues, tracking issues, recent
-commits), grounding, issue selection, workflow, rules, done. The repo's
+`prompt/core.md` is shared: context (open issues as number, title and
+labels; tracking issues; recent commits), grounding (the picked issue is
+read with `gh issue view`), issue selection, workflow, rules, done. The repo's
 `prompt.project.md` is inserted under `# Project` and holds what differs per
 repo: the gate command, test locations, what counts as documentation, repo
 rules (UI language, security boundaries, what only a human can verify). The
