@@ -153,7 +153,8 @@ ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop stop
 ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop check'    # preflight only
 ```
 
-`start` runs the preflight (tools, Keychain entries, working tree on
+`start` first reinstalls the harness when `.sandcastle/package.json` pins a
+newer tag than the one running (see Upgrade), then runs the preflight (tools, Keychain entries, working tree on
 `mainBranch` and equal to origin, Docker daemon and image, `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
@@ -196,8 +197,11 @@ a plain `npm install` keeps the old commit sha in `package-lock.json` and
 `npm ci` on the loop machine then installs the old version) and commit
 `package.json` + `package-lock.json`. Check the resolved sha in the lockfile
 against `git rev-parse <tag>` here. On the loop machine `git pull
---ff-only` and `(cd .sandcastle && npm ci)`; the image needs a rebuild only when
-the repo's Dockerfile changed.
+--ff-only`; the next `start` (or `check`) notices that the pin and the
+installed version differ, runs `npm ci` in `.sandcastle` itself and restarts
+from the fresh install. When the lockfile was not regenerated, `npm ci`
+installs the old commit again and `start` refuses with the regenerate
+command. The image needs a rebuild only when the repo's Dockerfile changed.
 
 ## Troubleshooting
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `start` and `check` compare the harness tag pinned in `.sandcastle/package.json` with the installed version; on a mismatch they run `npm ci` in `.sandcastle` and restart from the fresh install. A lockfile still resolving the old commit is reported with the regenerate command instead of looping.
 - `config.json` validation rejects unknown keys (top level, `keychain`, `labels`) with the list of known ones; a typo no longer silently leaves a default in force.
 - A run failing on authentication (401, invalid or expired token, `not logged in`) stops the loop at once with a `stopped` notification instead of walking the 5+10+20+40+80+160 minute failure backoff.
 - Usage-limit detection reads only the error of a failed run (stderr or the final `result` event of the iteration that exited non-zero), never the output of a finished run. An issue about rate limiting or a test printing 429 no longer parks the loop for 30 minutes.

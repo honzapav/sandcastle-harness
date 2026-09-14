@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, type HarnessConfig } from "./config.mts";
+import { SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -12,6 +13,10 @@ import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, 
 
 const BIN = fileURLToPath(new URL("../bin/sandcastle-loop", import.meta.url));
 const ENV_FILE = ".sandcastle/.env";
+const SANDCASTLE_DIR = ".sandcastle";
+// Set on the re-executed launcher after a self-reinstall so a lockfile that
+// still resolves the old version cannot loop the install forever.
+const REEXEC_ENV = "SANDCASTLE_LOOP_REEXEC";
 const IMAGE_BUILD_HINT = (image: string) =>
   `  ./.sandcastle/node_modules/.bin/sandcastle docker build-image --image-name ${image} --dockerfile .sandcastle/Dockerfile`;
 
@@ -108,6 +113,36 @@ function checkHostGit(): void {
   }
 }
 
+// After a pin bump the launcher would run from the previous install until
+// someone reinstalls by hand. Compare the pin with the running version; when
+// they differ, reinstall and hand over to the fresh copy with the same
+// arguments. A lockfile that still resolves the old sha leaves the install
+// stale after `npm ci`; that needs the regenerate step from README/Upgrade.
+function syncHarnessInstall(): void {
+  const state = harnessInstallState(process.cwd());
+  if (!installIsStale(state) || state === null) return;
+  const mismatch = `${SANDCASTLE_PACKAGE_PATH} pins harness v${state.pinned}, the installed harness is v${state.installed}`;
+  if (process.env[REEXEC_ENV]) {
+    throw new StartError(
+      `${mismatch} even after npm ci: the lockfile still resolves the old commit. Regenerate it:\n` +
+        `  (cd ${SANDCASTLE_DIR} && rm -rf package-lock.json node_modules && npm install) and commit package.json + package-lock.json.`,
+    );
+  }
+  console.log(`${mismatch}; running npm ci in ${SANDCASTLE_DIR}.`);
+  const install = spawnSync("npm", ["ci"], { cwd: SANDCASTLE_DIR, stdio: "inherit" });
+  if (install.status !== 0) throw new StartError(`npm ci in ${SANDCASTLE_DIR} failed (${install.status}); the harness stays at v${state.installed}.`);
+  const now = installedHarnessVersion();
+  if (now === state.installed) {
+    throw new StartError(
+      `${mismatch} even after npm ci: the lockfile still resolves the old commit. Regenerate it:\n` +
+        `  (cd ${SANDCASTLE_DIR} && rm -rf package-lock.json node_modules && npm install) and commit package.json + package-lock.json.`,
+    );
+  }
+  console.log(`Harness v${now} installed; restarting sandcastle-loop ${process.argv.slice(2).join(" ")} from it.`);
+  const rerun = spawnSync(BIN, process.argv.slice(2), { stdio: "inherit", env: { ...process.env, [REEXEC_ENV]: "1" } });
+  process.exit(rerun.status ?? 1);
+}
+
 function requiredTools(config: HarnessConfig): string[] {
   const shared = ["tmux", "caffeinate", "security", "git", "gh"];
   return config.sandbox === "host" ? [...shared, "claude"] : [...shared, "docker"];
@@ -160,6 +195,7 @@ function loopCommand(config: HarnessConfig): string {
 }
 
 function start(config: HarnessConfig): void {
+  syncHarnessInstall();
   for (const tool of requiredTools(config)) requireTool(tool);
   checkEnvFile();
   checkKeychain(config);
@@ -232,13 +268,14 @@ async function main(): Promise<void> {
       status(config);
       return;
     case "check":
+      syncHarnessInstall();
       for (const tool of requiredTools(config)) requireTool(tool);
       checkEnvFile();
       checkKeychain(config);
       checkMainTree(config);
       checkSandbox(config);
       console.log(
-        `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}).`,
+        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}).`,
       );
       return;
     case "run": {
