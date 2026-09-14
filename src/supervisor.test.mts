@@ -49,6 +49,7 @@ const baseDeps = {
     throw new ExitError(code);
   },
   sleep: async () => {},
+  openPullRequestHeads: () => [] as string[],
 };
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
@@ -244,6 +245,31 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
   );
   assert.deepEqual(eventLines(events), ["run-started 1/5", "run-failed 1/5", "stopped 1/5"]);
   assert.deepEqual(sleeps, [], "the 30-minute fallback wait would end past the 1-hour deadline");
+});
+
+test("resumes the batch branch whose PR is still open", async () => {
+  const root = makeRepoRoot();
+  const out = join(root, "branch.txt");
+  const config = normalizeConfig({
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    notify: `[ "$SANDCASTLE_EVENT" = run-started ] && printf '%s\\n' "$SANDCASTLE_BRANCH" >> ${out}; true`,
+  });
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      openPullRequestHeads: () => ["ralph/backlog-2000-01-01"],
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(eventLines(out), ["ralph/backlog-2000-01-01"]);
+  assert.deepEqual(seen?.branchStrategy, { type: "branch", branch: "ralph/backlog-2000-01-01" });
 });
 
 test("without notify in config the supervisor behaves as before", async () => {

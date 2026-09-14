@@ -9,8 +9,8 @@ Built on [`@ai-hero/sandcastle`](https://github.com/mattpocock/sandcastle):
 the agent (Claude Code, subscription auth) runs in a Docker container over a
 bind-mounted git worktree, works through GitHub issues labelled
 `ready-for-agent` one per iteration, commits to a batch branch
-`ralph/backlog-YYYY-MM-DD`, pushes, opens or updates one PR per batch and
-never merges. The supervisor survives Claude usage limits (a run that fails
+`ralph/backlog-YYYY-MM-DD` (continued across days while its PR is open),
+pushes, opens or updates one PR per batch and never merges. The supervisor survives Claude usage limits (a run that fails
 with a limit message waits for the reset and resumes on the same branch).
 
 ## Install into a repo
@@ -79,7 +79,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
 | `model` | `claude-sonnet-5` | Claude model; `SANDCASTLE_MODEL` overrides |
-| `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; `SANDCASTLE_BRANCH` pins one |
+| `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
 | `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (limit waits and backoffs count). `SANDCASTLE_MAX_HOURS` overrides |
@@ -167,8 +167,10 @@ line per iteration: input, cache write, cache read, output, summed over the
 captured Claude session) and `.sandcastle/logs/<branch>-worker-N.log`
 (agent). The `run-finished` notification carries the issues the run's commits
 close (`Closes #N` and the other GitHub closing keywords) and the run's token
-total. `stop` kills the session; the worktree and the batch branch stay and
-the next `start` on the same day resumes them.
+total. `stop` kills the session; the worktree and the batch branch stay. The
+next `start` resumes the newest batch branch whose PR is still open (any
+day, so a batch under review keeps growing instead of a second PR opening
+beside it); with no open batch PR it starts today's branch.
 
 ### How the tokens travel
 

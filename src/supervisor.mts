@@ -5,7 +5,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
-import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
+import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
+import { CLAUDE_HOME_PATH, applyEnvOverrides, type HarnessConfig } from "./config.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
 import { createNotifier } from "./notify.mts";
@@ -102,6 +103,8 @@ export interface SupervisorDeps {
   commitMessage?: (sha: string) => string;
   /** Clock for the maxHours deadline. */
   now?: () => number;
+  /** Head branches of open PRs (batch branch resume); production asks gh. */
+  openPullRequestHeads?: () => string[];
 }
 
 export async function runSupervisor(
@@ -123,7 +126,9 @@ export async function runSupervisor(
     });
   const now = deps.now ?? Date.now;
   const config = applyEnvOverrides(baseConfig);
-  const branch = batchBranch(config);
+  const batch = resolveBatchBranch(config, deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)));
+  const branch = batch.branch;
+  if (batch.resumed) log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
   const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
   // stretched by limit waits and backoffs cannot run for days unnoticed.

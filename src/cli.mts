@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, type HarnessConfig } from "./config.mts";
+import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
+import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, loadConfig, type HarnessConfig } from "./config.mts";
 import { imageBuildReason, parseImageCreated } from "./image.mts";
 import { SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
 
@@ -30,6 +31,13 @@ class StartError extends Error {}
 
 function socket(config: HarnessConfig): string {
   return `sandcastle-${config.project}`;
+}
+
+// Same choice the supervisor makes: the newest batch branch with an open PR,
+// otherwise today's. The host gh login is enough to list PRs.
+function describeBatchBranch(config: HarnessConfig): string {
+  const batch = resolveBatchBranch(config, () => openPullRequestHeads(config));
+  return batch.resumed ? `${batch.branch} (resumed, its PR is open)` : batch.branch;
 }
 
 function tmux(config: HarnessConfig, args: string[], opts: { inherit?: boolean } = {}): { status: number | null; stdout: string } {
@@ -244,7 +252,7 @@ function start(config: HarnessConfig): void {
     throw new StartError(`Loop exited right after start: the tokens could not be read inside tmux (see ${LOOP_LOG_PATH}).`);
   }
   const where = config.sandbox === "host" ? `on the host (Claude config in ${CLAUDE_HOME_PATH})` : `in Docker image ${config.image}`;
-  console.log(`Loop running in tmux session ${session} (socket ${session}), branch ${batchBranch(config)}, agent ${where}. Log: ${LOOP_LOG_PATH}`);
+  console.log(`Loop running in tmux session ${session} (socket ${session}), branch ${describeBatchBranch(config)}, agent ${where}. Log: ${LOOP_LOG_PATH}`);
   console.log(`Watch: ./.sandcastle/node_modules/.bin/sandcastle-loop watch   (detach Ctrl-b d)`);
   console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop`);
 }
@@ -265,9 +273,10 @@ function watch(config: HarnessConfig): void {
 }
 
 function status(config: HarnessConfig): void {
-  const branch = batchBranch(config);
+  const batch = resolveBatchBranch(config, () => openPullRequestHeads(config));
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
-  console.log(`branch ${branch}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`);
+  const tip = spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { encoding: "utf8" }).stdout.trim() || "not created yet";
+  console.log(`branch ${batch.branch}${batch.resumed ? " (resumed, its PR is open)" : ""}: ${tip}`);
   if (existsSync(LOOP_LOG_PATH)) {
     const tail = readFileSync(LOOP_LOG_PATH, "utf8").trim().split("\n").slice(-5);
     console.log(`last loop.log lines:\n  ${tail.join("\n  ")}`);
