@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `start` and `check` build the Docker image when it is missing or `.sandcastle/Dockerfile` is newer than the image (same `sandcastle docker build-image` call the README documented as a manual step).
 - `start` and `check` compare the harness tag pinned in `.sandcastle/package.json` with the installed version; on a mismatch they run `npm ci` in `.sandcastle` and restart from the fresh install. A lockfile still resolving the old commit is reported with the regenerate command instead of looping.
 - `config.json` validation rejects unknown keys (top level, `keychain`, `labels`) with the list of known ones; a typo no longer silently leaves a default in force.
 - A run failing on authentication (401, invalid or expired token, `not logged in`) stops the loop at once with a `stopped` notification instead of walking the 5+10+20+40+80+160 minute failure backoff.

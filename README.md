@@ -56,7 +56,9 @@ with a limit message waits for the reset and resumes on the same branch).
    per repo; a PAT shared between loops silently gives every loop the same
    permissions.
 
-4. `(cd .sandcastle && npm ci)`, then build the image (`sandbox: docker`):
+4. `(cd .sandcastle && npm ci)`. The image (`sandbox: docker`) is built by
+   `start` when it is missing or when `.sandcastle/Dockerfile` is newer than
+   the image; to build it by hand:
 
    ```bash
    ./.sandcastle/node_modules/.bin/sandcastle docker build-image \
@@ -155,7 +157,8 @@ ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop chec
 
 `start` first reinstalls the harness when `.sandcastle/package.json` pins a
 newer tag than the one running (see Upgrade), then runs the preflight (tools, Keychain entries, working tree on
-`mainBranch` and equal to origin, Docker daemon and image, `hostPreStart`),
+`mainBranch` and equal to origin, Docker daemon, `hostPreStart`), builds the
+image when it is missing or older than `.sandcastle/Dockerfile`,
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
 `.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
@@ -201,7 +204,8 @@ against `git rev-parse <tag>` here. On the loop machine `git pull
 installed version differ, runs `npm ci` in `.sandcastle` itself and restarts
 from the fresh install. When the lockfile was not regenerated, `npm ci`
 installs the old commit again and `start` refuses with the regenerate
-command. The image needs a rebuild only when the repo's Dockerfile changed.
+command. The image is rebuilt by the next `start` when the repo's Dockerfile
+changed (its mtime is newer than the image).
 
 ## Troubleshooting
 
@@ -234,6 +238,7 @@ command. The image needs a rebuild only when the repo's Dockerfile changed.
 - **`Host mode needs gh as the git credential helper`.** Run `gh auth setup-git`
   on the loop machine once; the launcher checks for `gh auth git-credential`
   in the global `credential.helper`.
-- **`Missing Docker image`.** Build it with the command the launcher prints.
-  Over ssh run `docker logout` first if the credential helper fails on a
-  locked keychain.
+- **`Building sandcastle:<project> failed`.** Over ssh the Docker credential
+  helper needs the login keychain unlocked (`ssh -t`, the launcher prompts) or
+  `docker logout` first; the image build itself is the command the launcher
+  prints under `Build it by hand`.

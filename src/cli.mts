@@ -1,9 +1,10 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, type HarnessConfig } from "./config.mts";
+import { imageBuildReason, parseImageCreated } from "./image.mts";
 import { SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
@@ -12,13 +13,18 @@ import { SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installed
 // values never do.
 
 const BIN = fileURLToPath(new URL("../bin/sandcastle-loop", import.meta.url));
+// sandcastle's CLI: hoisted next to this package or nested under it.
+const SANDCASTLE_BIN_CANDIDATES = ["../../../.bin/sandcastle", "../node_modules/.bin/sandcastle"].map((rel) =>
+  fileURLToPath(new URL(rel, import.meta.url)),
+);
 const ENV_FILE = ".sandcastle/.env";
+const DOCKERFILE = ".sandcastle/Dockerfile";
 const SANDCASTLE_DIR = ".sandcastle";
 // Set on the re-executed launcher after a self-reinstall so a lockfile that
 // still resolves the old version cannot loop the install forever.
 const REEXEC_ENV = "SANDCASTLE_LOOP_REEXEC";
 const IMAGE_BUILD_HINT = (image: string) =>
-  `  ./.sandcastle/node_modules/.bin/sandcastle docker build-image --image-name ${image} --dockerfile .sandcastle/Dockerfile`;
+  `  ./.sandcastle/node_modules/.bin/sandcastle docker build-image --image-name ${image} --dockerfile ${DOCKERFILE}`;
 
 class StartError extends Error {}
 
@@ -156,13 +162,36 @@ function checkSandbox(config: HarnessConfig): void {
   checkDocker(config);
 }
 
+function imageCreated(image: string): Date | null {
+  const result = spawnSync("docker", ["image", "inspect", "--format", "{{.Created}}", image], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return result.status === 0 ? parseImageCreated(result.stdout ?? "") : null;
+}
+
+// The image is built the same way the README documents (sandcastle's
+// build-image aligns the container UID/GID with the host user), so a manual
+// build and an automatic one produce the same image.
+function buildImage(config: HarnessConfig, reason: string): void {
+  const sandcastleBin = SANDCASTLE_BIN_CANDIDATES.find((candidate) => existsSync(candidate));
+  if (!sandcastleBin) {
+    throw new StartError(`${reason}, and the sandcastle CLI was not found next to the harness. Build it by hand:\n${IMAGE_BUILD_HINT(config.image)}`);
+  }
+  console.log(`${reason}; building it (docker build over ${DOCKERFILE}).`);
+  const build = spawnSync(sandcastleBin, ["docker", "build-image", "--image-name", config.image, "--dockerfile", DOCKERFILE], { stdio: "inherit" });
+  if (build.status !== 0) throw new StartError(`Building ${config.image} failed (${build.status}). Over ssh the Docker credential helper needs the login keychain unlocked (ssh -t).`);
+  if (imageCreated(config.image) === null) throw new StartError(`Build finished but docker does not list ${config.image}.`);
+}
+
 function checkDocker(config: HarnessConfig): void {
   if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
     throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
   }
-  if (spawnSync("docker", ["image", "inspect", config.image], { stdio: "ignore" }).status !== 0) {
-    throw new StartError(`Missing Docker image ${config.image}. Build it:\n${IMAGE_BUILD_HINT(config.image)}`);
-  }
+  if (!existsSync(DOCKERFILE)) throw new StartError(`${DOCKERFILE} not found; copy templates/Dockerfile from the harness package.`);
+  const reason = imageBuildReason({ imageCreated: imageCreated(config.image), dockerfileModified: statSync(DOCKERFILE).mtime });
+  if (reason === "missing") buildImage(config, `Docker image ${config.image} is missing`);
+  else if (reason === "dockerfile-newer") buildImage(config, `${DOCKERFILE} is newer than image ${config.image}`);
 }
 
 function runHostPreStart(config: HarnessConfig): void {
