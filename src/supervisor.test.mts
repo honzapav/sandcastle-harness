@@ -105,6 +105,29 @@ test("notifies run-failed and limit-wait, then continues", async () => {
   ]);
 });
 
+test("limit wording in the output of a finished run is not a limit", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 2);
+  let calls = 0;
+  const runAgent = async (): Promise<AgentRunResult> => {
+    calls++;
+    // The agent worked on an issue about rate limiting; the run itself finished.
+    if (calls === 1) return { ...incompleteResult(), stdout: "Implemented retry on 429 Too Many Requests and rate limit headers." };
+    return okResult();
+  };
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/2 testproj",
+    "run-finished 1/2 testproj",
+    "run-started 2/2 testproj",
+    "run-finished 2/2 testproj",
+    "complete 2/2 testproj",
+  ]);
+});
+
 test("without notify in config the supervisor behaves as before", async () => {
   const root = makeRepoRoot();
   const config = normalizeConfig({ project: "testproj", keychain: { githubToken: "test.github" }, maxRuns: 1 });

@@ -10,8 +10,8 @@ the agent (Claude Code, subscription auth) runs in a Docker container over a
 bind-mounted git worktree, works through GitHub issues labelled
 `ready-for-agent` one per iteration, commits to a batch branch
 `ralph/backlog-YYYY-MM-DD`, pushes, opens or updates one PR per batch and
-never merges. The supervisor survives Claude usage limits (waits for the
-reset, resumes on the same branch).
+never merges. The supervisor survives Claude usage limits (a run that fails
+with a limit message waits for the reset and resumes on the same branch).
 
 ## Install into a repo
 
