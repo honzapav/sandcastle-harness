@@ -194,6 +194,58 @@ test("run-finished carries per-iteration token totals and the issues the commits
   ]);
 });
 
+test("maxHours stops the loop instead of starting a run past the deadline", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 5,
+    maxHours: 2,
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  let clock = 0;
+  const runAgent = async (): Promise<AgentRunResult> => {
+    clock += 1.5 * 3_600_000; // each run takes 90 minutes
+    return incompleteResult();
+  };
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent, now: () => clock }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/5",
+    "run-finished 1/5",
+    "run-started 2/5",
+    "run-finished 2/5",
+    "stopped 3/5",
+  ]);
+});
+
+test("maxHours stops instead of a limit wait that would end past the deadline", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 5,
+    maxHours: 1,
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  const sleeps: number[] = [];
+  let clock = 0;
+  const runAgent = async (): Promise<AgentRunResult> => {
+    clock += 50 * 60_000;
+    throw new Error("claude-code exited with code 1:\nYou've hit your usage limit, try later");
+  };
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent, now: () => clock, sleep: async (ms) => { sleeps.push(ms); } }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(eventLines(events), ["run-started 1/5", "run-failed 1/5", "stopped 1/5"]);
+  assert.deepEqual(sleeps, [], "the 30-minute fallback wait would end past the 1-hour deadline");
+});
+
 test("without notify in config the supervisor behaves as before", async () => {
   const root = makeRepoRoot();
   const config = normalizeConfig({ project: "testproj", keychain: { githubToken: "test.github" }, maxRuns: 1 });

@@ -100,6 +100,8 @@ export interface SupervisorDeps {
   sleep?: (ms: number) => Promise<void>;
   /** Full commit message of a SHA in the repo; "" when unreadable. */
   commitMessage?: (sha: string) => string;
+  /** Clock for the maxHours deadline. */
+  now?: () => number;
 }
 
 export async function runSupervisor(
@@ -119,9 +121,24 @@ export async function runSupervisor(
         return "";
       }
     });
+  const now = deps.now ?? Date.now;
   const config = applyEnvOverrides(baseConfig);
   const branch = batchBranch(config);
   const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
+  // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
+  // stretched by limit waits and backoffs cannot run for days unnoticed.
+  const deadline = config.maxHours === undefined ? Infinity : now() + config.maxHours * 3_600_000;
+  const deadlineReached = async (afterMs = 0): Promise<boolean> => {
+    if (now() + afterMs < deadline) return false;
+    const message =
+      afterMs > 0
+        ? `maxHours=${config.maxHours}: a ${Math.round(afterMs / 60_000)}-minute wait would end past the deadline; stopping. The remaining backlog needs manual review.`
+        : `maxHours=${config.maxHours} reached; stopping. The remaining backlog needs manual review.`;
+    log(message);
+    await notifier.send("stopped", message, lastRunId);
+    return true;
+  };
+  let lastRunId = `0/${config.maxRuns}`;
   const claudeToken = requireToken("CLAUDE_CODE_OAUTH_TOKEN");
   const githubToken = requireToken("GH_TOKEN");
 
@@ -160,12 +177,14 @@ export async function runSupervisor(
 
   for (let runNumber = 1; runNumber <= config.maxRuns; runNumber++) {
     const runId = `${runNumber}/${config.maxRuns}`;
+    lastRunId = runId;
+    if (await deadlineReached()) exit(1);
     // notify() runs the user's command from config and never throws; awaiting
     // it caps the added latency at the notify timeout and guarantees terminal
     // events go out before exit().
     const notify = (event: Parameters<typeof notifier.send>[0], message: string) => notifier.send(event, message, runId);
 
-    const startMessage = `Run ${runId} starting (model=${config.model}, maxIterations=${config.maxIterations}, branch=${branch}).`;
+    const startMessage = `Run ${runId} starting (model=${config.model}, maxIterations=${config.maxIterations}, branch=${branch}${config.maxHours === undefined ? "" : `, deadline=${new Date(deadline).toISOString()}`}).`;
     log(startMessage);
     await notify("run-started", startMessage);
 
@@ -242,6 +261,7 @@ export async function runSupervisor(
         exit(1);
       }
       const waitMs = parseResetWaitMs(failed.message) ?? LIMIT_FALLBACK_MS;
+      if (await deadlineReached(waitMs)) exit(1);
       const waitMessage = `Usage limit, waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`;
       log(waitMessage);
       await notify("limit-wait", waitMessage);
@@ -260,6 +280,7 @@ export async function runSupervisor(
         exit(1);
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
+      if (await deadlineReached(backoffMin * 60_000)) exit(1);
       log(`Non-limit failure ${otherFailures}/${FAILURE_BACKOFFS_MIN.length}, pausing ${backoffMin} minutes.`);
       await wait(backoffMin * 60_000);
       continue;

@@ -27,6 +27,13 @@ export interface HarnessConfig {
   maxIterations: number;
   /** Runs per supervisor lifetime. `SANDCASTLE_MAX_RUNS` overrides. */
   maxRuns: number;
+  /**
+   * Wall-clock cap on the supervisor, in hours from its start. maxRuns caps
+   * attempts, not time: limit waits and failure backoffs can stretch a loop
+   * over days. Past the deadline the loop stops instead of starting or
+   * waiting for another run. `SANDCASTLE_MAX_HOURS` overrides; unset: no cap.
+   */
+  maxHours?: number;
   /** Agent idle timeout; long for repos whose first build is quiet for minutes. */
   idleTimeoutSeconds: number;
   /** Commands run inside the sandbox after `gh auth setup-git`, before the agent starts. */
@@ -97,6 +104,7 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
     "branchPrefix",
     "maxIterations",
     "maxRuns",
+    "maxHours",
     "idleTimeoutSeconds",
     "sandboxSetup",
     "sandboxEnv",
@@ -137,6 +145,14 @@ function positiveInt(value: unknown, key: string, fallback: number): number {
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
     throw new ConfigError(`${key} must be a positive integer`);
+  }
+  return value;
+}
+
+function positiveNumber(value: unknown, key: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new ConfigError(`${key} must be a positive number`);
   }
   return value;
 }
@@ -204,6 +220,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     branchPrefix: nonEmptyString(raw.branchPrefix, "branchPrefix", DEFAULTS.branchPrefix),
     maxIterations: positiveInt(raw.maxIterations, "maxIterations", DEFAULTS.maxIterations),
     maxRuns: positiveInt(raw.maxRuns, "maxRuns", DEFAULTS.maxRuns),
+    maxHours: positiveNumber(raw.maxHours, "maxHours"),
     idleTimeoutSeconds: positiveInt(raw.idleTimeoutSeconds, "idleTimeoutSeconds", DEFAULTS.idleTimeoutSeconds),
     sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),
     sandboxEnv: sandboxEnvRaw as Record<string, string>,
@@ -238,6 +255,7 @@ export function applyEnvOverrides(config: HarnessConfig, env: NodeJS.ProcessEnv 
   if (env.SANDCASTLE_MODEL) out.model = env.SANDCASTLE_MODEL;
   if (env.SANDCASTLE_MAX_ITERATIONS) out.maxIterations = positiveInt(Number(env.SANDCASTLE_MAX_ITERATIONS), "SANDCASTLE_MAX_ITERATIONS", config.maxIterations);
   if (env.SANDCASTLE_MAX_RUNS) out.maxRuns = positiveInt(Number(env.SANDCASTLE_MAX_RUNS), "SANDCASTLE_MAX_RUNS", config.maxRuns);
+  if (env.SANDCASTLE_MAX_HOURS) out.maxHours = positiveNumber(Number(env.SANDCASTLE_MAX_HOURS), "SANDCASTLE_MAX_HOURS");
   return out;
 }
 

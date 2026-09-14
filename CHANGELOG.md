@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Optional `maxHours` config field (`SANDCASTLE_MAX_HOURS` overrides): a wall-clock deadline from supervisor start. Past it the loop stops with a `stopped` notification instead of starting another run or entering a limit wait or backoff that would end after the deadline.
 - The `run-finished` message names the issues the run's commits close (`3 commits closing #12, #15`), read from the commit messages' closing keywords.
 - Token consumption is logged per iteration in `loop.log` (summed over the captured session JSONL, deduplicated by message id) and the run total goes into the `run-finished` message.
 - Prompt core lists the backlog as number, title and labels only; the agent reads the issue it picked with `gh issue view <N> --comments`. Bodies and comments of the whole backlog no longer enter the context every iteration.
