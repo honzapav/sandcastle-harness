@@ -6,7 +6,8 @@
     "claudeToken": "sandcastle.claude-code.oauth-token",
     "claudeTokens": {
       "osobni": "sandcastle.claude-code.oauth-token",
-      "tempo": "sandcastle.claude-code.oauth-token.tempo"
+      "tempo": "sandcastle.claude-code.oauth-token-tempo",
+      "jrd": "skill.sandcastle-jrd.claude-oauth-token"
     },
     "githubToken": "sandcastle.myrepo.github-pat"
   },
