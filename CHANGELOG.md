@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A run failing on authentication (401, invalid or expired token, `not logged in`) stops the loop at once with a `stopped` notification instead of walking the 5+10+20+40+80+160 minute failure backoff.
 - Usage-limit detection reads only the error of a failed run (stderr or the final `result` event of the iteration that exited non-zero), never the output of a finished run. An issue about rate limiting or a test printing 429 no longer parks the loop for 30 minutes.
 
 ## 0.3.2
