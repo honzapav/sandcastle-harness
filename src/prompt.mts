@@ -15,8 +15,42 @@ export const ISSUE_DONE_SIGNAL = "<promise>ISSUE_DONE</promise>";
  * are filled here; `{{SCOPE}}` is left for sandcastle's promptArgs so the
  * shell expressions in the core stay verbatim for sandcastle to expand.
  */
+/** `\`a\`, \`b\` and \`c\`` -- the prompt reads them as prose, not as a list. */
+function inlineList(values: string[]): string {
+  const quoted = values.map((value) => `\`${value}\``);
+  if (quoted.length <= 1) return quoted.join("");
+  return `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
+}
+
+/**
+ * Sentences of the core that only apply to some repos. A project that has no
+ * value for one gets no sentence: a rule about runtimes it does not have is
+ * noise in every iteration's context.
+ */
+function optionalValues(config: HarnessConfig): Record<string, string | undefined> {
+  const vars = config.promptVars;
+  return {
+    RUNTIME_TARGETS: vars.runtimeTargets ? inlineList(vars.runtimeTargets) : undefined,
+    LESSONS_DOC: vars.lessonsDoc ? `\`${vars.lessonsDoc}\`` : undefined,
+    EVIDENCE_COMMANDS: vars.evidenceCommands ? inlineList(vars.evidenceCommands) : undefined,
+  };
+}
+
+/** Drops every line carrying a placeholder this repo has no value for. */
+function dropUnsetLines(core: string, optional: Record<string, string | undefined>): string {
+  const unset = Object.entries(optional)
+    .filter(([, value]) => value === undefined)
+    .map(([key]) => `{{${key}}}`);
+  if (unset.length === 0) return core;
+  return core
+    .split("\n")
+    .filter((line) => !unset.some((placeholder) => line.includes(placeholder)))
+    .join("\n");
+}
+
 export function assemblePrompt(config: HarnessConfig, repoRoot: string): string {
-  const core = readFileSync(CORE_PATH, "utf8");
+  const optional = optionalValues(config);
+  const core = dropUnsetLines(readFileSync(CORE_PATH, "utf8"), optional);
   const projectPath = resolve(repoRoot, config.promptProject);
   if (!existsSync(projectPath)) {
     throw new Error(`${config.promptProject} not found; copy templates/prompt.project.md from the harness package and fill it in`);
@@ -30,6 +64,7 @@ export function assemblePrompt(config: HarnessConfig, repoRoot: string): string 
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
     PROJECT_SECTION: project,
+    ...(Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined)) as Record<string, string>),
   };
   const out = core.replace(/\{\{([A-Z_]+)\}\}/g, (match, key: string) => {
     if (key === "SCOPE") return match;

@@ -102,6 +102,7 @@ reset, resumes on the same branch).
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
+| `promptVars` | `{}` | Values for the optional sentences of the prompt core: `runtimeTargets` (array), `lessonsDoc` (path), `evidenceCommands` (array). An unset one removes its sentence — see Prompt |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
@@ -293,6 +294,35 @@ repo: the gate command, test locations, what counts as documentation, repo
 rules (UI language, security boundaries, what only a human can verify). The
 assembled prompt is written to `.sandcastle/prompt.generated.md` at each
 supervisor start; do not edit it.
+
+The core also carries what "done" means: an issue's numbered items are its
+done-list (a partial leaves the issue open with a comment naming the item),
+the fix touches the code location the issue named or the PR says why not, a
+claim about a measurement or a test run comes with the line that proves it,
+and tests wait for a signal instead of sleeping. The PR body follows the
+template in the core: one section per issue, its evidence lines, and what was
+left out and why.
+
+Three sentences of the core are per-repo and disappear when `promptVars` does
+not set them:
+
+```json
+"promptVars": {
+  "runtimeTargets": ["local Node", "Cloudflare Workers"],
+  "lessonsDoc": "docs/lessons.md",
+  "evidenceCommands": ["npm test", "npm run bench"]
+}
+```
+
+- `runtimeTargets`: every behaviour change has to work in each of them, and
+  one left out is an open issue named in the PR title, never a note in docs.
+- `lessonsDoc`: read before a migration or a schema change.
+- `evidenceCommands`: their summary lines belong in the PR body of a change
+  they cover.
+
+A repo that sets none of them gets a prompt without those three lines, which
+is the point: a rule about runtimes a project does not have is noise in every
+iteration's context.
 
 Tracking issues (`ralph-tracking`): order and dependencies for the issues
 they list, operating rules, the batch PR title. All open tracking issues

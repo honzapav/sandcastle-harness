@@ -63,6 +63,19 @@ export interface HarnessConfig {
   pricing: Record<string, ModelPrice>;
   /** Commit message prefix; also the completion marker's grep key. */
   commitPrefix: string;
+  /**
+   * Values for the optional sentences of the prompt core. A value that is
+   * absent removes its sentence from the prompt, so no project carries a rule
+   * that does not apply to it.
+   */
+  promptVars: {
+    /** Runtimes every behaviour change has to work in (e.g. local Node and Cloudflare Workers). */
+    runtimeTargets?: string[];
+    /** Repo document with the lessons a migration or schema change must follow. */
+    lessonsDoc?: string;
+    /** Commands whose summary lines the PR body has to carry. */
+    evidenceCommands?: string[];
+  };
   /** Repo-relative path of the project section appended to the prompt core. */
   promptProject: string;
   /** Branch the agent branches from and merges back into via PR. */
@@ -169,6 +182,22 @@ function pricing(value: unknown): Record<string, ModelPrice> {
   return out;
 }
 
+function promptVars(value: unknown): HarnessConfig["promptVars"] {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new ConfigError("promptVars must be an object");
+  const out: HarnessConfig["promptVars"] = {};
+  if (value.runtimeTargets !== undefined) {
+    const list = stringList(value.runtimeTargets, "promptVars.runtimeTargets");
+    if (list.length > 0) out.runtimeTargets = list;
+  }
+  if (value.lessonsDoc !== undefined) out.lessonsDoc = nonEmptyString(value.lessonsDoc, "promptVars.lessonsDoc");
+  if (value.evidenceCommands !== undefined) {
+    const list = stringList(value.evidenceCommands, "promptVars.evidenceCommands");
+    if (list.length > 0) out.evidenceCommands = list;
+  }
+  return out;
+}
+
 function nonEmptyString(value: unknown, key: string, fallback?: string): string {
   if (value === undefined) {
     if (fallback !== undefined) return fallback;
@@ -239,6 +268,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     labels,
     pricing: pricing(raw.pricing),
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
+    promptVars: promptVars(raw.promptVars),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,

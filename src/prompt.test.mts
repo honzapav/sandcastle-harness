@@ -70,3 +70,49 @@ test("the core spends the context on the issue, not on re-reading", () => {
   assert.match(prompt, /Run the project's gate once the issue is implemented/);
   assert.match(prompt, /send it to a file and print the summary/);
 });
+
+test("a repo without promptVars gets the generic rules and none of the optional sentences", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"));
+  assert.match(prompt, /The numbered items of an issue are its done-list/);
+  assert.match(prompt, /never close an issue on a subset/);
+  assert.match(prompt, /the fix touches that location/);
+  assert.match(prompt, /A claim without the line that proves it is not done/);
+  assert.match(prompt, /never for a fixed sleep/);
+  assert.doesNotMatch(prompt, /Every behaviour change works in each of these runtimes/);
+  assert.doesNotMatch(prompt, /Before a migration or a schema change read/);
+  assert.doesNotMatch(prompt, /summary lines belong in the PR body/);
+  assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
+});
+
+test("promptVars fill the sentences that apply to the repo", () => {
+  const withVars = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g" },
+    promptVars: {
+      runtimeTargets: ["local Node", "Cloudflare Workers"],
+      lessonsDoc: "docs/lessons.md",
+      evidenceCommands: ["npm test", "npm run bench"],
+    },
+  });
+  const prompt = assemblePrompt(withVars, repoWithProjectSection("x"));
+  assert.match(prompt, /these runtimes: `local Node` and `Cloudflare Workers`\. One of them left out is an open issue/);
+  assert.match(prompt, /schema change read `docs\/lessons\.md` and follow it/);
+  assert.match(prompt, /: `npm test` and `npm run bench`\./);
+  assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
+});
+
+test("one variable set does not pull in the others", () => {
+  const onlyLessons = normalizeConfig({ project: "demo", keychain: { githubToken: "g" }, promptVars: { lessonsDoc: "LESSONS.md" } });
+  const prompt = assemblePrompt(onlyLessons, repoWithProjectSection("x"));
+  assert.match(prompt, /read `LESSONS\.md` and follow it/);
+  assert.doesNotMatch(prompt, /these runtimes/);
+  assert.doesNotMatch(prompt, /summary lines belong in the PR body/);
+});
+
+test("the PR body is a template with issues, evidence and what was left out", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"));
+  assert.match(prompt, /## Issue #<N> -- <title>/);
+  assert.match(prompt, /Evidence:\n     - `<command>`: <the summary line it printed>/);
+  assert.match(prompt, /Left out: <what the issue asked for and did not get, and why>/);
+  assert.doesNotMatch(prompt, /Closes referenced issues\. A human reviews and merges\."`/);
+});

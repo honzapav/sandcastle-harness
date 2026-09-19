@@ -30,6 +30,7 @@
   },
   "pricing": {},
   "commitPrefix": "RALPH",
+  "promptVars": {},
   "promptProject": ".sandcastle/prompt.project.md",
   "mainBranch": "main",
   "requireMain": true,

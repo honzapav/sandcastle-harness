@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `prompt/core.md` states what done means: the numbered items of an issue are
+  its done-list and a partial leaves the issue open, the fix touches the code
+  location the issue named or the PR says why not, a measurement or test run
+  the issue asked for comes with its line in the PR body, and tests wait for a
+  signal instead of a fixed sleep. The PR body is now a template (one section
+  per issue, evidence lines, what was left out) instead of a fixed one-liner.
+- New optional `promptVars` config field with `runtimeTargets`, `lessonsDoc`
+  and `evidenceCommands`. Each fills one sentence of the core; a value that is
+  not set removes its sentence from the prompt entirely.
 - Context budget. The agent's `settings.json` carries `autoCompactWindow`
   (new optional config field, default 25, percentage of the context window
   left when Claude Code compacts); `bashOutputMaxChars` stays at Claude
