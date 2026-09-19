@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { ModelPrice } from "./pricing.mts";
 
 // Per-repo behaviour of the loop. Everything else (launcher, supervisor,
 // prompt core) is shared and versioned in this package.
@@ -48,6 +49,11 @@ export interface HarnessConfig {
     tracking: string;
     humanOnly: string;
   };
+  /**
+   * Token prices in USD per million tokens, keyed by model id, overriding the
+   * built-in table used for the cost estimate in loop.log.
+   */
+  pricing: Record<string, ModelPrice>;
   /** Commit message prefix; also the completion marker's grep key. */
   commitPrefix: string;
   /** Repo-relative path of the project section appended to the prompt core. */
@@ -124,6 +130,29 @@ function claudeTokens(value: unknown): Record<string, string> {
   return out;
 }
 
+function priceNumber(value: unknown, key: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new ConfigError(`${key} must be a non-negative number (USD per million tokens)`);
+  }
+  return value;
+}
+
+function pricing(value: unknown): Record<string, ModelPrice> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new ConfigError("pricing must be an object of model id -> { input, output, cacheWrite?, cacheRead? }");
+  const out: Record<string, ModelPrice> = {};
+  for (const [model, price] of Object.entries(value)) {
+    if (!isRecord(price)) throw new ConfigError(`pricing.${model} must be an object with input and output`);
+    out[model] = {
+      input: priceNumber(price.input, `pricing.${model}.input`),
+      output: priceNumber(price.output, `pricing.${model}.output`),
+      ...(price.cacheWrite === undefined ? {} : { cacheWrite: priceNumber(price.cacheWrite, `pricing.${model}.cacheWrite`) }),
+      ...(price.cacheRead === undefined ? {} : { cacheRead: priceNumber(price.cacheRead, `pricing.${model}.cacheRead`) }),
+    };
+  }
+  return out;
+}
+
 function nonEmptyString(value: unknown, key: string, fallback?: string): string {
   if (value === undefined) {
     if (fallback !== undefined) return fallback;
@@ -190,6 +219,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     sandboxEnv: sandboxEnvRaw as Record<string, string>,
     hostPreStart: stringList(raw.hostPreStart, "hostPreStart"),
     labels,
+    pricing: pricing(raw.pricing),
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),

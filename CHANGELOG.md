@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Token usage, duration and an estimated cost per iteration in `loop.log`
+  (`Iteration 1/10 issue=#17 duration=18m32s in=... cost=$1.23`), with the run
+  totals on the `Run finished:` line. The issue number and the iteration's
+  clock come from the captured Claude Code session; an iteration without a
+  captured session logs `issue=-`/`duration=-` and still counts its tokens.
+- New `notify` event `issue-done` carrying the per-iteration line;
+  `run-finished` and `complete` carry the run totals.
+- `status` prints the totals of the current loop from `loop.log`; `check`
+  prints the price the cost estimate uses.
+- Optional `pricing` config field: token prices in USD per million tokens per
+  model id, overriding the built-in table (`src/pricing.mts`). Cache writes
+  cost 1.25x and cache reads 0.1x the input price unless given explicitly.
+  The account is a subscription, so the USD figure is a comparison unit, not
+  an invoice.
 - `start` and `check` build a missing Docker image themselves (`docker build`
   with the loop user's `AGENT_UID`/`AGENT_GID`, `.sandcastle` as the context)
   instead of printing the command for a human. The build runs with

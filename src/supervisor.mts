@@ -9,6 +9,19 @@ import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } 
 import { isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, writePrompt } from "./prompt.mts";
+import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
+import {
+  ZERO_USAGE,
+  addUsage,
+  costOf,
+  formatCost,
+  formatIterationLine,
+  formatRunTotals,
+  formatUsage,
+  issueNumberIn,
+  readSessionText,
+  sessionDurationMs,
+} from "./usage.mts";
 
 // Supervisor: run() in a limit-survival loop. A Claude subscription usage
 // limit aborts the run; the supervisor waits for the reset and continues on
@@ -44,11 +57,17 @@ function requireToken(name: string): string {
   return value;
 }
 
+/** The slice of sandcastle's per-iteration result the supervisor reads. */
+export interface AgentIteration {
+  readonly sessionFilePath?: string;
+  readonly usage?: TokenUsage;
+}
+
 /** The slice of sandcastle's run() result the supervisor reads. */
 export interface AgentRunResult {
   stdout: string;
   completionSignal: string | undefined;
-  iterations: unknown[];
+  iterations: AgentIteration[];
   commits: unknown[];
 }
 
@@ -70,6 +89,7 @@ export async function runSupervisor(
   const config = applyEnvOverrides(baseConfig);
   const branch = batchBranch(config);
   const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
+  const price = resolveModelPrice(config.model, config.pricing);
   const claudeToken = requireToken("CLAUDE_CODE_OAUTH_TOKEN");
   const githubToken = requireToken("GH_TOKEN");
 
@@ -120,6 +140,8 @@ export async function runSupervisor(
     let stdout = "";
     let failed: Error | null = null;
     let completed = false;
+    let runUsage = ZERO_USAGE;
+    const startedAt = Date.now();
     const tipBefore = branchTip(branch);
 
     try {
@@ -149,7 +171,27 @@ export async function runSupervisor(
       });
       stdout = result.stdout;
       completed = result.completionSignal !== undefined;
-      const finishMessage = `Run finished: ${result.iterations.length} iterations, ${result.commits.length} commits.`;
+      const runMs = Date.now() - startedAt;
+      // Sandcastle reports usage per iteration but no clock and no issue
+      // number; both come from the captured session JSONL, and for a
+      // single-iteration run from the run itself when there is no capture.
+      for (const [index, iteration] of result.iterations.entries()) {
+        const session = readSessionText(iteration.sessionFilePath);
+        const only = result.iterations.length === 1;
+        const usage = addUsage(ZERO_USAGE, iteration.usage);
+        const line = formatIterationLine({
+          iteration: index + 1,
+          iterations: result.iterations.length,
+          issue: (session === undefined ? undefined : issueNumberIn(session)) ?? (only ? issueNumberIn(result.stdout) : undefined),
+          durationMs: (session === undefined ? undefined : sessionDurationMs(session)) ?? (only ? runMs : undefined),
+          usage,
+          costUsd: costOf(usage, price),
+        });
+        runUsage = addUsage(runUsage, usage);
+        log(line);
+        await notify("issue-done", line);
+      }
+      const finishMessage = formatRunTotals(result.iterations.length, result.commits.length, runMs, runUsage, costOf(runUsage, price));
       log(finishMessage);
       await notify("run-finished", finishMessage);
     } catch (e) {
@@ -161,8 +203,9 @@ export async function runSupervisor(
     }
 
     if (completed) {
-      log("Agent reported COMPLETE, backlog empty.");
-      await notify("complete", "Agent reported COMPLETE, backlog empty.");
+      const completeMessage = `Agent reported COMPLETE, backlog empty. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
+      log(completeMessage);
+      await notify("complete", completeMessage);
       exit(0);
     }
 

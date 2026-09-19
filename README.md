@@ -99,6 +99,7 @@ reset, resumes on the same branch).
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured; on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
 | `labels` | see above | `ready`, `tracking`, `humanOnly` |
+| `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
@@ -128,11 +129,35 @@ tokens, as its process environment. What differs:
   is not run (it would rewrite the machine's global git config).
 - Docker is not required or checked.
 
+### Usage and cost
+
+Every finished iteration logs one line to `.sandcastle/logs/loop.log`:
+
+```
+[loop 2026-09-19T08:31:02.104Z] Iteration 1/10 issue=#17 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23
+[loop 2026-09-19T11:02:41.882Z] Run finished: 4 iterations, 6 commits, duration=2h31m39s in=... cost=$7.41
+```
+
+`issue` is the issue the iteration closed and `duration` its own clock, both
+read from the captured session; an iteration whose session was not captured
+logs `issue=-` and `duration=-` but still counts its tokens. `status` sums the
+lines of the current loop (the run since the last `Run 1/N starting`), and the
+`issue-done`, `run-finished` and `complete` notifications carry the same
+numbers.
+
+`cost` is an estimate: tokens times the model's list price, cache writes at
+1.25x and cache reads at 0.1x the input price unless `pricing` says otherwise.
+The loop runs on a Claude subscription, so the dollars are not an invoice —
+they are the unit that makes issues, models and projects comparable. A model
+the built-in table does not know logs `cost=n/a` until `pricing` gives it a
+price; `check` prints which price is in use.
+
 ### Notifications
 
 With `notify` set, the supervisor runs the command on the host at every
-lifecycle event: `run-started`, `run-finished`, `complete`, `run-failed`,
-`limit-wait`, and `stopped` (any terminal stop that needs a human). The
+lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
+its usage line), `run-finished`, `complete`, `run-failed`, `limit-wait`, and
+`stopped` (any terminal stop that needs a human). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or

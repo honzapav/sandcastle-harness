@@ -130,3 +130,19 @@ test("rejects a profile key that cannot be typed as an argument", () => {
     ConfigError,
   );
 });
+
+test("pricing defaults to an empty override table", () => {
+  assert.deepEqual(normalizeConfig(minimal).pricing, {});
+});
+
+test("pricing keeps the given prices and the optional cache prices", () => {
+  const c = normalizeConfig({ ...minimal, pricing: { "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.25 } } });
+  assert.deepEqual(c.pricing, { "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.25 } });
+});
+
+test("rejects a price that is not a non-negative number", () => {
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: "2", output: 10 } } }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: -1, output: 10 } } }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: 2 } } }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: [] }), ConfigError);
+});

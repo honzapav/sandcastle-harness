@@ -1,0 +1,48 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { DEFAULT_PRICES, estimateCostUsd, resolveModelPrice, type TokenUsage } from "./pricing.mts";
+
+const usage = (u: Partial<TokenUsage>): TokenUsage => ({
+  inputTokens: 0,
+  cacheCreationInputTokens: 0,
+  cacheReadInputTokens: 0,
+  outputTokens: 0,
+  ...u,
+});
+
+test("cost adds the four token kinds at their prices", () => {
+  const price = { input: 2, output: 10 };
+  const cost = estimateCostUsd(
+    usage({ inputTokens: 1_000_000, cacheCreationInputTokens: 1_000_000, cacheReadInputTokens: 1_000_000, outputTokens: 1_000_000 }),
+    price,
+  );
+  // 2 + 2*1.25 + 2*0.1 + 10
+  assert.equal(cost, 14.7);
+});
+
+test("explicit cache prices override the multipliers", () => {
+  const cost = estimateCostUsd(usage({ cacheReadInputTokens: 1_000_000 }), { input: 10, output: 50, cacheRead: 0.25 });
+  assert.equal(cost, 0.25);
+});
+
+test("no tokens cost nothing", () => {
+  assert.equal(estimateCostUsd(usage({}), { input: 5, output: 25 }), 0);
+});
+
+test("a known model resolves to its list price", () => {
+  assert.deepEqual(resolveModelPrice("claude-sonnet-5"), DEFAULT_PRICES["claude-sonnet-5"]);
+});
+
+test("a dated model id falls back to the longest id it extends", () => {
+  assert.deepEqual(resolveModelPrice("claude-haiku-4-5-20251001"), DEFAULT_PRICES["claude-haiku-4-5"]);
+  assert.deepEqual(resolveModelPrice("claude-fable-5-1"), DEFAULT_PRICES["claude-fable-5-1"]);
+});
+
+test("config overrides win over the built-in table", () => {
+  const price = resolveModelPrice("claude-sonnet-5", { "claude-sonnet-5": { input: 1, output: 2 } });
+  assert.deepEqual(price, { input: 1, output: 2 });
+});
+
+test("an unknown model has no price", () => {
+  assert.equal(resolveModelPrice("gpt-of-the-week"), undefined);
+});

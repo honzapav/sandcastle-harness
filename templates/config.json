@@ -26,6 +26,7 @@
     "tracking": "ralph-tracking",
     "humanOnly": "human-only"
   },
+  "pricing": {},
   "commitPrefix": "RALPH",
   "promptProject": ".sandcastle/prompt.project.md",
   "mainBranch": "main",

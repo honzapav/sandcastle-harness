@@ -3,8 +3,10 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, resolveClaudeTokenService, type HarnessConfig } from "./config.mts";
+import { CLAUDE_HOME_PATH, CONFIG_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, resolveClaudeTokenService, type HarnessConfig } from "./config.mts";
 import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
+import { resolveModelPrice } from "./pricing.mts";
+import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -229,7 +231,14 @@ function status(config: HarnessConfig): void {
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
   console.log(`branch ${branch}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`);
   if (existsSync(LOOP_LOG_PATH)) {
-    const tail = readFileSync(LOOP_LOG_PATH, "utf8").trim().split("\n").slice(-5);
+    const log = readFileSync(LOOP_LOG_PATH, "utf8");
+    const totals = parseLoopTotals(log);
+    console.log(
+      totals.iterations === 0
+        ? "this loop: no finished iteration yet"
+        : `this loop: ${totals.iterations} iterations ${formatUsage(totals.usage)} ${formatCost(totals.costUsd)}`,
+    );
+    const tail = log.trim().split("\n").slice(-5);
     console.log(`last loop.log lines:\n  ${tail.join("\n  ")}`);
   }
 }
@@ -265,8 +274,14 @@ async function main(): Promise<void> {
       checkKeychain(config, claudeService);
       checkMainTree(config);
       checkSandbox(config);
+      const overrides = Object.keys(config.pricing).length;
+      const price = resolveModelPrice(config.model, config.pricing);
       console.log(
         `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
+      );
+      console.log(
+        `Cost estimate: ${price ? `$${price.input}/$${price.output} per MTok for ${config.model}` : `off, no price for ${config.model} (add it under 'pricing' in ${CONFIG_PATH})`}` +
+          `${overrides > 0 ? `, ${overrides} price override(s) from config` : ""}.`,
       );
       return;
     }

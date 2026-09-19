@@ -41,8 +41,8 @@ function eventLines(path: string): string[] {
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n") : [];
 }
 
-const okResult = (): AgentRunResult => ({ stdout: "", completionSignal: COMPLETE_SIGNAL, iterations: [1], commits: [] });
-const incompleteResult = (): AgentRunResult => ({ stdout: "", completionSignal: undefined, iterations: [1], commits: [] });
+const okResult = (): AgentRunResult => ({ stdout: "", completionSignal: COMPLETE_SIGNAL, iterations: [{}], commits: [] });
+const incompleteResult = (): AgentRunResult => ({ stdout: "", completionSignal: undefined, iterations: [{}], commits: [] });
 
 const baseDeps = {
   exit: (code: number): never => {
@@ -68,6 +68,7 @@ test("notifies run-started, run-finished and complete before exiting 0", async (
   );
   assert.deepEqual(eventLines(events), [
     "run-started 1/2 testproj",
+    "issue-done 1/2 testproj",
     "run-finished 1/2 testproj",
     "complete 1/2 testproj",
   ]);
@@ -82,6 +83,7 @@ test("notifies stopped when maxRuns is exhausted", async () => {
   );
   assert.deepEqual(eventLines(events), [
     "run-started 1/1 testproj",
+    "issue-done 1/1 testproj",
     "run-finished 1/1 testproj",
     "stopped 1/1 testproj",
   ]);
@@ -105,6 +107,7 @@ test("notifies run-failed and limit-wait, then continues", async () => {
     "run-failed 1/3 testproj",
     "limit-wait 1/3 testproj",
     "run-started 2/3 testproj",
+    "issue-done 2/3 testproj",
     "run-finished 2/3 testproj",
     "complete 2/3 testproj",
   ]);
@@ -164,4 +167,52 @@ test("docker mode keeps the container sandbox and gh auth setup-git", async () =
   const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);
   assert.deepEqual(commands, ["gh auth setup-git", "npm ci"]);
   assert.ok(!existsSync(join(root, ".sandcastle", "claude-home")));
+});
+
+test("logs one usage line per iteration and totals the run", async () => {
+  const root = makeRepoRoot();
+  const messages = join(root, "messages.txt");
+  const config = normalizeConfig({
+    project: "usageproj",
+    keychain: { githubToken: "test.github" },
+    model: "claude-sonnet-5",
+    maxRuns: 1,
+    notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+  });
+  const session = join(root, "session.jsonl");
+  writeFileSync(
+    session,
+    [
+      '{"type":"user","timestamp":"2026-09-19T08:00:00.000Z"}',
+      '{"type":"assistant","timestamp":"2026-09-19T08:10:00.000Z","command":"gh issue close 17"}',
+    ].join("\n"),
+  );
+  const result: AgentRunResult = {
+    stdout: "",
+    completionSignal: COMPLETE_SIGNAL,
+    iterations: [
+      {
+        sessionFilePath: session,
+        usage: { inputTokens: 1000, cacheCreationInputTokens: 2000, cacheReadInputTokens: 3000, outputTokens: 4000 },
+      },
+      { usage: { inputTokens: 1000, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, outputTokens: 0 } },
+    ],
+    commits: [{ sha: "abc" }],
+  };
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => result }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const lines = eventLines(messages);
+  assert.equal(lines.filter((l) => l.startsWith("issue-done|")).length, 2);
+  assert.equal(
+    lines[1],
+    "issue-done|Iteration 1/2 issue=#17 duration=10m00s in=1000 cacheWrite=2000 cacheRead=3000 out=4000 total=10000 cost=$0.05",
+  );
+  // No session file: no issue and no clock, but the tokens still count.
+  assert.equal(lines[2], "issue-done|Iteration 2/2 issue=- duration=- in=1000 cacheWrite=0 cacheRead=0 out=0 total=1000 cost=$0.00");
+  const finished = lines.find((l) => l.startsWith("run-finished|"));
+  assert.ok(finished?.includes("2 iterations, 1 commits,"));
+  assert.ok(finished?.includes("in=2000 cacheWrite=2000 cacheRead=3000 out=4000 total=11000 cost=$0.05"));
+  assert.ok(lines.at(-1)?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"));
 });
