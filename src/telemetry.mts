@@ -23,6 +23,8 @@ export interface TelemetryContext {
   iteration: number;
   /** Claude token profile the loop runs on ("default" when started without one). */
   profile: string;
+  /** `implement` or `review`; the two phases run on different accounts and models. */
+  phase?: "implement" | "review";
   /** Header value read from the Keychain by the loop process. */
   header: string | undefined;
 }
@@ -35,6 +37,7 @@ export function resourceAttributes(config: TelemetryConfig, ctx: TelemetryContex
     run: String(ctx.run),
     iteration: String(ctx.iteration),
     profile: ctx.profile,
+    phase: ctx.phase ?? "implement",
     ...config.resourceAttributes,
   };
   return Object.entries(attributes)

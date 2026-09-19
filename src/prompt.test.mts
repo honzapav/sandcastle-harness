@@ -4,7 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, assemblePrompt, writePrompt } from "./prompt.mts";
+import {
+  COMPLETE_SIGNAL,
+  ISSUE_DONE_SIGNAL,
+  REVIEW_DONE_SIGNAL,
+  assemblePrompt,
+  assembleReviewPrompt,
+  writePrompt,
+  writeReviewPrompt,
+} from "./prompt.mts";
 
 function repoWithProjectSection(section: string): string {
   const root = mkdtempSync(join(tmpdir(), "harness-prompt-"));
@@ -123,4 +131,44 @@ test("the core carries the conventions the loop metrics are counted from", () =>
   assert.match(prompt, /gh issue edit <N> --add-label closed-by-agent/);
   assert.match(prompt, /see PR #<PR> into develop/);
   assert.match(prompt, /starts its body with `Regression of #<PR>`.*`Scope cut of #<PR>`/);
+});
+
+test("the review prompt is the packaged one plus this repo's project section", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
+    mainBranch: "develop",
+    review: { profile: "osobni", model: "claude-opus-5" },
+  });
+  const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
+  const prompt = assembleReviewPrompt(withReview, root);
+  assert.match(prompt, /git diff develop\.\.\.HEAD/);
+  assert.match(prompt, /--label closed-by-agent/);
+  assert.match(prompt, /labelled `ready-for-agent`/);
+  assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);
+  assert.ok(prompt.includes(REVIEW_DONE_SIGNAL));
+  assert.match(prompt, /never edit code/);
+  assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
+});
+
+test("a repo can bring its own review prompt", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
+    review: { profile: "osobni", model: "claude-opus-5", prompt: ".sandcastle/review.md" },
+  });
+  const root = repoWithProjectSection("x");
+  writeFileSync(join(root, ".sandcastle/review.md"), "# Review\n\nour own rules\n\n<promise>REVIEW_DONE</promise>\n");
+  assert.match(assembleReviewPrompt(withReview, root), /our own rules/);
+});
+
+test("the review prompt is written next to the implementation one", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
+    review: { profile: "osobni", model: "claude-opus-5" },
+  });
+  const root = repoWithProjectSection("x");
+  assert.equal(writeReviewPrompt(withReview, root), join(root, ".sandcastle/prompt.review.generated.md"));
+  assert.match(readFileSync(join(root, ".sandcastle/prompt.review.generated.md"), "utf8"), /REVIEW_DONE/);
 });

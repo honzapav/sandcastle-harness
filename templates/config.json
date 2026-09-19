@@ -36,6 +36,11 @@
   "promptProject": ".sandcastle/prompt.project.md",
   "mainBranch": "main",
   "requireMain": true,
+  "review": {
+    "profile": "osobni",
+    "model": "claude-opus-5",
+    "when": "run"
+  },
   "telemetry": {
     "endpoint": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
     "headerKeychainService": "skill.grafana-cloud.otlp-auth-header",

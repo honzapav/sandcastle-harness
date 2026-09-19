@@ -6,10 +6,10 @@ import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
-import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
+import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, REVIEW_TOKEN_ENV, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
 import { isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
-import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, writePrompt } from "./prompt.mts";
+import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL, writePrompt, writeReviewPrompt } from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
@@ -116,6 +116,15 @@ export async function runSupervisor(
   }
 
   const promptFile = writePrompt(config, repoRoot);
+  // The review phase reads the batch on another account and another model, so
+  // limits are split and the review is a second model's reading. Its token
+  // comes from the launcher like the others.
+  const reviewPromptFile = config.review ? writeReviewPrompt(config, repoRoot) : undefined;
+  const reviewToken = process.env[REVIEW_TOKEN_ENV];
+  if (config.review && !reviewToken) {
+    log(`review is configured but ${REVIEW_TOKEN_ENV} is empty; the loop implements without reviewing. Check the Keychain entry for profile '${config.review.profile}'.`);
+  }
+  const reviewOnly = process.env[REVIEW_ONLY_ENV] === "1";
 
   // The tokens travel as agent environment, never via files. Docker: container
   // env. Host: process env of the agent, plus a private Claude config dir so
@@ -206,6 +215,68 @@ export async function runSupervisor(
       await notify("issue-done", line);
     }
     return total;
+  }
+
+  // The reviewer never edits code, so a failed review is a missing opinion,
+  // not a failed batch: it is logged and the loop goes on.
+  async function runReviewPhase(
+    runNumber: number,
+    notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
+  ): Promise<void> {
+    if (!config.review || !reviewPromptFile || !reviewToken) return;
+    const startMessage = `Review phase starting (model=${config.review.model}, profile=${config.review.profile}, branch=${branch}).`;
+    log(startMessage);
+    await notify("review-started", startMessage);
+    const startedAt = Date.now();
+    try {
+      const result = await runAgent({
+        name: `review-${runNumber}`,
+        sandbox: makeSandbox({
+          CLAUDE_CODE_OAUTH_TOKEN: reviewToken,
+          ...telemetryEnv(config.telemetry, {
+            project: config.project,
+            run: runNumber,
+            iteration: 1,
+            profile: config.review.profile,
+            phase: "review",
+            header: otlpHeader,
+          }),
+        }),
+        agent: claudeCode(config.review.model),
+        promptFile: reviewPromptFile,
+        maxIterations: 1,
+        idleTimeoutSeconds: config.idleTimeoutSeconds,
+        completionSignal: REVIEW_DONE_SIGNAL,
+        branchStrategy: { type: "branch", branch },
+        logging: { type: "file", path: agentLogPath(repoRoot, branch, `review-${runNumber}`) },
+        hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
+      });
+      const reviewMs = Date.now() - startedAt;
+      const usage = result.iterations.reduce((total, iteration) => addUsage(total, iteration.usage), ZERO_USAGE);
+      const line = formatIterationLine({
+        iteration: 1,
+        iterations: 1,
+        phase: "review",
+        durationMs: reviewMs,
+        usage,
+        costUsd: costOf(usage, resolveModelPrice(config.review.model, config.pricing)),
+      });
+      log(line);
+      await notify("review-finished", line);
+    } catch (e) {
+      const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
+      log(message);
+      await notify("review-failed", message);
+    }
+  }
+
+  if (reviewOnly) {
+    if (!config.review) {
+      log("--review-only was given but the config has no 'review' block.");
+      exit(1);
+    }
+    await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
+    exit(reviewToken ? 0 : 1);
   }
 
   let otherFailures = 0;
@@ -328,6 +399,7 @@ export async function runSupervisor(
         }
         if (result.completionSignal === ISSUE_DONE_SIGNAL) {
           log(`Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`);
+          if (config.review?.when === "issue") await runReviewPhase(runNumber, notify);
           continue;
         }
         // No signal: the call spent its whole budget without finishing an
@@ -337,6 +409,7 @@ export async function runSupervisor(
       const finishMessage = formatRunTotals(iterations, commits, Date.now() - startedAt, runUsage, costOf(runUsage, price));
       log(finishMessage);
       await notify("run-finished", finishMessage);
+      if (config.review?.when === "run") await runReviewPhase(runNumber, notify);
     } catch (e) {
       failed = e instanceof Error ? e : new Error(String(e));
       stdout = failed.message;

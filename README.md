@@ -106,6 +106,7 @@ reset, resumes on the same branch).
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
+| `review` | unset | Second phase on another account and model: `profile` (a key of `keychain.claudeTokens`), `model`, optional `prompt`, `when` (`run` default, or `issue`) — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
@@ -219,6 +220,49 @@ they are the unit that makes issues, models and projects comparable. A model
 the built-in table does not know logs `cost=n/a` until `pricing` gives it a
 price; `check` prints which price is in use.
 
+### Review phase
+
+With a `review` block the loop runs in two phases: implementation on the
+profile `start` was given, review on another one, with another model.
+
+```json
+"review": {
+  "profile": "osobni",
+  "model": "claude-opus-5",
+  "when": "run"
+}
+```
+
+The token comes from `keychain.claudeTokens[profile]` and is read inside the
+tmux command like the others, so the two phases bill and rate-limit
+separately and the review is a second model's reading of the first one's work
+(Sonnet implements, Opus reviews). `when` decides when it runs: `run`
+(default) after a run's implementation phase ends, `issue` after every
+finished issue.
+
+The reviewer works from `prompt/review.md` (a repo can replace it with
+`review.prompt`) with the same project section the implementation phase gets.
+It reads the batch on two axes -- against the issues it closes and against
+the specs and repo standards -- verifies every claim in the PR body by
+running the commands it names, and then:
+
+- posts one PR review with findings by severity (`blocking`, `major`,
+  `minor`),
+- files one issue per blocking finding, labelled `labels.ready` and starting
+  with `Regression of #<PR>` or `Scope cut of #<PR>`, so the implementation
+  loop picks it up by itself,
+- leaves non-blocking findings as review comments.
+
+It never edits code, commits, pushes, merges or closes an issue. A review
+that fails is a missing opinion, not a failed batch: the loop logs it,
+notifies `review-failed` and goes on.
+
+`sandcastle-loop start <profile> --review-only` runs only the review phase on
+the current batch branch, for re-reviewing after a fix. Usage lines and the
+OTLP resource attributes carry `phase=implement|review`, so the cost of the
+two phases is separable; on the Portuni sample a review costs roughly 10-20 %
+of the implementation run it reads.
+
 ### Telemetry
 
 Claude Code exports its own metrics (`claude_code.cost.usage`,
@@ -264,8 +308,9 @@ logs one line and runs without export.
 With `notify` set, the supervisor runs the command on the host at every
 lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
 its usage line), `issue-blocked` (an issue two iterations left open, now
-labelled), `run-finished`, `complete`, `run-failed`, `limit-wait`, and
-`stopped` (any terminal stop that needs a human). The
+labelled), `run-finished`, `review-started`, `review-finished`,
+`review-failed`, `complete`, `run-failed`, `limit-wait`, and `stopped` (any
+terminal stop that needs a human). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
@@ -295,6 +340,7 @@ ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh watch'    # detach Ctrl-b
 ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh status'
 ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh stop'
 ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh check'    # preflight only (builds the image if it is missing)
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start <profile> --review-only'   # review the current batch, no implementation
 ```
 
 `bootstrap.sh` only adds the install and the `PATH` an ssh shell lacks;

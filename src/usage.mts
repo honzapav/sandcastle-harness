@@ -47,10 +47,15 @@ export function formatCost(costUsd: number | undefined): string {
   return costUsd === undefined ? "cost=n/a" : `cost=$${costUsd.toFixed(2)}`;
 }
 
+/** Which phase of the loop an iteration belongs to. */
+export type Phase = "implement" | "review";
+
 export interface IterationReport {
   /** 1-based index within the run. */
   iteration: number;
   iterations: number;
+  /** Default `implement`; the review phase runs on its own token and model. */
+  phase?: Phase;
   /** Issue the iteration closed, when the session says so. */
   issue?: number;
   durationMs?: number;
@@ -61,6 +66,7 @@ export interface IterationReport {
 export function formatIterationLine(report: IterationReport): string {
   return [
     `Iteration ${report.iteration}/${report.iterations}`,
+    `phase=${report.phase ?? "implement"}`,
     `issue=${report.issue === undefined ? "-" : `#${report.issue}`}`,
     `duration=${formatDuration(report.durationMs)}`,
     formatUsage(report.usage),
@@ -127,7 +133,7 @@ export interface LoopTotals {
 }
 
 const LINE_RE =
-  /Iteration \d+\/\d+ issue=\S+ duration=\S+ in=(\d+) cacheWrite=(\d+) cacheRead=(\d+) out=(\d+) total=\d+ (?:cost=n\/a|cost=\$([\d.]+))/;
+  /Iteration \d+\/\d+ (?:phase=\S+ )?issue=\S+ duration=\S+ in=(\d+) cacheWrite=(\d+) cacheRead=(\d+) out=(\d+) total=\d+ (?:cost=n\/a|cost=\$([\d.]+))/;
 const LOOP_START_RE = /Run 1\/\d+ starting \(/;
 
 /**

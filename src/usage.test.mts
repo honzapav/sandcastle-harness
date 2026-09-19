@@ -32,13 +32,13 @@ test("the iteration line carries issue, duration, tokens and cost", () => {
   const line = formatIterationLine({ iteration: 2, iterations: 10, issue: 14, durationMs: 1_112_000, usage, costUsd: 1.234 });
   assert.equal(
     line,
-    "Iteration 2/10 issue=#14 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23",
+    "Iteration 2/10 phase=implement issue=#14 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23",
   );
 });
 
 test("an unknown issue, duration and price degrade to placeholders", () => {
   const line = formatIterationLine({ iteration: 1, iterations: 1, usage: ZERO_USAGE });
-  assert.equal(line, "Iteration 1/1 issue=- duration=- in=0 cacheWrite=0 cacheRead=0 out=0 total=0 cost=n/a");
+  assert.equal(line, "Iteration 1/1 phase=implement issue=- duration=- in=0 cacheWrite=0 cacheRead=0 out=0 total=0 cost=n/a");
 });
 
 test("the run totals line keeps the iteration and commit counts it always had", () => {
@@ -113,4 +113,10 @@ test("unpriced iterations still count their tokens", () => {
   assert.equal(totals.iterations, 1);
   assert.equal(totals.usage.inputTokens, 5);
   assert.equal(totals.costUsd, undefined);
+});
+
+test("a review iteration says so, and older lines without a phase still count", () => {
+  assert.match(formatIterationLine({ iteration: 1, iterations: 1, phase: "review", usage: ZERO_USAGE }), /phase=review/);
+  const old = "[loop x] Iteration 1/1 issue=- duration=- in=5 cacheWrite=0 cacheRead=0 out=1 total=6 cost=$0.10";
+  assert.equal(parseLoopTotals(old).iterations, 1);
 });

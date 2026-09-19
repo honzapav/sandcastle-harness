@@ -87,6 +87,20 @@ export interface HarnessConfig {
   mainBranch: string;
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
   requireMain: boolean;
+  /**
+   * Second phase: a review run on another account and model. Unset: the loop
+   * implements only, as before.
+   */
+  review?: {
+    /** Key of `keychain.claudeTokens` whose token the review runs on. */
+    profile: string;
+    /** Claude model for the review (an Opus reading a Sonnet's work, typically). */
+    model: string;
+    /** Repo-relative review prompt replacing the packaged `prompt/review.md`. */
+    prompt?: string;
+    /** `run` (default): review when a run's implementation phase ends. `issue`: after every issue. */
+    when: "run" | "issue";
+  };
   /** OTLP export of the agent's own metrics and events. Unset: no telemetry. */
   telemetry?: TelemetryConfig;
   /**
@@ -99,7 +113,12 @@ export interface HarnessConfig {
 
 export const CONFIG_PATH = ".sandcastle/config.json";
 export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
+export const GENERATED_REVIEW_PROMPT_PATH = ".sandcastle/prompt.review.generated.md";
 export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
+/** Environment variable the launcher puts the review profile's Claude token in. */
+export const REVIEW_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN_REVIEW";
+/** Set by `start --review-only`: skip the implementation phase. */
+export const REVIEW_ONLY_ENV = "SANDCASTLE_REVIEW_ONLY";
 /** Claude Code config dir for `sandbox: host`: the agent must not see the machine's own profile. */
 export const CLAUDE_HOME_PATH = ".sandcastle/claude-home";
 
@@ -200,6 +219,24 @@ function secretLooking(key: string, where: string): void {
   if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
     throw new ConfigError(`${where}.${key} looks like a secret; secrets live in the Keychain, not in config.json`);
   }
+}
+
+function review(value: unknown, claudeTokens: Record<string, string>): HarnessConfig["review"] {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new ConfigError("review must be an object with profile and model");
+  const profile = nonEmptyString(value.profile, "review.profile");
+  if (claudeTokens[profile] === undefined) {
+    const known = Object.keys(claudeTokens).sort().join(", ") || "none";
+    throw new ConfigError(`review.profile '${profile}' is not a key of keychain.claudeTokens (configured: ${known})`);
+  }
+  const when = value.when === undefined ? "run" : value.when;
+  if (when !== "run" && when !== "issue") throw new ConfigError('review.when must be "run" or "issue"');
+  return {
+    profile,
+    model: nonEmptyString(value.model, "review.model"),
+    ...(value.prompt === undefined ? {} : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
+    when,
+  };
 }
 
 function telemetry(value: unknown): TelemetryConfig | undefined {
@@ -313,6 +350,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
+    review: review(raw.review, keychain.claudeTokens),
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
   };

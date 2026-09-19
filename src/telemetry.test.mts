@@ -24,7 +24,7 @@ test("the agent env turns Claude Code's own OTLP export on", () => {
     OTEL_EXPORTER_OTLP_HEADERS: "Authorization=Basic abc",
     OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "cumulative",
     OTEL_LOG_USER_PROMPTS: "0",
-    OTEL_RESOURCE_ATTRIBUTES: "service.name=sandcastle-portuni,project=portuni,run=2,iteration=3,profile=tempo",
+    OTEL_RESOURCE_ATTRIBUTES: "service.name=sandcastle-portuni,project=portuni,run=2,iteration=3,profile=tempo,phase=implement",
   });
 });
 
@@ -70,4 +70,8 @@ test("config refuses a header in the file, a non-URL endpoint and a secret-looki
     ConfigError,
   );
   assert.throws(() => normalizeConfig({ ...minimal, telemetry: { endpoint: "https://o/otlp" } }), ConfigError);
+});
+
+test("the review phase is told apart by its own phase attribute", () => {
+  assert.match(resourceAttributes(config, { ...ctx, phase: "review" }), /phase=review/);
 });

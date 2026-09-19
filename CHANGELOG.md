@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Optional `review` config block (`profile`, `model`, `prompt?`, `when`): a
+  second phase that reads the batch on another account and another model,
+  after every run (default) or after every issue. The reviewer works from the
+  new `prompt/review.md` with the repo's project section, reviews against the
+  issues and against the specs, verifies the PR body's claims by running the
+  commands it names, posts one PR review with severities, files an issue per
+  blocking finding and never edits code. `start --review-only` runs just that
+  phase on the current batch branch. Usage lines and OTLP attributes carry
+  `phase=implement|review`, and a failed review never fails the loop.
 - Labels and conventions the loop metrics are counted from: every PR the agent
   opens carries `labels.agent` (default `agent`), every issue it closes
   carries `labels.closedByAgent` (default `closed-by-agent`, added by the

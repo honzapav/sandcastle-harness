@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL } from "./prompt.mts";
+import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL } from "./prompt.mts";
 import { runSupervisor, type AgentRunResult, type SupervisorDeps } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
@@ -216,10 +216,10 @@ test("logs one usage line per iteration and totals the run", async () => {
   assert.equal(lines.filter((l) => l.startsWith("issue-done|")).length, 2);
   assert.equal(
     lines[1],
-    "issue-done|Iteration 1/2 issue=#17 duration=10m00s in=1000 cacheWrite=2000 cacheRead=3000 out=4000 total=10000 cost=$0.05",
+    "issue-done|Iteration 1/2 phase=implement issue=#17 duration=10m00s in=1000 cacheWrite=2000 cacheRead=3000 out=4000 total=10000 cost=$0.05",
   );
   // No session file: no issue and no clock, but the tokens still count.
-  assert.equal(lines[2], "issue-done|Iteration 2/2 issue=- duration=- in=1000 cacheWrite=0 cacheRead=0 out=0 total=1000 cost=$0.00");
+  assert.equal(lines[2], "issue-done|Iteration 2/2 phase=implement issue=- duration=- in=1000 cacheWrite=0 cacheRead=0 out=0 total=1000 cost=$0.00");
   const finished = lines.find((l) => l.startsWith("run-finished|"));
   assert.ok(finished?.includes("2 iterations, 1 commits,"));
   assert.ok(finished?.includes("in=2000 cacheWrite=2000 cacheRead=3000 out=4000 total=11000 cost=$0.05"));
@@ -421,7 +421,7 @@ test("with telemetry configured the agent gets the OTLP environment, with the he
   assert.equal(env.CLAUDE_CODE_ENABLE_TELEMETRY, "1");
   assert.equal(env.OTEL_EXPORTER_OTLP_ENDPOINT, "https://otlp.example.net/otlp");
   assert.equal(env.OTEL_EXPORTER_OTLP_HEADERS, "Authorization=Basic abc");
-  assert.equal(env.OTEL_RESOURCE_ATTRIBUTES, "service.name=sandcastle-teleproj,project=teleproj,run=1,iteration=1,profile=tempo");
+  assert.equal(env.OTEL_RESOURCE_ATTRIBUTES, "service.name=sandcastle-teleproj,project=teleproj,run=1,iteration=1,profile=tempo,phase=implement");
   // The tokens are still there; telemetry is added, not substituted.
   assert.equal(env.GH_TOKEN, process.env.GH_TOKEN);
 });
@@ -479,4 +479,142 @@ test("an iteration that closed nothing labels nothing", async () => {
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.deepEqual(ghCalls, []);
+});
+
+const reviewConfig = (root: string, when: "run" | "issue", events: string) =>
+  normalizeConfig({
+    project: "reviewproj",
+    keychain: { githubToken: "test.github", claudeTokens: { tempo: "s.tempo", osobni: "s.osobni" } },
+    maxIterations: 2,
+    maxRuns: 1,
+    review: { profile: "osobni", model: "claude-opus-5", when },
+    notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
+  });
+
+test("the review phase runs on its own token and model after the run", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          seen.push(options);
+          return options.promptFile?.includes("review") ? { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] } : okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  }
+  assert.equal(seen.length, 2);
+  const review = seen[1];
+  assert.match(review.promptFile ?? "", /prompt\.review\.generated\.md$/);
+  assert.equal(review.completionSignal, REVIEW_DONE_SIGNAL);
+  assert.equal(review.maxIterations, 1);
+  const env = (review.sandbox as unknown as { env: Record<string, string> }).env;
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, "review-token");
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("review-started|")));
+  assert.ok(lines.some((l) => l.startsWith("review-finished|Iteration 1/1 phase=review")));
+  // The review comes after the implementation phase of the run, before the loop ends.
+  assert.ok(lines.findIndex((l) => l.startsWith("review-started|")) > lines.findIndex((l) => l.startsWith("run-finished|")));
+});
+
+test("a failed review is a missing opinion, not a failed run", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          if (options.promptFile?.includes("review")) throw new Error("reviewer ran out of turns");
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  }
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("review-failed|Review failed: reviewer ran out of turns")));
+  assert.ok(lines.some((l) => l.startsWith("complete|")));
+});
+
+test("without the review token the loop implements and says why it did not review", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        calls++;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(calls, 1);
+  assert.ok(!eventLines(events).some((l) => l.startsWith("review-started|")));
+});
+
+test("review.when=issue reviews after every issue", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "issue", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          if (options.promptFile?.includes("review")) return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+          return issueDoneResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  }
+  // Two issues in the run (maxIterations), a review after each of them.
+  assert.equal(eventLines(events).filter((l) => l.startsWith("review-started|")).length, 2);
+});
+
+test("--review-only reviews the batch and exits without implementing", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  process.env.SANDCASTLE_REVIEW_ONLY = "1";
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          seen.push(options);
+          return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+    delete process.env.SANDCASTLE_REVIEW_ONLY;
+  }
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].promptFile ?? "", /prompt\.review\.generated\.md$/);
+  assert.deepEqual(eventLines(events).map((l) => l.split("|")[0]), ["review-started", "review-finished"]);
 });
