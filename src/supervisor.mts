@@ -8,7 +8,7 @@ import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
 import { isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
-import { COMPLETE_SIGNAL, writePrompt } from "./prompt.mts";
+import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, writePrompt } from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import {
   ZERO_USAGE,
@@ -66,7 +66,7 @@ export interface AgentIteration {
 /** The slice of sandcastle's run() result the supervisor reads. */
 export interface AgentRunResult {
   stdout: string;
-  completionSignal: string | undefined;
+  completionSignal?: string | undefined;
   iterations: AgentIteration[];
   commits: unknown[];
 }
@@ -123,6 +123,34 @@ export async function runSupervisor(
   // (checked at start); rewriting the global config there is not ours to do.
   const setupCommands = config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }];
 
+  // Sandcastle reports usage per iteration but neither a clock nor the issue
+  // the iteration worked on; both are read from the captured session, and a
+  // call of a single iteration falls back to its own output and wall clock.
+  async function reportIterations(
+    result: AgentRunResult,
+    callMs: number,
+    notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
+  ): Promise<TokenUsage> {
+    let total = ZERO_USAGE;
+    for (const [index, iteration] of result.iterations.entries()) {
+      const session = readSessionText(iteration.sessionFilePath);
+      const only = result.iterations.length === 1;
+      const usage = addUsage(ZERO_USAGE, iteration.usage);
+      const line = formatIterationLine({
+        iteration: index + 1,
+        iterations: result.iterations.length,
+        issue: (session === undefined ? undefined : issueNumberIn(session)) ?? (only ? issueNumberIn(result.stdout) : undefined),
+        durationMs: (session === undefined ? undefined : sessionDurationMs(session)) ?? (only ? callMs : undefined),
+        usage,
+        costUsd: costOf(usage, price),
+      });
+      total = addUsage(total, usage);
+      log(line);
+      await notify("issue-done", line);
+    }
+    return total;
+  }
+
   let otherFailures = 0;
   let limitWaits = 0;
 
@@ -141,57 +169,66 @@ export async function runSupervisor(
     let failed: Error | null = null;
     let completed = false;
     let runUsage = ZERO_USAGE;
+    let iterations = 0;
+    let commits = 0;
     const startedAt = Date.now();
     const tipBefore = branchTip(branch);
 
     try {
-      const result = await runAgent({
-        name: `worker-${runNumber}`,
-        sandbox: makeSandbox(),
-        // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
-        agent: claudeCode(config.model),
-        promptFile,
-        // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
-        promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
-        maxIterations: config.maxIterations,
-        idleTimeoutSeconds: config.idleTimeoutSeconds,
-        completionSignal: COMPLETE_SIGNAL,
-        branchStrategy: { type: "branch", branch },
-        hooks: {
-          sandbox: {
-            onSandboxReady: [
-              ...setupCommands,
-              // Sandcastle's default hook timeout is 60 s; a cold `npm ci`
-              // or a first cargo fetch exceeds it and would burn the whole
-              // iteration, so setup commands get 10 minutes each.
-              ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
-            ],
+      // One agent call per issue: the agent ends its turn with ISSUE_DONE and
+      // the next call starts a fresh context on the same branch, which is the
+      // point of the signal (a context carried from issue to issue is both the
+      // expensive and the forgetful one). maxIterations budgets the iterations
+      // of a run, so a run is up to that many issues.
+      let budget = config.maxIterations;
+      let call = 0;
+      while (budget > 0) {
+        call++;
+        const callStartedAt = Date.now();
+        const result = await runAgent({
+          name: `worker-${runNumber}-${call}`,
+          sandbox: makeSandbox(),
+          // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
+          agent: claudeCode(config.model),
+          promptFile,
+          // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
+          promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
+          maxIterations: budget,
+          idleTimeoutSeconds: config.idleTimeoutSeconds,
+          completionSignal: [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL],
+          branchStrategy: { type: "branch", branch },
+          hooks: {
+            sandbox: {
+              onSandboxReady: [
+                ...setupCommands,
+                // Sandcastle's default hook timeout is 60 s; a cold `npm ci`
+                // or a first cargo fetch exceeds it and would burn the whole
+                // iteration, so setup commands get 10 minutes each.
+                ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
+              ],
+            },
           },
-        },
-      });
-      stdout = result.stdout;
-      completed = result.completionSignal !== undefined;
-      const runMs = Date.now() - startedAt;
-      // Sandcastle reports usage per iteration but no clock and no issue
-      // number; both come from the captured session JSONL, and for a
-      // single-iteration run from the run itself when there is no capture.
-      for (const [index, iteration] of result.iterations.entries()) {
-        const session = readSessionText(iteration.sessionFilePath);
-        const only = result.iterations.length === 1;
-        const usage = addUsage(ZERO_USAGE, iteration.usage);
-        const line = formatIterationLine({
-          iteration: index + 1,
-          iterations: result.iterations.length,
-          issue: (session === undefined ? undefined : issueNumberIn(session)) ?? (only ? issueNumberIn(result.stdout) : undefined),
-          durationMs: (session === undefined ? undefined : sessionDurationMs(session)) ?? (only ? runMs : undefined),
-          usage,
-          costUsd: costOf(usage, price),
         });
-        runUsage = addUsage(runUsage, usage);
-        log(line);
-        await notify("issue-done", line);
+        stdout = result.stdout;
+        iterations += result.iterations.length;
+        commits += result.commits.length;
+        // A call that somehow reports no iteration still costs one, otherwise
+        // the budget would never run out.
+        budget -= Math.max(result.iterations.length, 1);
+        runUsage = addUsage(runUsage, await reportIterations(result, Date.now() - callStartedAt, notify));
+        if (result.completionSignal === COMPLETE_SIGNAL) {
+          completed = true;
+          break;
+        }
+        if (result.completionSignal === ISSUE_DONE_SIGNAL) {
+          log(`Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`);
+          continue;
+        }
+        // No signal: the call spent its whole budget without finishing an
+        // issue. The next run starts a new sandbox and syncs the branch.
+        break;
       }
-      const finishMessage = formatRunTotals(result.iterations.length, result.commits.length, runMs, runUsage, costOf(runUsage, price));
+      const finishMessage = formatRunTotals(iterations, commits, Date.now() - startedAt, runUsage, costOf(runUsage, price));
       log(finishMessage);
       await notify("run-finished", finishMessage);
     } catch (e) {

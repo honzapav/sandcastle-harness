@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- One issue per iteration. `prompt/core.md` tells the agent to end its turn
+  with `<promise>ISSUE_DONE</promise>` once the issue's commit is pushed, its
+  PR exists and the issue is closed (or it is blocked and commented on); the
+  supervisor takes that as the end of an iteration, not of the backlog, and
+  starts the next one with a fresh context on the same branch. `COMPLETE`
+  keeps its meaning. A run is up to `maxIterations` issues, so a loop's
+  capacity stays `maxIterations x maxRuns`.
 - Token usage, duration and an estimated cost per iteration in `loop.log`
   (`Iteration 1/10 issue=#17 duration=18m32s in=... cost=$1.23`), with the run
   totals on the `Run finished:` line. The issue number and the iteration's

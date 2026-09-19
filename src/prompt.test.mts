@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL, assemblePrompt, writePrompt } from "./prompt.mts";
+import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, assemblePrompt, writePrompt } from "./prompt.mts";
 
 function repoWithProjectSection(section: string): string {
   const root = mkdtempSync(join(tmpdir(), "harness-prompt-"));
@@ -32,6 +32,7 @@ test("fills labels, prefix, main branch and the project section", () => {
   assert.match(prompt, /git merge origin\/develop/);
   assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);
   assert.ok(prompt.includes(COMPLETE_SIGNAL));
+  assert.ok(prompt.includes(ISSUE_DONE_SIGNAL));
   assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
 });
 
@@ -50,4 +51,12 @@ test("writes the generated prompt under .sandcastle", () => {
   const path = writePrompt(config, root);
   assert.equal(path, join(root, ".sandcastle/prompt.generated.md"));
   assert.match(readFileSync(path, "utf8"), /section/);
+});
+
+test("the core tells the agent to end an iteration with one issue done", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"));
+  assert.match(prompt, /Exactly one issue per iteration, start to finish/);
+  assert.match(prompt, /Never start a second issue in the same iteration/);
+  // A blocked issue must not end the turn silently either.
+  assert.match(prompt, /do not close it, and end the iteration with `<promise>ISSUE_DONE<\/promise>`/);
 });

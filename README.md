@@ -129,6 +129,23 @@ tokens, as its process environment. What differs:
   is not run (it would rewrite the machine's global git config).
 - Docker is not required or checked.
 
+### Iterations
+
+One iteration is one issue and one fresh context. The agent picks an issue,
+finishes it (commit pushed, PR open, issue closed) and ends its turn with
+`<promise>ISSUE_DONE</promise>`; the harness starts the next iteration on the
+same branch with a context that holds nothing of the previous issue. The other
+signal, `<promise>COMPLETE</promise>`, means the backlog is empty and stops the
+loop.
+
+A run is up to `maxIterations` such issues; then the run ends, the next one
+starts a new sandbox and syncs the branch. Capacity of a loop is therefore
+`maxIterations x maxRuns` issues, and an iteration that ends without a signal
+(the agent spent the budget without finishing) costs the rest of that run's
+budget, not the loop. Nothing is lost between iterations: the worktree and the
+batch branch stay, and an unfinished issue is simply open again on the next
+issue list.
+
 ### Usage and cost
 
 Every finished iteration logs one line to `.sandcastle/logs/loop.log`:

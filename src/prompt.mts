@@ -7,6 +7,8 @@ const CORE_PATH = fileURLToPath(new URL("../prompt/core.md", import.meta.url));
 
 /** Must match the "Done" section of prompt/core.md. */
 export const COMPLETE_SIGNAL = "<promise>COMPLETE</promise>";
+/** End of one issue: the agent stops, the harness starts the next iteration with a fresh context. */
+export const ISSUE_DONE_SIGNAL = "<promise>ISSUE_DONE</promise>";
 
 /**
  * Prompt = shared core + the repo's project section. Placeholders in the core
@@ -33,8 +35,8 @@ export function assemblePrompt(config: HarnessConfig, repoRoot: string): string 
     if (!(key in values)) throw new Error(`prompt core uses unknown placeholder {{${key}}}`);
     return values[key];
   });
-  if (!out.includes(COMPLETE_SIGNAL)) {
-    throw new Error("prompt core lost the completion signal");
+  for (const signal of [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]) {
+    if (!out.includes(signal)) throw new Error(`prompt core lost the completion signal ${signal}`);
   }
   return out;
 }

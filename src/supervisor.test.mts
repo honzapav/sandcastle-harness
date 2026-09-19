@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL } from "./prompt.mts";
+import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL } from "./prompt.mts";
 import { runSupervisor, type AgentRunResult, type SupervisorDeps } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
@@ -43,6 +43,7 @@ function eventLines(path: string): string[] {
 
 const okResult = (): AgentRunResult => ({ stdout: "", completionSignal: COMPLETE_SIGNAL, iterations: [{}], commits: [] });
 const incompleteResult = (): AgentRunResult => ({ stdout: "", completionSignal: undefined, iterations: [{}], commits: [] });
+const issueDoneResult = (): AgentRunResult => ({ stdout: "", completionSignal: ISSUE_DONE_SIGNAL, iterations: [{}], commits: [] });
 
 const baseDeps = {
   exit: (code: number): never => {
@@ -215,4 +216,81 @@ test("logs one usage line per iteration and totals the run", async () => {
   assert.ok(finished?.includes("2 iterations, 1 commits,"));
   assert.ok(finished?.includes("in=2000 cacheWrite=2000 cacheRead=3000 out=4000 total=11000 cost=$0.05"));
   assert.ok(lines.at(-1)?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"));
+});
+
+test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends the loop", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 2);
+  const budgets: (number | undefined)[] = [];
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        calls++;
+        budgets.push(options.maxIterations);
+        return calls < 3 ? issueDoneResult() : okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(calls, 3);
+  // One run, three iterations of it: the budget shrinks with every issue.
+  assert.deepEqual(budgets, [10, 9, 8]);
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/2 testproj",
+    "issue-done 1/2 testproj",
+    "issue-done 1/2 testproj",
+    "issue-done 1/2 testproj",
+    "run-finished 1/2 testproj",
+    "complete 1/2 testproj",
+  ]);
+});
+
+test("a run ends when maxIterations issues are done, and the next run starts", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxIterations: 2,
+    maxRuns: 2,
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        calls++;
+        return issueDoneResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.equal(calls, 4);
+  assert.deepEqual(eventLines(events).filter((l) => !l.startsWith("issue-done")), [
+    "run-started 1/2",
+    "run-finished 1/2",
+    "run-started 2/2",
+    "run-finished 2/2",
+    "stopped 2/2",
+  ]);
+});
+
+test("both signals are handed to the agent run", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({ project: "testproj", keychain: { githubToken: "test.github" }, maxRuns: 1 });
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(seen?.completionSignal, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
 });
