@@ -1,0 +1,34 @@
+{
+  "project": "harness",
+  "sandbox": "docker",
+  "image": "sandcastle:harness",
+  "keychain": {
+    "claudeToken": "sandcastle.claude-code.oauth-token",
+    "claudeTokens": {
+      "osobni": "sandcastle.claude-code.oauth-token",
+      "tempo": "sandcastle.claude-code.oauth-token-tempo",
+      "jrd": "skill.sandcastle-jrd.claude-oauth-token"
+    },
+    "githubToken": "sandcastle.harness.github-pat"
+  },
+  "model": "claude-opus-5",
+  "branchPrefix": "ralph/backlog",
+  "maxIterations": 10,
+  "maxRuns": 24,
+  "idleTimeoutSeconds": 1200,
+  "sandboxSetup": [
+    "npm ci"
+  ],
+  "sandboxEnv": {},
+  "hostPreStart": [],
+  "labels": {
+    "ready": "ready-for-agent",
+    "tracking": "ralph-tracking",
+    "humanOnly": "human-only"
+  },
+  "commitPrefix": "RALPH",
+  "promptProject": ".sandcastle/prompt.project.md",
+  "mainBranch": "main",
+  "requireMain": true,
+  "notify": "curl -s -m 8 -H \"Title: sandcastle $SANDCASTLE_PROJECT: $SANDCASTLE_EVENT\" -d \"$SANDCASTLE_MESSAGE\" https://ntfy.sh/sandcastle-honzapav-8159501a >/dev/null"
+}
