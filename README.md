@@ -13,7 +13,7 @@ bind-mounted git worktree, works through GitHub issues labelled
 never merges. The supervisor survives Claude usage limits (waits for the
 reset, resumes on the same branch).
 
-## Install into a repo
+## Set up a repo
 
 1. Files in `<repo>/.sandcastle/`:
 
@@ -23,6 +23,7 @@ reset, resumes on the same branch).
    | `config.json` | `templates/config.json` — see Config |
    | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
    | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |
+   | `bootstrap.sh` | `templates/bootstrap.sh` — the one command the loop is driven with; installs the harness when it is missing (keep it executable: `chmod +x`) |
    | `README.md` | optional, repo-specific notes |
 
    Add to the repo `.gitignore`:
@@ -61,14 +62,23 @@ reset, resumes on the same branch).
    per repo; a PAT shared between loops silently gives every loop the same
    permissions.
 
-4. `(cd .sandcastle && npm ci)`, then build the image (`sandbox: docker`):
+4. Start it. There is no install step: `bootstrap.sh` finds node (nvm
+   included, which a non-interactive ssh shell does not have on `PATH`) and
+   runs `npm ci` when `.sandcastle/node_modules` is missing, and the launcher
+   builds the Docker image when it is missing:
 
    ```bash
-   ./.sandcastle/node_modules/.bin/sandcastle docker build-image \
-     --image-name sandcastle:<project> --dockerfile .sandcastle/Dockerfile
+   ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start'
    ```
 
-   With `sandbox: host` there is no image and no Dockerfile; see Host mode.
+   The image build runs `docker build -t <image> -f .sandcastle/Dockerfile`
+   with `AGENT_UID`/`AGENT_GID` of the loop user and `DOCKER_CONFIG` pointing
+   at a throwaway config: the credential helper of Docker Desktop fails on a
+   locked login keychain over ssh, and the base image is public. The daemon
+   of the active Docker context is passed as `DOCKER_HOST`, so the throwaway
+   config does not lose the context (an explicit `DOCKER_HOST` wins). First build
+   takes minutes; later starts reuse the image. With `sandbox: host` there is
+   no image and no Dockerfile; see Host mode.
 
 ## Config
 
@@ -87,14 +97,19 @@ reset, resumes on the same branch).
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
+| `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
-| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like) |
-| `labels` | see above | `ready`, `tracking`, `humanOnly` |
+| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes) |
+| `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
+| `promptVars` | `{}` | Values for the optional sentences of the prompt core: `runtimeTargets` (array), `lessonsDoc` (path), `evidenceCommands` (array). An unset one removes its sentence — see Prompt |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
+| `review` | unset | Second phase on another account and model: `profile` (a key of `keychain.claudeTokens`), `model`, optional `prompt`, `when` (`run` default, or `issue`) — see Review phase |
+| `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
 `SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
@@ -120,11 +135,184 @@ tokens, as its process environment. What differs:
   is not run (it would rewrite the machine's global git config).
 - Docker is not required or checked.
 
+### Iterations
+
+One iteration is one issue and one fresh context. The agent picks an issue,
+finishes it (commit pushed, PR open, issue closed) and ends its turn with
+`<promise>ISSUE_DONE</promise>`; the harness starts the next iteration on the
+same branch with a context that holds nothing of the previous issue. The other
+signal, `<promise>COMPLETE</promise>`, means the backlog is empty and stops the
+loop.
+
+A run is up to `maxIterations` such issues; then the run ends, the next one
+starts a new sandbox and syncs the branch. Capacity of a loop is therefore
+`maxIterations x maxRuns` issues, and an iteration that ends without a signal
+(the agent spent the budget without finishing) costs the rest of that run's
+budget, not the loop. Nothing is lost between iterations: the worktree and the
+batch branch stay, and an unfinished issue is simply open again on the next
+issue list.
+
+### Iteration bounds
+
+The one-issue rule does not depend on the model keeping it:
+
+- The supervisor reads the agent's stream. A `gh issue close` marks the issue
+  closed; if the agent then starts another tool call instead of ending its
+  turn, the iteration is aborted. Everything the issue needed (commit, push,
+  PR, close) is done before that point, so only the tail of the turn is lost --
+  together with sandcastle's usage report for that iteration, which is why an
+  aborted iteration logs no usage line.
+- The sandbox gets a `PreToolUse` hook (`hooks/close-guard.mjs`, written to
+  the agent's Claude Code settings at every sandbox start). Once
+  `gh issue close` has run in a session, `Edit`, `Write`, `MultiEdit`,
+  `NotebookEdit` and any `git commit`, `git push` or second `gh issue close`
+  are denied with "This iteration's issue is closed. Output
+  `<promise>ISSUE_DONE</promise>` and stop." Reading, searching and running
+  the gate stay allowed. This catches what the stream cannot: Claude Code
+  reports no `Edit` calls in its stream.
+- An issue that two consecutive iterations pick and do not close gets the
+  `labels.blocked` label, a comment naming those iterations and an
+  `issue-blocked` notification. The prompt's issue list leaves labelled issues
+  out, so one unworkable issue cannot eat a whole loop; a human removes the
+  label after fixing the issue.
+
+`--max-turns` as a fourth bound is not available: sandcastle 0.12 builds the
+`claude -p` command itself and takes no extra flags.
+
+### Context budget
+
+The agent's context is one iteration's budget, and a compaction near the top
+of the window is the most expensive thing that can happen in it (the Portuni
+loop peaked at 967k tokens with two compactions in one iteration; 87 % of its
+token cost was cache reads of that context). Three things keep it bounded:
+
+- `autoCompactWindow` (default 25) goes into the agent's `settings.json`, so
+  Claude Code compacts with a quarter of the window left instead of at the
+  edge.
+- The prompt tells the agent to read a file once, to run the gate once per
+  issue, and to send long command output to a file and print the summary.
+- `bashOutputMaxChars` stays at Claude Code's default of 30 000 characters.
+  The harness never raises it: a gate that prints more than that is the thing
+  to fix, which is what the "Gate output" section of
+  `templates/prompt.project.md` asks projects to do.
+
+The settings file is written at every sandbox start, together with the close
+guard, so changing `autoCompactWindow` needs no image rebuild.
+
+### Usage and cost
+
+Every finished iteration logs one line to `.sandcastle/logs/loop.log`:
+
+```
+[loop 2026-09-19T08:31:02.104Z] Iteration 1/10 issue=#17 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23
+[loop 2026-09-19T11:02:41.882Z] Run finished: 4 iterations, 6 commits, duration=2h31m39s in=... cost=$7.41
+```
+
+`issue` is the issue the iteration closed and `duration` its own clock, both
+read from the captured session; an iteration whose session was not captured
+logs `issue=-` and `duration=-` but still counts its tokens. `status` sums the
+lines of the current loop (the run since the last `Run 1/N starting`), and the
+`issue-done`, `run-finished` and `complete` notifications carry the same
+numbers.
+
+`cost` is an estimate: tokens times the model's list price, cache writes at
+1.25x and cache reads at 0.1x the input price unless `pricing` says otherwise.
+The loop runs on a Claude subscription, so the dollars are not an invoice —
+they are the unit that makes issues, models and projects comparable. A model
+the built-in table does not know logs `cost=n/a` until `pricing` gives it a
+price; `check` prints which price is in use.
+
+### Review phase
+
+With a `review` block the loop runs in two phases: implementation on the
+profile `start` was given, review on another one, with another model.
+
+```json
+"review": {
+  "profile": "osobni",
+  "model": "claude-opus-5",
+  "when": "run"
+}
+```
+
+The token comes from `keychain.claudeTokens[profile]` and is read inside the
+tmux command like the others, so the two phases bill and rate-limit
+separately and the review is a second model's reading of the first one's work
+(Sonnet implements, Opus reviews). `when` decides when it runs: `run`
+(default) after a run's implementation phase ends, `issue` after every
+finished issue.
+
+The reviewer works from `prompt/review.md` (a repo can replace it with
+`review.prompt`) with the same project section the implementation phase gets.
+It reads the batch on two axes -- against the issues it closes and against
+the specs and repo standards -- verifies every claim in the PR body by
+running the commands it names, and then:
+
+- posts one PR review with findings by severity (`blocking`, `major`,
+  `minor`),
+- files one issue per blocking finding, labelled `labels.ready` and starting
+  with `Regression of #<PR>` or `Scope cut of #<PR>`, so the implementation
+  loop picks it up by itself,
+- leaves non-blocking findings as review comments.
+
+It never edits code, commits, pushes, merges or closes an issue. A review
+that fails is a missing opinion, not a failed batch: the loop logs it,
+notifies `review-failed` and goes on.
+
+`sandcastle-loop start <profile> --review-only` runs only the review phase on
+the current batch branch, for re-reviewing after a fix. Usage lines and the
+OTLP resource attributes carry `phase=implement|review`, so the cost of the
+two phases is separable; on the Portuni sample a review costs roughly 10-20 %
+of the implementation run it reads.
+
+### Telemetry
+
+Claude Code exports its own metrics (`claude_code.cost.usage`,
+`claude_code.token.usage`, `lines_of_code.count`, `commit.count`,
+`pull_request.count`) and events (`api_request`, `tool_result`, `api_error`)
+over OTLP when its environment says so. The loop cannot use managed settings
+for this (they need a Team login and an approval dialog `claude -p` cannot
+show), so the harness builds that environment itself:
+
+```json
+"telemetry": {
+  "endpoint": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
+  "headerKeychainService": "skill.grafana-cloud.otlp-auth-header",
+  "resourceAttributes": { "deployment.environment": "loop-mac" },
+  "logUserPrompts": false
+}
+```
+
+The auth header never goes in `config.json` (a `headers` key there is
+refused): the loop process reads it from the Keychain inside the tmux command,
+exactly as it reads the Claude and GitHub tokens, and `check` verifies the
+entry exists. On the main Mac that entry already exists as
+`skill.grafana-cloud.otlp-auth-header`; the loop machine needs the same one:
+
+```bash
+security add-generic-password -U -s skill.grafana-cloud.otlp-auth-header -a "$USER" -w
+```
+
+Every iteration exports to the endpoint directly, no collector, with
+`service.name=sandcastle-<project>`, `project`, `run`, `iteration` and
+`profile` (the Claude token profile `start` was given) as resource
+attributes, plus whatever `resourceAttributes` adds. Interactive sessions and
+loops can therefore share one Grafana Cloud stack and still be told apart by
+`service.name` and `profile`, so one technical setup serves several
+dashboards. `logUserPrompts` (default false) decides whether prompt text goes
+with the events.
+
+Telemetry never takes the loop down: with the Keychain entry missing the loop
+logs one line and runs without export.
+
 ### Notifications
 
 With `notify` set, the supervisor runs the command on the host at every
-lifecycle event: `run-started`, `run-finished`, `complete`, `run-failed`,
-`limit-wait`, and `stopped` (any terminal stop that needs a human). The
+lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
+its usage line), `issue-blocked` (an issue two iterations left open, now
+labelled), `run-finished`, `review-started`, `review-finished`,
+`review-failed`, `complete`, `run-failed`, `limit-wait`, and `stopped` (any
+terminal stop that needs a human). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
@@ -149,12 +337,17 @@ From the repo root on the loop machine (`-t` because the launcher may prompt
 for the login keychain password):
 
 ```bash
-ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop start'
-ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop watch'    # detach Ctrl-b d
-ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop status'
-ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop stop'
-ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop check'    # preflight only
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start'
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh watch'    # detach Ctrl-b d
+ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh status'
+ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh stop'
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh check'    # preflight only (builds the image if it is missing)
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start <profile> --review-only'   # review the current batch, no implementation
 ```
+
+`bootstrap.sh` only adds the install and the `PATH` an ssh shell lacks;
+`./.sandcastle/node_modules/.bin/sandcastle-loop <command>` stays equivalent
+once the harness is installed.
 
 `start <profile>` runs on that profile's Claude token (a key of
 `keychain.claudeTokens`); without one it uses `keychain.claudeToken`, as
@@ -162,7 +355,8 @@ before. The profile is a Keychain lookup only -- one loop per project either
 way, so switching accounts means `stop` and `start <other>`.
 
 `start` runs the preflight (tools, Keychain entries, working tree on
-`mainBranch` and equal to origin, Docker daemon and image, `hostPreStart`),
+`mainBranch` and equal to origin, Docker daemon, the image (built when it is
+missing), `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
 `.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
@@ -190,10 +384,68 @@ rules (UI language, security boundaries, what only a human can verify). The
 assembled prompt is written to `.sandcastle/prompt.generated.md` at each
 supervisor start; do not edit it.
 
+The core also carries what "done" means: an issue's numbered items are its
+done-list (a partial leaves the issue open with a comment naming the item),
+the fix touches the code location the issue named or the PR says why not, a
+claim about a measurement or a test run comes with the line that proves it,
+and tests wait for a signal instead of sleeping. The PR body follows the
+template in the core: one section per issue, its evidence lines, and what was
+left out and why.
+
+Three sentences of the core are per-repo and disappear when `promptVars` does
+not set them:
+
+```json
+"promptVars": {
+  "runtimeTargets": ["local Node", "Cloudflare Workers"],
+  "lessonsDoc": "docs/lessons.md",
+  "evidenceCommands": ["npm test", "npm run bench"]
+}
+```
+
+- `runtimeTargets`: every behaviour change has to work in each of them, and
+  one left out is an open issue named in the PR title, never a note in docs.
+- `lessonsDoc`: read before a migration or a schema change.
+- `evidenceCommands`: their summary lines belong in the PR body of a change
+  they cover.
+
+A repo that sets none of them gets a prompt without those three lines, which
+is the point: a rule about runtimes a project does not have is noise in every
+iteration's context.
+
 Tracking issues (`ralph-tracking`): order and dependencies for the issues
 they list, operating rules, the batch PR title. All open tracking issues
 apply; the newest one's PR title wins. Issues no tracking issue mentions are
 still in scope and are picked by number.
+
+## Metrics
+
+The loop labels what it produces, so its output can be counted without anyone
+classifying pull requests by hand: every PR it opens carries `labels.agent`,
+every issue it closes carries `labels.closedByAgent` (the agent does it, the
+supervisor repeats it) and the close comment names the PR. Create the three
+labels once per repo:
+
+```bash
+gh label create agent --color 0e8a16 --description "Opened by the Sandcastle loop"
+gh label create closed-by-agent --color 0e8a16 --description "Closed by the Sandcastle loop"
+gh label create agent-blocked --color b60205 --description "Two iterations failed to close this; a human has to fix the issue"
+```
+
+Two conventions make the loop's own quality countable, and they work only if
+humans keep them too. An issue that follows from an earlier agent PR starts
+its body with one of:
+
+- `Regression of #<PR>` -- that PR broke this.
+- `Scope cut of #<PR>` -- that PR left this out.
+
+File bug reports against the loop's work the same way. With those two lines
+and the labels above, `docs/metrics.md` defines what is then measurable
+(agent PRs merged, follow-up fixes per agent PR within 14 days, scope cuts
+per batch, issues closed per run, cost per closed issue, gate reruns per
+issue) and gives the Grafana queries -- GitHub datasource for the repo side,
+the OTLP series from Telemetry for the token side, one dashboard per project
+via the `project` attribute and one across projects.
 
 ## Upgrade
 
@@ -204,8 +456,10 @@ a plain `npm install` keeps the old commit sha in `package-lock.json` and
 `npm ci` on the loop machine then installs the old version) and commit
 `package.json` + `package-lock.json`. Check the resolved sha in the lockfile
 against `git rev-parse <tag>` here. On the loop machine `git pull
---ff-only` and `(cd .sandcastle && npm ci)`; the image needs a rebuild only when
-the repo's Dockerfile changed.
+--ff-only` and `(cd .sandcastle && npm ci)`: `bootstrap.sh` installs only when
+nothing is installed at all, it does not notice a pin bump. The image needs a
+rebuild only when the repo's Dockerfile changed (`docker image rm
+sandcastle:<project>`, the next `start` builds it again).
 
 ## Troubleshooting
 
@@ -234,6 +488,11 @@ the repo's Dockerfile changed.
 - **`Host mode needs gh as the git credential helper`.** Run `gh auth setup-git`
   on the loop machine once; the launcher checks for `gh auth git-credential`
   in the global `credential.helper`.
-- **`Missing Docker image`.** Build it with the command the launcher prints.
-  Over ssh run `docker logout` first if the credential helper fails on a
-  locked keychain.
+- **The image build fails over ssh.** The launcher builds with an empty
+  `DOCKER_CONFIG`, so a locked login keychain cannot break the pull of the
+  public base image; the active context's daemon still travels as
+  `DOCKER_HOST`. A build that needs a private registry has to run by hand
+  with the machine's own Docker credentials.
+- **`hostPreStart command failed`.** The last 30 lines of the command's
+  output follow the message; a command that hides its own output behind
+  `>/dev/null` shows nothing, so drop the redirect.

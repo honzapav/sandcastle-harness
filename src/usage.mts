@@ -1,0 +1,166 @@
+import { readFileSync } from "node:fs";
+import { estimateCostUsd, type ModelPrice, type TokenUsage } from "./pricing.mts";
+
+// One line per iteration in loop.log: what the iteration worked on, how long
+// it took, what it spent. The line is written to be read back: `status` sums
+// the lines of the current loop, so the shape below is a small log format,
+// not free prose.
+
+export const ZERO_USAGE: TokenUsage = {
+  inputTokens: 0,
+  cacheCreationInputTokens: 0,
+  cacheReadInputTokens: 0,
+  outputTokens: 0,
+};
+
+export function addUsage(a: TokenUsage, b: Partial<TokenUsage> | undefined): TokenUsage {
+  return {
+    inputTokens: a.inputTokens + (b?.inputTokens ?? 0),
+    cacheCreationInputTokens: a.cacheCreationInputTokens + (b?.cacheCreationInputTokens ?? 0),
+    cacheReadInputTokens: a.cacheReadInputTokens + (b?.cacheReadInputTokens ?? 0),
+    outputTokens: a.outputTokens + (b?.outputTokens ?? 0),
+  };
+}
+
+export function totalTokens(usage: TokenUsage): number {
+  return usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens + usage.outputTokens;
+}
+
+/** `45s`, `18m32s`, `1h02m03s`; `-` when the duration is unknown. */
+export function formatDuration(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "-";
+  const seconds = Math.round(ms / 1000);
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m${String(s).padStart(2, "0")}s`;
+  if (m > 0) return `${m}m${String(s).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+export function formatUsage(usage: TokenUsage): string {
+  return `in=${usage.inputTokens} cacheWrite=${usage.cacheCreationInputTokens} cacheRead=${usage.cacheReadInputTokens} out=${usage.outputTokens} total=${totalTokens(usage)}`;
+}
+
+/** `cost=$1.23`, or `cost=n/a` for a model with no price in the table. */
+export function formatCost(costUsd: number | undefined): string {
+  return costUsd === undefined ? "cost=n/a" : `cost=$${costUsd.toFixed(2)}`;
+}
+
+/** Which phase of the loop an iteration belongs to. */
+export type Phase = "implement" | "review";
+
+export interface IterationReport {
+  /** 1-based index within the run. */
+  iteration: number;
+  iterations: number;
+  /** Default `implement`; the review phase runs on its own token and model. */
+  phase?: Phase;
+  /** Issue the iteration closed, when the session says so. */
+  issue?: number;
+  durationMs?: number;
+  usage: TokenUsage;
+  costUsd?: number;
+}
+
+export function formatIterationLine(report: IterationReport): string {
+  return [
+    `Iteration ${report.iteration}/${report.iterations}`,
+    `phase=${report.phase ?? "implement"}`,
+    `issue=${report.issue === undefined ? "-" : `#${report.issue}`}`,
+    `duration=${formatDuration(report.durationMs)}`,
+    formatUsage(report.usage),
+    formatCost(report.costUsd),
+  ].join(" ");
+}
+
+export function formatRunTotals(iterations: number, commits: number, durationMs: number | undefined, usage: TokenUsage, costUsd: number | undefined): string {
+  return `Run finished: ${iterations} iterations, ${commits} commits, duration=${formatDuration(durationMs)} ${formatUsage(usage)} ${formatCost(costUsd)}`;
+}
+
+/** Cost of a usage snapshot, or undefined when the model has no price. */
+export function costOf(usage: TokenUsage, price: ModelPrice | undefined): number | undefined {
+  return price === undefined ? undefined : estimateCostUsd(usage, price);
+}
+
+const TIMESTAMP_RE = /"timestamp"\s*:\s*"([^"]+)"/g;
+const CLOSE_RE = /gh issue close\s+#?(\d+)/g;
+const CLOSES_RE = /Closes #(\d+)/g;
+
+/**
+ * Wall-clock span of a captured Claude Code session, from the first to the
+ * last timestamped line. sandcastle reports no per-iteration duration, and
+ * the JSONL is the only place the iteration's own clock survives.
+ */
+export function sessionDurationMs(jsonl: string): number | undefined {
+  let first: number | undefined;
+  let last: number | undefined;
+  for (const match of jsonl.matchAll(TIMESTAMP_RE)) {
+    const at = Date.parse(match[1]);
+    if (Number.isNaN(at)) continue;
+    if (first === undefined || at < first) first = at;
+    if (last === undefined || at > last) last = at;
+  }
+  if (first === undefined || last === undefined || last === first) return undefined;
+  return last - first;
+}
+
+/** The issue an agent turn worked on: its last `gh issue close`, else its last `Closes #N`. */
+export function issueNumberIn(text: string): number | undefined {
+  for (const pattern of [CLOSE_RE, CLOSES_RE]) {
+    let found: number | undefined;
+    for (const match of text.matchAll(pattern)) found = Number(match[1]);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** Session JSONL from the host store; a missing or unreadable file is not worth failing a run over. */
+export function readSessionText(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+export interface LoopTotals {
+  iterations: number;
+  usage: TokenUsage;
+  /** Undefined when no line carried a cost (unpriced model). */
+  costUsd: number | undefined;
+}
+
+const LINE_RE =
+  /Iteration \d+\/\d+ (?:phase=\S+ )?issue=\S+ duration=\S+ in=(\d+) cacheWrite=(\d+) cacheRead=(\d+) out=(\d+) total=\d+ (?:cost=n\/a|cost=\$([\d.]+))/;
+const LOOP_START_RE = /Run 1\/\d+ starting \(/;
+
+/**
+ * Totals of the current loop from loop.log. The log is appended across
+ * supervisor lifetimes (`tee -a`), and each lifetime opens with `Run 1/N
+ * starting`, so only the lines after the last such line count.
+ */
+export function parseLoopTotals(log: string): LoopTotals {
+  const lines = log.split("\n");
+  let start = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (LOOP_START_RE.test(lines[i])) start = i;
+  }
+  let iterations = 0;
+  let usage = ZERO_USAGE;
+  let costUsd: number | undefined;
+  for (const line of lines.slice(start)) {
+    const match = LINE_RE.exec(line);
+    if (!match) continue;
+    iterations++;
+    usage = addUsage(usage, {
+      inputTokens: Number(match[1]),
+      cacheCreationInputTokens: Number(match[2]),
+      cacheReadInputTokens: Number(match[3]),
+      outputTokens: Number(match[4]),
+    });
+    if (match[5] !== undefined) costUsd = (costUsd ?? 0) + Number(match[5]);
+  }
+  return { iterations, usage, costUsd };
+}

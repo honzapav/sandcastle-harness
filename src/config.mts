@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { ModelPrice } from "./pricing.mts";
+import type { TelemetryConfig } from "./telemetry.mts";
 
 // Per-repo behaviour of the loop. Everything else (launcher, supervisor,
 // prompt core) is shared and versioned in this package.
@@ -36,6 +38,11 @@ export interface HarnessConfig {
   maxRuns: number;
   /** Agent idle timeout; long for repos whose first build is quiet for minutes. */
   idleTimeoutSeconds: number;
+  /**
+   * Percentage of the context window Claude Code compacts at, written into
+   * the agent's settings.json. Not nested under `sandbox`, which is the mode.
+   */
+  autoCompactWindow: number;
   /** Commands run inside the sandbox after `gh auth setup-git`, before the agent starts. */
   sandboxSetup: string[];
   /** Non-secret environment injected into the sandbox. */
@@ -47,15 +54,55 @@ export interface HarnessConfig {
     ready: string;
     tracking: string;
     humanOnly: string;
+    /** Added by the harness to an issue two consecutive iterations left unclosed; the prompt skips it. */
+    blocked: string;
+    /** Carried by every PR the agent opens, so the loop's output is countable. */
+    agent: string;
+    /** Added to every issue the agent closes, for the same reason. */
+    closedByAgent: string;
   };
+  /**
+   * Token prices in USD per million tokens, keyed by model id, overriding the
+   * built-in table used for the cost estimate in loop.log.
+   */
+  pricing: Record<string, ModelPrice>;
   /** Commit message prefix; also the completion marker's grep key. */
   commitPrefix: string;
+  /**
+   * Values for the optional sentences of the prompt core. A value that is
+   * absent removes its sentence from the prompt, so no project carries a rule
+   * that does not apply to it.
+   */
+  promptVars: {
+    /** Runtimes every behaviour change has to work in (e.g. local Node and Cloudflare Workers). */
+    runtimeTargets?: string[];
+    /** Repo document with the lessons a migration or schema change must follow. */
+    lessonsDoc?: string;
+    /** Commands whose summary lines the PR body has to carry. */
+    evidenceCommands?: string[];
+  };
   /** Repo-relative path of the project section appended to the prompt core. */
   promptProject: string;
   /** Branch the agent branches from and merges back into via PR. */
   mainBranch: string;
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
   requireMain: boolean;
+  /**
+   * Second phase: a review run on another account and model. Unset: the loop
+   * implements only, as before.
+   */
+  review?: {
+    /** Key of `keychain.claudeTokens` whose token the review runs on. */
+    profile: string;
+    /** Claude model for the review (an Opus reading a Sonnet's work, typically). */
+    model: string;
+    /** Repo-relative review prompt replacing the packaged `prompt/review.md`. */
+    prompt?: string;
+    /** `run` (default): review when a run's implementation phase ends. `issue`: after every issue. */
+    when: "run" | "issue";
+  };
+  /** OTLP export of the agent's own metrics and events. Unset: no telemetry. */
+  telemetry?: TelemetryConfig;
   /**
    * Shell command the supervisor runs on loop lifecycle events (run-started,
    * run-finished, complete, run-failed, limit-wait, stopped). Gets the event
@@ -66,7 +113,12 @@ export interface HarnessConfig {
 
 export const CONFIG_PATH = ".sandcastle/config.json";
 export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
+export const GENERATED_REVIEW_PROMPT_PATH = ".sandcastle/prompt.review.generated.md";
 export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
+/** Environment variable the launcher puts the review profile's Claude token in. */
+export const REVIEW_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN_REVIEW";
+/** Set by `start --review-only`: skip the implementation phase. */
+export const REVIEW_ONLY_ENV = "SANDCASTLE_REVIEW_ONLY";
 /** Claude Code config dir for `sandbox: host`: the agent must not see the machine's own profile. */
 export const CLAUDE_HOME_PATH = ".sandcastle/claude-home";
 
@@ -79,10 +131,18 @@ const DEFAULTS = {
   maxIterations: 10,
   maxRuns: 24,
   idleTimeoutSeconds: 1800,
+  autoCompactWindow: 25,
   sandboxSetup: [] as string[],
   sandboxEnv: {} as Record<string, string>,
   hostPreStart: [] as string[],
-  labels: { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only" },
+  labels: {
+    ready: "ready-for-agent",
+    tracking: "ralph-tracking",
+    humanOnly: "human-only",
+    blocked: "agent-blocked",
+    agent: "agent",
+    closedByAgent: "closed-by-agent",
+  },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
   mainBranch: "main",
@@ -111,6 +171,14 @@ function positiveInt(value: unknown, key: string, fallback: number): number {
   return value;
 }
 
+function percentage(value: unknown, key: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 99) {
+    throw new ConfigError(`${key} must be an integer percentage between 1 and 99`);
+  }
+  return value;
+}
+
 function claudeTokens(value: unknown): Record<string, string> {
   if (value === undefined) return {};
   if (!isRecord(value)) throw new ConfigError("keychain.claudeTokens must be an object of profile -> Keychain service name");
@@ -120,6 +188,92 @@ function claudeTokens(value: unknown): Record<string, string> {
       throw new ConfigError(`keychain.claudeTokens key '${profile}' must match /^[a-z0-9][a-z0-9-]*$/ (it is typed as a start argument)`);
     }
     out[profile] = nonEmptyString(service, `keychain.claudeTokens.${profile}`);
+  }
+  return out;
+}
+
+function priceNumber(value: unknown, key: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new ConfigError(`${key} must be a non-negative number (USD per million tokens)`);
+  }
+  return value;
+}
+
+function pricing(value: unknown): Record<string, ModelPrice> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new ConfigError("pricing must be an object of model id -> { input, output, cacheWrite?, cacheRead? }");
+  const out: Record<string, ModelPrice> = {};
+  for (const [model, price] of Object.entries(value)) {
+    if (!isRecord(price)) throw new ConfigError(`pricing.${model} must be an object with input and output`);
+    out[model] = {
+      input: priceNumber(price.input, `pricing.${model}.input`),
+      output: priceNumber(price.output, `pricing.${model}.output`),
+      ...(price.cacheWrite === undefined ? {} : { cacheWrite: priceNumber(price.cacheWrite, `pricing.${model}.cacheWrite`) }),
+      ...(price.cacheRead === undefined ? {} : { cacheRead: priceNumber(price.cacheRead, `pricing.${model}.cacheRead`) }),
+    };
+  }
+  return out;
+}
+
+function secretLooking(key: string, where: string): void {
+  if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
+    throw new ConfigError(`${where}.${key} looks like a secret; secrets live in the Keychain, not in config.json`);
+  }
+}
+
+function review(value: unknown, claudeTokens: Record<string, string>): HarnessConfig["review"] {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new ConfigError("review must be an object with profile and model");
+  const profile = nonEmptyString(value.profile, "review.profile");
+  if (claudeTokens[profile] === undefined) {
+    const known = Object.keys(claudeTokens).sort().join(", ") || "none";
+    throw new ConfigError(`review.profile '${profile}' is not a key of keychain.claudeTokens (configured: ${known})`);
+  }
+  const when = value.when === undefined ? "run" : value.when;
+  if (when !== "run" && when !== "issue") throw new ConfigError('review.when must be "run" or "issue"');
+  return {
+    profile,
+    model: nonEmptyString(value.model, "review.model"),
+    ...(value.prompt === undefined ? {} : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
+    when,
+  };
+}
+
+function telemetry(value: unknown): TelemetryConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new ConfigError("telemetry must be an object with endpoint and headerKeychainService");
+  const endpoint = nonEmptyString(value.endpoint, "telemetry.endpoint");
+  if (!/^https?:\/\//.test(endpoint)) throw new ConfigError("telemetry.endpoint must be an http(s) URL");
+  const attributesRaw = value.resourceAttributes === undefined ? {} : value.resourceAttributes;
+  if (!isRecord(attributesRaw) || Object.values(attributesRaw).some((v) => typeof v !== "string")) {
+    throw new ConfigError("telemetry.resourceAttributes must be an object of string values");
+  }
+  for (const key of Object.keys(attributesRaw)) secretLooking(key, "telemetry.resourceAttributes");
+  if (value.headers !== undefined || value.header !== undefined) {
+    throw new ConfigError("telemetry headers are read from the Keychain (telemetry.headerKeychainService), never from config.json");
+  }
+  const logUserPrompts = value.logUserPrompts === undefined ? false : value.logUserPrompts;
+  if (typeof logUserPrompts !== "boolean") throw new ConfigError("telemetry.logUserPrompts must be a boolean");
+  return {
+    endpoint,
+    headerKeychainService: nonEmptyString(value.headerKeychainService, "telemetry.headerKeychainService"),
+    resourceAttributes: attributesRaw as Record<string, string>,
+    logUserPrompts,
+  };
+}
+
+function promptVars(value: unknown): HarnessConfig["promptVars"] {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new ConfigError("promptVars must be an object");
+  const out: HarnessConfig["promptVars"] = {};
+  if (value.runtimeTargets !== undefined) {
+    const list = stringList(value.runtimeTargets, "promptVars.runtimeTargets");
+    if (list.length > 0) out.runtimeTargets = list;
+  }
+  if (value.lessonsDoc !== undefined) out.lessonsDoc = nonEmptyString(value.lessonsDoc, "promptVars.lessonsDoc");
+  if (value.evidenceCommands !== undefined) {
+    const list = stringList(value.evidenceCommands, "promptVars.evidenceCommands");
+    if (list.length > 0) out.evidenceCommands = list;
   }
   return out;
 }
@@ -158,17 +312,16 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     ready: nonEmptyString(labelsRaw.ready, "labels.ready", DEFAULTS.labels.ready),
     tracking: nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),
     humanOnly: nonEmptyString(labelsRaw.humanOnly, "labels.humanOnly", DEFAULTS.labels.humanOnly),
+    blocked: nonEmptyString(labelsRaw.blocked, "labels.blocked", DEFAULTS.labels.blocked),
+    agent: nonEmptyString(labelsRaw.agent, "labels.agent", DEFAULTS.labels.agent),
+    closedByAgent: nonEmptyString(labelsRaw.closedByAgent, "labels.closedByAgent", DEFAULTS.labels.closedByAgent),
   };
 
   const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;
   if (!isRecord(sandboxEnvRaw) || Object.values(sandboxEnvRaw).some((v) => typeof v !== "string")) {
     throw new ConfigError("sandboxEnv must be an object of string values");
   }
-  for (const key of Object.keys(sandboxEnvRaw)) {
-    if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
-      throw new ConfigError(`sandboxEnv.${key} looks like a secret; secrets live in the Keychain, not in config.json`);
-    }
-  }
+  for (const key of Object.keys(sandboxEnvRaw)) secretLooking(key, "sandboxEnv");
 
   const sandbox = raw.sandbox === undefined ? DEFAULTS.sandbox : raw.sandbox;
   if (sandbox !== "docker" && sandbox !== "host") throw new ConfigError('sandbox must be "docker" or "host"');
@@ -186,14 +339,19 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     maxIterations: positiveInt(raw.maxIterations, "maxIterations", DEFAULTS.maxIterations),
     maxRuns: positiveInt(raw.maxRuns, "maxRuns", DEFAULTS.maxRuns),
     idleTimeoutSeconds: positiveInt(raw.idleTimeoutSeconds, "idleTimeoutSeconds", DEFAULTS.idleTimeoutSeconds),
+    autoCompactWindow: percentage(raw.autoCompactWindow, "autoCompactWindow", DEFAULTS.autoCompactWindow),
     sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),
     sandboxEnv: sandboxEnvRaw as Record<string, string>,
     hostPreStart: stringList(raw.hostPreStart, "hostPreStart"),
     labels,
+    pricing: pricing(raw.pricing),
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
+    promptVars: promptVars(raw.promptVars),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
+    review: review(raw.review, keychain.claudeTokens),
+    telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
   };
 }

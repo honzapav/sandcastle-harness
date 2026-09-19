@@ -11,7 +11,14 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.model, "claude-sonnet-5");
   assert.equal(c.maxIterations, 10);
   assert.equal(c.maxRuns, 24);
-  assert.deepEqual(c.labels, { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only" });
+  assert.deepEqual(c.labels, {
+    ready: "ready-for-agent",
+    tracking: "ralph-tracking",
+    humanOnly: "human-only",
+    blocked: "agent-blocked",
+    agent: "agent",
+    closedByAgent: "closed-by-agent",
+  });
   assert.equal(c.commitPrefix, "RALPH");
   assert.equal(c.mainBranch, "main");
   assert.equal(c.requireMain, true);
@@ -129,4 +136,28 @@ test("rejects a profile key that cannot be typed as an argument", () => {
     () => normalizeConfig({ ...minimal, keychain: { githubToken: "g", claudeTokens: { "Tempo Osobni": "s" } } }),
     ConfigError,
   );
+});
+
+test("pricing defaults to an empty override table", () => {
+  assert.deepEqual(normalizeConfig(minimal).pricing, {});
+});
+
+test("pricing keeps the given prices and the optional cache prices", () => {
+  const c = normalizeConfig({ ...minimal, pricing: { "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.25 } } });
+  assert.deepEqual(c.pricing, { "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.25 } });
+});
+
+test("rejects a price that is not a non-negative number", () => {
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: "2", output: 10 } } }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: -1, output: 10 } } }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: 2 } } }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: [] }), ConfigError);
+});
+
+test("autoCompactWindow defaults to a quarter of the window and must be a sane percentage", () => {
+  assert.equal(normalizeConfig(minimal).autoCompactWindow, 25);
+  assert.equal(normalizeConfig({ ...minimal, autoCompactWindow: 40 }).autoCompactWindow, 40);
+  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 0 }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 100 }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 12.5 }), ConfigError);
 });

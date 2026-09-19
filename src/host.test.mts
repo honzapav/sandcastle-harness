@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { captureCommand, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, tailLines } from "./host.mts";
+
+test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
+  assert.deepEqual(
+    dockerBuildArgs({ image: "sandcastle:portuni", dockerfile: ".sandcastle/Dockerfile", context: ".sandcastle", uid: 501, gid: 20 }),
+    ["build", "-t", "sandcastle:portuni", "--build-arg", "AGENT_UID=501", "--build-arg", "AGENT_GID=20", "-f", resolve(".sandcastle/Dockerfile"), resolve(".sandcastle")],
+  );
+});
+
+test("docker build args omit the uid/gid flags where the platform has none", () => {
+  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: "." }), ["build", "-t", "img", "-f", resolve("D"), resolve(".")]);
+});
+
+test("the build environment points DOCKER_CONFIG at the given directory and keeps the rest", () => {
+  const env = dockerBuildEnv({ PATH: "/usr/bin", DOCKER_CONFIG: "/home/me/.docker" }, "/tmp/anon");
+  assert.equal(env.DOCKER_CONFIG, "/tmp/anon");
+  assert.equal(env.PATH, "/usr/bin");
+});
+
+test("the build environment carries the active context's daemon as DOCKER_HOST", () => {
+  const env = dockerBuildEnv({ PATH: "/usr/bin" }, "/tmp/anon", "unix:///Users/me/.docker/run/docker.sock");
+  assert.equal(env.DOCKER_HOST, "unix:///Users/me/.docker/run/docker.sock");
+});
+
+test("an explicit DOCKER_HOST wins over the context, and no context sets none", () => {
+  assert.equal(dockerBuildEnv({ DOCKER_HOST: "tcp://build:2375" }, "/tmp/anon", "unix:///x.sock").DOCKER_HOST, "tcp://build:2375");
+  assert.equal("DOCKER_HOST" in dockerBuildEnv({}, "/tmp/anon", undefined), false);
+});
+
+test("the anonymous docker config has no credential helper", () => {
+  const dir = createAnonymousDockerConfig();
+  // No credsStore/credHelpers key: docker then never asks the Keychain.
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), { auths: {} });
+});
+
+test("tailLines keeps the last lines and drops the trailing blank ones", () => {
+  assert.deepEqual(tailLines("a\nb\nc\n\n", 2), ["b", "c"]);
+  assert.deepEqual(tailLines("only\n", 5), ["only"]);
+  assert.deepEqual(tailLines("", 5), []);
+});
+
+test("a failed hostPreStart command reports the exit code and the tail of its output", () => {
+  const message = hostPreStartFailure("supabase start", 1, "starting...\nfailed to connect to docker\n", 10);
+  assert.match(message, /hostPreStart command failed \(exit 1\): supabase start/);
+  assert.match(message, /\| failed to connect to docker/);
+});
+
+test("a killed hostPreStart command says so, and silence says where the output went", () => {
+  const message = hostPreStartFailure("supabase db reset >/dev/null", null, "");
+  assert.match(message, /killed by a signal/);
+  assert.match(message, /no output/);
+});
+
+test("captureCommand keeps the tail of an output far beyond spawnSync's 1 MiB pipe limit", () => {
+  // 2 MiB of noise, then a marker line, then exit 3: the command must not
+  // be killed by ENOBUFS and the marker must be in what is kept.
+  const result = captureCommand("yes 0123456789 | head -c 2097152; echo; echo 'boom at the end' >&2; exit 3");
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 3);
+  assert.ok(result.output.length <= 64 * 1024);
+  assert.match(result.output, /boom at the end\n$/);
+});
+
+test("captureCommand reports a clean exit and an empty output", () => {
+  const result = captureCommand("true");
+  assert.equal(result.status, 0);
+  assert.equal(result.output, "");
+});

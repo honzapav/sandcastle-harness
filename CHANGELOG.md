@@ -1,5 +1,98 @@
 # Changelog
 
+## Unreleased
+
+- Optional `review` config block (`profile`, `model`, `prompt?`, `when`): a
+  second phase that reads the batch on another account and another model,
+  after every run (default) or after every issue. The reviewer works from the
+  new `prompt/review.md` with the repo's project section, reviews against the
+  issues and against the specs, verifies the PR body's claims by running the
+  commands it names, posts one PR review with severities, files an issue per
+  blocking finding and never edits code. `start --review-only` runs just that
+  phase on the current batch branch. Usage lines and OTLP attributes carry
+  `phase=implement|review`, and a failed review never fails the loop.
+- Labels and conventions the loop metrics are counted from: every PR the agent
+  opens carries `labels.agent` (default `agent`), every issue it closes
+  carries `labels.closedByAgent` (default `closed-by-agent`, added by the
+  agent and by the supervisor as a backstop) and the close comment names the
+  PR. A follow-up issue starts its body with `Regression of #<PR>` or
+  `Scope cut of #<PR>`. New `docs/metrics.md` defines the metrics those
+  conventions enable and the Grafana queries for them.
+- Optional `telemetry` config field: the agent exports Claude Code's own
+  metrics and events over OTLP to the configured endpoint, with
+  `service.name=sandcastle-<project>`, `project`, `run`, `iteration` and
+  `profile` as resource attributes. The auth header is read from the Keychain
+  inside the tmux command like the tokens and is refused in `config.json`;
+  `check` verifies the entry and reports telemetry on or off. A missing
+  header turns telemetry off, never the loop.
+- `prompt/core.md` states what done means: the numbered items of an issue are
+  its done-list and a partial leaves the issue open, the fix touches the code
+  location the issue named or the PR says why not, a measurement or test run
+  the issue asked for comes with its line in the PR body, and tests wait for a
+  signal instead of a fixed sleep. The PR body is now a template (one section
+  per issue, evidence lines, what was left out) instead of a fixed one-liner.
+- New optional `promptVars` config field with `runtimeTargets`, `lessonsDoc`
+  and `evidenceCommands`. Each fills one sentence of the core; a value that is
+  not set removes its sentence from the prompt entirely.
+- Context budget. The agent's `settings.json` carries `autoCompactWindow`
+  (new optional config field, default 25, percentage of the context window
+  left when Claude Code compacts); `bashOutputMaxChars` stays at Claude
+  Code's default of 30 000 and the harness never raises it. `prompt/core.md`
+  no longer tells the agent to read `CLAUDE.md` (Claude Code injects it
+  already, so it entered the context twice) and asks it to read a file once,
+  run the gate once per issue and send long output to a file.
+  `templates/prompt.project.md` gained a "Gate output" section stating the
+  contract for gate scripts.
+- Hard bounds for an iteration, so one issue per iteration holds without the
+  model's cooperation: the supervisor aborts an iteration whose agent starts a
+  new tool call after `gh issue close`; the sandbox gets a `PreToolUse` hook
+  (`hooks/close-guard.mjs`) that denies edits, commits, pushes and a second
+  close once the issue is closed; and an issue two consecutive iterations
+  leave open is labelled `labels.blocked` (default `agent-blocked`, new
+  optional config field), commented on, announced as the new `issue-blocked`
+  notify event and skipped by the prompt's issue list from then on.
+- The agent's Claude Code settings are now the harness's in both modes:
+  written into the container at every sandbox start, and into
+  `.sandcastle/claude-home/` in host mode.
+- One issue per iteration. `prompt/core.md` tells the agent to end its turn
+  with `<promise>ISSUE_DONE</promise>` once the issue's commit is pushed, its
+  PR exists and the issue is closed (or it is blocked and commented on); the
+  supervisor takes that as the end of an iteration, not of the backlog, and
+  starts the next one with a fresh context on the same branch. `COMPLETE`
+  keeps its meaning. A run is up to `maxIterations` issues, so a loop's
+  capacity stays `maxIterations x maxRuns`.
+- Token usage, duration and an estimated cost per iteration in `loop.log`
+  (`Iteration 1/10 issue=#17 duration=18m32s in=... cost=$1.23`), with the run
+  totals on the `Run finished:` line. The issue number and the iteration's
+  clock come from the captured Claude Code session; an iteration without a
+  captured session logs `issue=-`/`duration=-` and still counts its tokens.
+- New `notify` event `issue-done` carrying the per-iteration line;
+  `run-finished` and `complete` carry the run totals.
+- `status` prints the totals of the current loop from `loop.log`; `check`
+  prints the price the cost estimate uses.
+- Optional `pricing` config field: token prices in USD per million tokens per
+  model id, overriding the built-in table (`src/pricing.mts`). Cache writes
+  cost 1.25x and cache reads 0.1x the input price unless given explicitly.
+  The account is a subscription, so the USD figure is a comparison unit, not
+  an invoice.
+- `start` and `check` build a missing Docker image themselves (`docker build`
+  with the loop user's `AGENT_UID`/`AGENT_GID`, `.sandcastle` as the context)
+  instead of printing the command for a human. The build runs with
+  `DOCKER_CONFIG` on a throwaway config so Docker Desktop's credential helper
+  cannot fail it on a locked login keychain; the base image is public. The
+  active Docker context's daemon is passed as `DOCKER_HOST` so the throwaway
+  config does not lose it.
+- `templates/bootstrap.sh`: the one command a clean clone is driven with
+  (`./.sandcastle/bootstrap.sh start`). It finds node the way the launcher
+  does (nvm included) and runs `npm ci`/`npm install` when
+  `.sandcastle/node_modules` is missing.
+- A failing `hostPreStart` command prints the last 30 lines of its output;
+  before, its output was inherited and a silenced command failed with no
+  visible cause. The output goes to a file, so a chatty command is not
+  killed by the 1 MiB pipe limit.
+- `bin/sandcastle-loop` no longer exits silently (`set -e` on the nvm lookup)
+  on a machine that has neither node on `PATH` nor nvm.
+
 ## 0.3.2
 
 - Host-mode preflight accepts gh as the credential helper under `credential.https://github.com.helper` (what `gh auth setup-git` writes), not only `credential.helper`.

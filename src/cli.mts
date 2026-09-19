@@ -3,7 +3,22 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, resolveClaudeTokenService, type HarnessConfig } from "./config.mts";
+import {
+  CLAUDE_HOME_PATH,
+  CONFIG_PATH,
+  ConfigError,
+  LOOP_LOG_PATH,
+  REVIEW_ONLY_ENV,
+  REVIEW_TOKEN_ENV,
+  batchBranch,
+  loadConfig,
+  resolveClaudeTokenService,
+  type HarnessConfig,
+} from "./config.mts";
+import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
+import { resolveModelPrice } from "./pricing.mts";
+import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
+import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -12,8 +27,6 @@ import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, 
 
 const BIN = fileURLToPath(new URL("../bin/sandcastle-loop", import.meta.url));
 const ENV_FILE = ".sandcastle/.env";
-const IMAGE_BUILD_HINT = (image: string) =>
-  `  ./.sandcastle/node_modules/.bin/sandcastle docker build-image --image-name ${image} --dockerfile .sandcastle/Dockerfile`;
 
 class StartError extends Error {}
 
@@ -62,6 +75,8 @@ function checkEnvFile(): void {
 
 function checkKeychain(config: HarnessConfig, claudeService: string): void {
   const services = [claudeService, config.keychain.githubToken];
+  if (config.telemetry) services.push(config.telemetry.headerKeychainService);
+  if (config.review) services.push(resolveClaudeTokenService(config, config.review.profile));
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
@@ -125,16 +140,40 @@ function checkDocker(config: HarnessConfig): void {
   if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
     throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
   }
-  if (spawnSync("docker", ["image", "inspect", config.image], { stdio: "ignore" }).status !== 0) {
-    throw new StartError(`Missing Docker image ${config.image}. Build it:\n${IMAGE_BUILD_HINT(config.image)}`);
-  }
+  if (spawnSync("docker", ["image", "inspect", config.image], { stdio: "ignore" }).status !== 0) buildImage(config);
 }
 
+// A clean clone has no image; building it is a step nobody should have to
+// remember, so the launcher does it with its own PATH and without the
+// credential helper (see dockerBuildEnv).
+function buildImage(config: HarnessConfig): void {
+  if (!existsSync(DOCKERFILE_PATH)) {
+    throw new StartError(`Missing Docker image ${config.image} and no ${DOCKERFILE_PATH} to build it from (copy templates/Dockerfile from the harness package).`);
+  }
+  console.log(`Building Docker image ${config.image} from ${DOCKERFILE_PATH}; this takes minutes on a first start or after a Dockerfile change.`);
+  const args = dockerBuildArgs({
+    image: config.image,
+    dockerfile: DOCKERFILE_PATH,
+    context: DOCKER_CONTEXT_PATH,
+    uid: process.getuid?.(),
+    gid: process.getgid?.(),
+  });
+  const built = spawnSync("docker", args, { stdio: "inherit", env: dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost()) });
+  if (built.status !== 0) {
+    throw new StartError(`docker build failed for ${config.image} (exit ${built.status}); the output above says why. Fix ${DOCKERFILE_PATH} and start again.`);
+  }
+  console.log(`Image ${config.image} built.`);
+}
+
+// Output is captured (to a file, so its size cannot kill the command) rather
+// than inherited so a failure can be shown even when the command itself is
+// quiet; on success nothing is printed.
 function runHostPreStart(config: HarnessConfig): void {
   for (const command of config.hostPreStart) {
     console.log(`hostPreStart: ${command}`);
-    const result = spawnSync("sh", ["-c", command], { stdio: "inherit" });
-    if (result.status !== 0) throw new StartError(`hostPreStart command failed (${result.status}): ${command}`);
+    const result = captureCommand(command);
+    if (result.error) throw new StartError(`hostPreStart command could not start: ${command} (${result.error.message})`);
+    if (result.status !== 0) throw new StartError(hostPreStartFailure(command, result.status, result.output));
   }
 }
 
@@ -144,13 +183,26 @@ function runHostPreStart(config: HarnessConfig): void {
 // this process's, so exporting the tokens here would be dropped or, on a
 // server shared with another loop, replaced by that loop's tokens. PATH is
 // passed for the same reason.
-function loopCommand(config: HarnessConfig, claudeService: string): string {
+function loopCommand(config: HarnessConfig, claudeService: string, profile?: string, reviewOnly = false): string {
   const path = process.env.PATH ?? "";
   if (path.includes("'")) throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
+  // The OTLP header is a secret and travels like the tokens: read inside the
+  // session, never in argv, config or the log.
+  const telemetry = config.telemetry
+    ? [`export ${HEADER_ENV}="$(security find-generic-password -s '${config.telemetry.headerKeychainService}' -w)"`]
+    : [];
+  // The review phase runs on another account: a second token, read the same way.
+  const review = config.review
+    ? [`export ${REVIEW_TOKEN_ENV}="$(security find-generic-password -s '${resolveClaudeTokenService(config, config.review.profile)}' -w)"`]
+    : [];
   return [
     `export PATH='${path}'`,
+    `export ${PROFILE_ENV}='${profile ?? "default"}'`,
     `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${claudeService}' -w)"`,
     `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
+    ...telemetry,
+    ...review,
+    ...(reviewOnly ? [`export ${REVIEW_ONLY_ENV}=1`] : []),
     `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
     `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
     `  exit 1`,
@@ -159,7 +211,7 @@ function loopCommand(config: HarnessConfig, claudeService: string): string {
   ].join("\n");
 }
 
-function start(config: HarnessConfig, profile?: string): void {
+function start(config: HarnessConfig, profile?: string, reviewOnly = false): void {
   const claudeService = resolveClaudeTokenService(config, profile);
   for (const tool of requiredTools(config)) requireTool(tool);
   checkEnvFile();
@@ -173,7 +225,7 @@ function start(config: HarnessConfig, profile?: string): void {
   mkdirSync(".sandcastle/logs", { recursive: true });
 
   const session = socket(config);
-  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config, claudeService)], { inherit: true });
+  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config, claudeService, profile, reviewOnly)], { inherit: true });
   if (created.status !== 0) throw new StartError("tmux new-session failed.");
   spawnSync("sleep", ["2"]);
   if (!sessionAlive(config)) {
@@ -207,25 +259,35 @@ function status(config: HarnessConfig): void {
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
   console.log(`branch ${branch}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`);
   if (existsSync(LOOP_LOG_PATH)) {
-    const tail = readFileSync(LOOP_LOG_PATH, "utf8").trim().split("\n").slice(-5);
+    const log = readFileSync(LOOP_LOG_PATH, "utf8");
+    const totals = parseLoopTotals(log);
+    console.log(
+      totals.iterations === 0
+        ? "this loop: no finished iteration yet"
+        : `this loop: ${totals.iterations} iterations ${formatUsage(totals.usage)} ${formatCost(totals.costUsd)}`,
+    );
+    const tail = log.trim().split("\n").slice(-5);
     console.log(`last loop.log lines:\n  ${tail.join("\n  ")}`);
   }
 }
 
 function usage(): never {
-  console.error("usage: sandcastle-loop <start|stop|watch|status|check> [profile]");
+  console.error("usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only]");
+  console.error("  --review-only: skip the implementation phase and review the current batch branch (needs a 'review' config block)");
   console.error("  profile: a key of keychain.claudeTokens, picking which account's Claude token the loop runs on");
   process.exit(2);
 }
 
 async function main(): Promise<void> {
-  const command = process.argv[2];
+  const args = process.argv.slice(2).filter((arg) => arg !== "--review-only");
+  const reviewOnly = process.argv.includes("--review-only");
+  const command = args[0];
   if (!command) usage();
-  const profile = process.argv[3];
+  const profile = args[1];
   const config = loadConfig();
   switch (command) {
     case "start":
-      start(config, profile);
+      start(config, profile, reviewOnly);
       return;
     case "stop":
       stop(config);
@@ -243,8 +305,27 @@ async function main(): Promise<void> {
       checkKeychain(config, claudeService);
       checkMainTree(config);
       checkSandbox(config);
+      const overrides = Object.keys(config.pricing).length;
+      const price = resolveModelPrice(config.model, config.pricing);
       console.log(
         `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
+      );
+      console.log(
+        config.review
+          ? `Review phase: on, ${config.review.model} on profile ${config.review.profile}, after every ${config.review.when}.`
+          : "Review phase: off (no 'review' in the config).",
+      );
+      console.log(
+        config.telemetry
+          ? `Telemetry: on, OTLP to ${config.telemetry.endpoint} (header from Keychain ${config.telemetry.headerKeychainService}, prompts ${config.telemetry.logUserPrompts ? "included" : "not included"}).`
+          : "Telemetry: off (no 'telemetry' in the config).",
+      );
+      console.log(
+        `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
+      );
+      console.log(
+        `Cost estimate: ${price ? `$${price.input}/$${price.output} per MTok for ${config.model}` : `off, no price for ${config.model} (add it under 'pricing' in ${CONFIG_PATH})`}` +
+          `${overrides > 0 ? `, ${overrides} price override(s) from config` : ""}.`,
       );
       return;
     }

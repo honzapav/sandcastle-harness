@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL } from "./prompt.mts";
+import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL } from "./prompt.mts";
 import { runSupervisor, type AgentRunResult, type SupervisorDeps } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
@@ -41,8 +41,9 @@ function eventLines(path: string): string[] {
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n") : [];
 }
 
-const okResult = (): AgentRunResult => ({ stdout: "", completionSignal: COMPLETE_SIGNAL, iterations: [1], commits: [] });
-const incompleteResult = (): AgentRunResult => ({ stdout: "", completionSignal: undefined, iterations: [1], commits: [] });
+const okResult = (): AgentRunResult => ({ stdout: "", completionSignal: COMPLETE_SIGNAL, iterations: [{}], commits: [] });
+const incompleteResult = (): AgentRunResult => ({ stdout: "", completionSignal: undefined, iterations: [{}], commits: [] });
+const issueDoneResult = (): AgentRunResult => ({ stdout: "", completionSignal: ISSUE_DONE_SIGNAL, iterations: [{}], commits: [] });
 
 const baseDeps = {
   exit: (code: number): never => {
@@ -53,6 +54,11 @@ const baseDeps = {
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
 process.env.GH_TOKEN ??= "test-gh-token";
+// The supervisor refuses to start when the main working tree holds the batch
+// branch, and it asks the git repo the gate runs in. When the harness runs
+// its own loop, that branch is today's batch branch and every test here would
+// fail on it, so pin a branch no worktree holds.
+process.env.SANDCASTLE_BRANCH = "test/supervisor-batch";
 
 test("notifies run-started, run-finished and complete before exiting 0", async () => {
   const root = makeRepoRoot();
@@ -63,6 +69,7 @@ test("notifies run-started, run-finished and complete before exiting 0", async (
   );
   assert.deepEqual(eventLines(events), [
     "run-started 1/2 testproj",
+    "issue-done 1/2 testproj",
     "run-finished 1/2 testproj",
     "complete 1/2 testproj",
   ]);
@@ -77,6 +84,7 @@ test("notifies stopped when maxRuns is exhausted", async () => {
   );
   assert.deepEqual(eventLines(events), [
     "run-started 1/1 testproj",
+    "issue-done 1/1 testproj",
     "run-finished 1/1 testproj",
     "stopped 1/1 testproj",
   ]);
@@ -100,6 +108,7 @@ test("notifies run-failed and limit-wait, then continues", async () => {
     "run-failed 1/3 testproj",
     "limit-wait 1/3 testproj",
     "run-started 2/3 testproj",
+    "issue-done 2/3 testproj",
     "run-finished 2/3 testproj",
     "complete 2/3 testproj",
   ]);
@@ -134,6 +143,9 @@ test("host mode runs the agent without a container, with a private Claude config
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, join(root, ".sandcastle", "claude-home"));
   assert.equal(sandbox.env.GH_TOKEN, process.env.GH_TOKEN);
   assert.ok(existsSync(join(root, ".sandcastle", "claude-home")));
+  // Host mode writes the same settings into the private Claude config dir.
+  assert.ok(existsSync(join(root, ".sandcastle", "claude-home", "settings.json")));
+  assert.ok(existsSync(join(root, ".sandcastle", "claude-home", "close-guard.mjs")));
   const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);
   assert.deepEqual(commands, []);
 });
@@ -157,6 +169,452 @@ test("docker mode keeps the container sandbox and gh auth setup-git", async () =
   assert.notEqual(sandbox.tag, "none");
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, undefined);
   const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);
-  assert.deepEqual(commands, ["gh auth setup-git", "npm ci"]);
+  assert.equal(commands[0], "gh auth setup-git");
+  // The container gets the harness's Claude Code settings (the close guard).
+  assert.match(commands[1], /^mkdir -p \$HOME\/\.claude && /);
+  assert.match(commands[1], /\$HOME\/\.claude\/settings\.json/);
+  assert.match(commands[1], /\$HOME\/\.claude\/close-guard\.mjs/);
+  assert.equal(commands[2], "npm ci");
   assert.ok(!existsSync(join(root, ".sandcastle", "claude-home")));
+});
+
+test("logs one usage line per iteration and totals the run", async () => {
+  const root = makeRepoRoot();
+  const messages = join(root, "messages.txt");
+  const config = normalizeConfig({
+    project: "usageproj",
+    keychain: { githubToken: "test.github" },
+    model: "claude-sonnet-5",
+    maxRuns: 1,
+    notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+  });
+  const session = join(root, "session.jsonl");
+  writeFileSync(
+    session,
+    [
+      '{"type":"user","timestamp":"2026-09-19T08:00:00.000Z"}',
+      '{"type":"assistant","timestamp":"2026-09-19T08:10:00.000Z","command":"gh issue close 17"}',
+    ].join("\n"),
+  );
+  const result: AgentRunResult = {
+    stdout: "",
+    completionSignal: COMPLETE_SIGNAL,
+    iterations: [
+      {
+        sessionFilePath: session,
+        usage: { inputTokens: 1000, cacheCreationInputTokens: 2000, cacheReadInputTokens: 3000, outputTokens: 4000 },
+      },
+      { usage: { inputTokens: 1000, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, outputTokens: 0 } },
+    ],
+    commits: [{ sha: "abc" }],
+  };
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => result }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const lines = eventLines(messages);
+  assert.equal(lines.filter((l) => l.startsWith("issue-done|")).length, 2);
+  assert.equal(
+    lines[1],
+    "issue-done|Iteration 1/2 phase=implement issue=#17 duration=10m00s in=1000 cacheWrite=2000 cacheRead=3000 out=4000 total=10000 cost=$0.05",
+  );
+  // No session file: no issue and no clock, but the tokens still count.
+  assert.equal(lines[2], "issue-done|Iteration 2/2 phase=implement issue=- duration=- in=1000 cacheWrite=0 cacheRead=0 out=0 total=1000 cost=$0.00");
+  const finished = lines.find((l) => l.startsWith("run-finished|"));
+  assert.ok(finished?.includes("2 iterations, 1 commits,"));
+  assert.ok(finished?.includes("in=2000 cacheWrite=2000 cacheRead=3000 out=4000 total=11000 cost=$0.05"));
+  assert.ok(lines.at(-1)?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"));
+});
+
+test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends the loop", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 2);
+  const budgets: (number | undefined)[] = [];
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        calls++;
+        budgets.push(options.maxIterations);
+        return calls < 3 ? issueDoneResult() : okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(calls, 3);
+  // One run, three iterations of it: the budget shrinks with every issue.
+  assert.deepEqual(budgets, [10, 9, 8]);
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/2 testproj",
+    "issue-done 1/2 testproj",
+    "issue-done 1/2 testproj",
+    "issue-done 1/2 testproj",
+    "run-finished 1/2 testproj",
+    "complete 1/2 testproj",
+  ]);
+});
+
+test("a run ends when maxIterations issues are done, and the next run starts", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxIterations: 2,
+    maxRuns: 2,
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        calls++;
+        return issueDoneResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.equal(calls, 4);
+  assert.deepEqual(eventLines(events).filter((l) => !l.startsWith("issue-done")), [
+    "run-started 1/2",
+    "run-finished 1/2",
+    "run-started 2/2",
+    "run-finished 2/2",
+    "stopped 2/2",
+  ]);
+});
+
+test("both signals are handed to the agent run", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({ project: "testproj", keychain: { githubToken: "test.github" }, maxRuns: 1 });
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(seen?.completionSignal, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
+});
+
+// The stream callback and the abort signal are sandcastle's; the stub below
+// plays the part: it feeds the supervisor's watcher a few events and then
+// behaves like an aborted run() (a rejected promise).
+function emit(options: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0], events: { type: "text" | "toolCall"; message?: string; name?: string; formattedArgs?: string }[]): void {
+  const logging = options.logging as { onAgentStreamEvent?: (event: unknown) => void } | undefined;
+  for (const event of events) logging?.onAgentStreamEvent?.({ ...event, iteration: 1, timestamp: new Date() });
+}
+
+test("an agent that keeps working after closing its issue is aborted, and the loop goes on", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 1);
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        calls++;
+        if (calls > 1) return okResult();
+        emit(options, [
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue view 17" },
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment done" },
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue view 19" },
+        ]);
+        assert.equal(options.signal?.aborted, true);
+        throw new Error("The operation was aborted");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(calls, 2);
+  // The abort is an ended iteration, not a failed run.
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/1 testproj",
+    "issue-done 1/1 testproj",
+    "run-finished 1/1 testproj",
+    "complete 1/1 testproj",
+  ]);
+});
+
+test("a failure that is not our abort is still a failed run", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 1);
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        throw new Error("sandbox died");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(eventLines(events), ["run-started 1/1 testproj", "run-failed 1/1 testproj", "stopped 1/1 testproj"]);
+});
+
+test("an issue two consecutive iterations leave open is labelled and announced", async () => {
+  const root = makeRepoRoot();
+  const messages = join(root, "messages.txt");
+  const config = normalizeConfig({
+    project: "stuckproj",
+    keychain: { githubToken: "test.github" },
+    maxIterations: 3,
+    maxRuns: 1,
+    notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+  });
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => ghCalls.push(args),
+      runAgent: async (options) => {
+        emit(options, [{ type: "toolCall", name: "Bash", formattedArgs: "gh issue view 20 --json body" }]);
+        return issueDoneResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(ghCalls[0], ["issue", "edit", "20", "--add-label", "agent-blocked"]);
+  assert.equal(ghCalls[1][0], "issue");
+  assert.equal(ghCalls[1][1], "comment");
+  assert.equal(ghCalls[1][2], "20");
+  assert.match(ghCalls[1][4], /two consecutive iterations|2 consecutive iterations/);
+  // Labelled once, at the second iteration; the third starts a fresh count.
+  assert.equal(ghCalls.length, 2);
+  const blocked = eventLines(messages).filter((l) => l.startsWith("issue-blocked|"));
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0], /Issue #20 left open by 2 consecutive iterations \(run 1\/1 iteration 1, run 1\/1 iteration 2\)/);
+});
+
+test("with telemetry configured the agent gets the OTLP environment, with the header from the launcher", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    project: "teleproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    telemetry: { endpoint: "https://otlp.example.net/otlp", headerKeychainService: "otlp.header" },
+  });
+  process.env.SANDCASTLE_OTLP_HEADER = "Authorization=Basic abc";
+  process.env.SANDCASTLE_PROFILE = "tempo";
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          seen = options;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_OTLP_HEADER;
+    delete process.env.SANDCASTLE_PROFILE;
+  }
+  const env = (seen?.sandbox as unknown as { env: Record<string, string> }).env;
+  assert.equal(env.CLAUDE_CODE_ENABLE_TELEMETRY, "1");
+  assert.equal(env.OTEL_EXPORTER_OTLP_ENDPOINT, "https://otlp.example.net/otlp");
+  assert.equal(env.OTEL_EXPORTER_OTLP_HEADERS, "Authorization=Basic abc");
+  assert.equal(env.OTEL_RESOURCE_ATTRIBUTES, "service.name=sandcastle-teleproj,project=teleproj,run=1,iteration=1,profile=tempo,phase=implement");
+  // The tokens are still there; telemetry is added, not substituted.
+  assert.equal(env.GH_TOKEN, process.env.GH_TOKEN);
+});
+
+test("without telemetry the agent environment is untouched", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const env = (seen?.sandbox as unknown as { env: Record<string, string> }).env;
+  assert.equal(env.CLAUDE_CODE_ENABLE_TELEMETRY, undefined);
+  assert.equal(env.OTEL_EXPORTER_OTLP_HEADERS, undefined);
+});
+
+test("an issue the agent closed gets the closed-by-agent label from the harness too", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => ghCalls.push(args),
+      runAgent: async (options) => {
+        emit(options, [{ type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment done" }]);
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(ghCalls, [["issue", "edit", "17", "--add-label", "closed-by-agent"]]);
+});
+
+test("an iteration that closed nothing labels nothing", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => ghCalls.push(args),
+      runAgent: async (options) => {
+        emit(options, [{ type: "toolCall", name: "Bash", formattedArgs: "gh issue view 17" }]);
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(ghCalls, []);
+});
+
+const reviewConfig = (root: string, when: "run" | "issue", events: string) =>
+  normalizeConfig({
+    project: "reviewproj",
+    keychain: { githubToken: "test.github", claudeTokens: { tempo: "s.tempo", osobni: "s.osobni" } },
+    maxIterations: 2,
+    maxRuns: 1,
+    review: { profile: "osobni", model: "claude-opus-5", when },
+    notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
+  });
+
+test("the review phase runs on its own token and model after the run", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          seen.push(options);
+          return options.promptFile?.includes("review") ? { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] } : okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  }
+  assert.equal(seen.length, 2);
+  const review = seen[1];
+  assert.match(review.promptFile ?? "", /prompt\.review\.generated\.md$/);
+  assert.equal(review.completionSignal, REVIEW_DONE_SIGNAL);
+  assert.equal(review.maxIterations, 1);
+  const env = (review.sandbox as unknown as { env: Record<string, string> }).env;
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, "review-token");
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("review-started|")));
+  assert.ok(lines.some((l) => l.startsWith("review-finished|Iteration 1/1 phase=review")));
+  // The review comes after the implementation phase of the run, before the loop ends.
+  assert.ok(lines.findIndex((l) => l.startsWith("review-started|")) > lines.findIndex((l) => l.startsWith("run-finished|")));
+});
+
+test("a failed review is a missing opinion, not a failed run", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          if (options.promptFile?.includes("review")) throw new Error("reviewer ran out of turns");
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  }
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("review-failed|Review failed: reviewer ran out of turns")));
+  assert.ok(lines.some((l) => l.startsWith("complete|")));
+});
+
+test("without the review token the loop implements and says why it did not review", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        calls++;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(calls, 1);
+  assert.ok(!eventLines(events).some((l) => l.startsWith("review-started|")));
+});
+
+test("review.when=issue reviews after every issue", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "issue", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          if (options.promptFile?.includes("review")) return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+          return issueDoneResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+  }
+  // Two issues in the run (maxIterations), a review after each of them.
+  assert.equal(eventLines(events).filter((l) => l.startsWith("review-started|")).length, 2);
+});
+
+test("--review-only reviews the batch and exits without implementing", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
+  process.env.SANDCASTLE_REVIEW_ONLY = "1";
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          seen.push(options);
+          return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
+    delete process.env.SANDCASTLE_REVIEW_ONLY;
+  }
+  assert.equal(seen.length, 1);
+  assert.match(seen[0].promptFile ?? "", /prompt\.review\.generated\.md$/);
+  assert.deepEqual(eventLines(events).map((l) => l.split("|")[0]), ["review-started", "review-finished"]);
 });
