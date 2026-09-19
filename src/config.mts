@@ -56,6 +56,10 @@ export interface HarnessConfig {
     humanOnly: string;
     /** Added by the harness to an issue two consecutive iterations left unclosed; the prompt skips it. */
     blocked: string;
+    /** Carried by every PR the agent opens, so the loop's output is countable. */
+    agent: string;
+    /** Added to every issue the agent closes, for the same reason. */
+    closedByAgent: string;
   };
   /**
    * Token prices in USD per million tokens, keyed by model id, overriding the
@@ -112,7 +116,14 @@ const DEFAULTS = {
   sandboxSetup: [] as string[],
   sandboxEnv: {} as Record<string, string>,
   hostPreStart: [] as string[],
-  labels: { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only", blocked: "agent-blocked" },
+  labels: {
+    ready: "ready-for-agent",
+    tracking: "ralph-tracking",
+    humanOnly: "human-only",
+    blocked: "agent-blocked",
+    agent: "agent",
+    closedByAgent: "closed-by-agent",
+  },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
   mainBranch: "main",
@@ -265,6 +276,8 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     tracking: nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),
     humanOnly: nonEmptyString(labelsRaw.humanOnly, "labels.humanOnly", DEFAULTS.labels.humanOnly),
     blocked: nonEmptyString(labelsRaw.blocked, "labels.blocked", DEFAULTS.labels.blocked),
+    agent: nonEmptyString(labelsRaw.agent, "labels.agent", DEFAULTS.labels.agent),
+    closedByAgent: nonEmptyString(labelsRaw.closedByAgent, "labels.closedByAgent", DEFAULTS.labels.closedByAgent),
   };
 
   const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;

@@ -444,3 +444,39 @@ test("without telemetry the agent environment is untouched", async () => {
   assert.equal(env.CLAUDE_CODE_ENABLE_TELEMETRY, undefined);
   assert.equal(env.OTEL_EXPORTER_OTLP_HEADERS, undefined);
 });
+
+test("an issue the agent closed gets the closed-by-agent label from the harness too", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => ghCalls.push(args),
+      runAgent: async (options) => {
+        emit(options, [{ type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment done" }]);
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(ghCalls, [["issue", "edit", "17", "--add-label", "closed-by-agent"]]);
+});
+
+test("an iteration that closed nothing labels nothing", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => ghCalls.push(args),
+      runAgent: async (options) => {
+        emit(options, [{ type: "toolCall", name: "Bash", formattedArgs: "gh issue view 17" }]);
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(ghCalls, []);
+});

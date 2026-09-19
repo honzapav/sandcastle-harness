@@ -168,6 +168,18 @@ export async function runSupervisor(
     }
   }
 
+  // The prompt asks the agent to label the issue it closes; the harness does
+  // it too, because a metric that depends on the model remembering is not a
+  // metric. Adding a label twice is a no-op for gh.
+  function labelClosed(outcome: IterationOutcome): void {
+    if (!outcome.closed || outcome.issue === undefined) return;
+    try {
+      gh(["issue", "edit", String(outcome.issue), "--add-label", config.labels.closedByAgent]);
+    } catch (e) {
+      log(`Could not label issue #${outcome.issue} as ${config.labels.closedByAgent}: ${(e as Error).message}`);
+    }
+  }
+
   // Sandcastle reports usage per iteration but neither a clock nor the issue
   // the iteration worked on; both are read from the captured session, and a
   // call of a single iteration falls back to its own output and wall clock.
@@ -297,6 +309,7 @@ export async function runSupervisor(
           iterations += 1;
           budget -= 1;
           log(`Iteration aborted after the issue was closed (${iterationId}); no usage reported for it.`);
+          labelClosed(watcher.outcome);
           await trackStuck(watcher.outcome, iterationId);
           continue;
         }
@@ -307,6 +320,7 @@ export async function runSupervisor(
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);
         runUsage = addUsage(runUsage, await reportIterations(result, Date.now() - callStartedAt, notify));
+        labelClosed(watcher.outcome);
         await trackStuck(watcher.outcome, iterationId);
         if (result.completionSignal === COMPLETE_SIGNAL) {
           completed = true;

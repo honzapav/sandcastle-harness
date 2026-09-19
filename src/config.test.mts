@@ -11,7 +11,14 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.model, "claude-sonnet-5");
   assert.equal(c.maxIterations, 10);
   assert.equal(c.maxRuns, 24);
-  assert.deepEqual(c.labels, { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only", blocked: "agent-blocked" });
+  assert.deepEqual(c.labels, {
+    ready: "ready-for-agent",
+    tracking: "ralph-tracking",
+    humanOnly: "human-only",
+    blocked: "agent-blocked",
+    agent: "agent",
+    closedByAgent: "closed-by-agent",
+  });
   assert.equal(c.commitPrefix, "RALPH");
   assert.equal(c.mainBranch, "main");
   assert.equal(c.requireMain, true);

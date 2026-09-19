@@ -61,6 +61,8 @@ export function assemblePrompt(config: HarnessConfig, repoRoot: string): string 
     LABEL_TRACKING: config.labels.tracking,
     LABEL_HUMAN_ONLY: config.labels.humanOnly,
     LABEL_BLOCKED: config.labels.blocked,
+    LABEL_AGENT: config.labels.agent,
+    LABEL_CLOSED_BY_AGENT: config.labels.closedByAgent,
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
     PROJECT_SECTION: project,

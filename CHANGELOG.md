@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Labels and conventions the loop metrics are counted from: every PR the agent
+  opens carries `labels.agent` (default `agent`), every issue it closes
+  carries `labels.closedByAgent` (default `closed-by-agent`, added by the
+  agent and by the supervisor as a backstop) and the close comment names the
+  PR. A follow-up issue starts its body with `Regression of #<PR>` or
+  `Scope cut of #<PR>`. New `docs/metrics.md` defines the metrics those
+  conventions enable and the Grafana queries for them.
 - Optional `telemetry` config field: the agent exports Claude Code's own
   metrics and events over OTLP to the configured endpoint, with
   `service.name=sandcastle-<project>`, `project`, `run`, `iteration` and

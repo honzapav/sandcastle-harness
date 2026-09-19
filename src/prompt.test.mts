@@ -116,3 +116,11 @@ test("the PR body is a template with issues, evidence and what was left out", ()
   assert.match(prompt, /Left out: <what the issue asked for and did not get, and why>/);
   assert.doesNotMatch(prompt, /Closes referenced issues\. A human reviews and merges\."`/);
 });
+
+test("the core carries the conventions the loop metrics are counted from", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"));
+  assert.match(prompt, /gh pr create --base develop --label agent/);
+  assert.match(prompt, /gh issue edit <N> --add-label closed-by-agent/);
+  assert.match(prompt, /see PR #<PR> into develop/);
+  assert.match(prompt, /starts its body with `Regression of #<PR>`.*`Scope cut of #<PR>`/);
+});

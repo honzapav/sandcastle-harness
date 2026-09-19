@@ -99,7 +99,7 @@ reset, resumes on the same branch).
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured; on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
-| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `promptVars` | `{}` | Values for the optional sentences of the prompt core: `runtimeTargets` (array), `lessonsDoc` (path), `evidenceCommands` (array). An unset one removes its sentence — see Prompt |
@@ -369,6 +369,35 @@ Tracking issues (`ralph-tracking`): order and dependencies for the issues
 they list, operating rules, the batch PR title. All open tracking issues
 apply; the newest one's PR title wins. Issues no tracking issue mentions are
 still in scope and are picked by number.
+
+## Metrics
+
+The loop labels what it produces, so its output can be counted without anyone
+classifying pull requests by hand: every PR it opens carries `labels.agent`,
+every issue it closes carries `labels.closedByAgent` (the agent does it, the
+supervisor repeats it) and the close comment names the PR. Create the three
+labels once per repo:
+
+```bash
+gh label create agent --color 0e8a16 --description "Opened by the Sandcastle loop"
+gh label create closed-by-agent --color 0e8a16 --description "Closed by the Sandcastle loop"
+gh label create agent-blocked --color b60205 --description "Two iterations failed to close this; a human has to fix the issue"
+```
+
+Two conventions make the loop's own quality countable, and they work only if
+humans keep them too. An issue that follows from an earlier agent PR starts
+its body with one of:
+
+- `Regression of #<PR>` -- that PR broke this.
+- `Scope cut of #<PR>` -- that PR left this out.
+
+File bug reports against the loop's work the same way. With those two lines
+and the labels above, `docs/metrics.md` defines what is then measurable
+(agent PRs merged, follow-up fixes per agent PR within 14 days, scope cuts
+per batch, issues closed per run, cost per closed issue, gate reruns per
+issue) and gives the Grafana queries -- GitHub datasource for the repo side,
+the OTLP series from Telemetry for the token side, one dashboard per project
+via the `project` attribute and one across projects.
 
 ## Upgrade
 
