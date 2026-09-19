@@ -74,7 +74,9 @@ reset, resumes on the same branch).
    The image build runs `docker build -t <image> -f .sandcastle/Dockerfile`
    with `AGENT_UID`/`AGENT_GID` of the loop user and `DOCKER_CONFIG` pointing
    at a throwaway config: the credential helper of Docker Desktop fails on a
-   locked login keychain over ssh, and the base image is public. First build
+   locked login keychain over ssh, and the base image is public. The daemon
+   of the active Docker context is passed as `DOCKER_HOST`, so the throwaway
+   config does not lose the context (an explicit `DOCKER_HOST` wins). First build
    takes minutes; later starts reuse the image. With `sandbox: host` there is
    no image and no Dockerfile; see Host mode.
 
@@ -98,7 +100,7 @@ reset, resumes on the same branch).
 | `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
-| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured; on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
+| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
@@ -488,7 +490,8 @@ sandcastle:<project>`, the next `start` builds it again).
   in the global `credential.helper`.
 - **The image build fails over ssh.** The launcher builds with an empty
   `DOCKER_CONFIG`, so a locked login keychain cannot break the pull of the
-  public base image. A build that needs a private registry has to run by hand
+  public base image; the active context's daemon still travels as
+  `DOCKER_HOST`. A build that needs a private registry has to run by hand
   with the machine's own Docker credentials.
 - **`hostPreStart command failed`.** The last 30 lines of the command's
   output follow the message; a command that hides its own output behind

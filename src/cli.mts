@@ -15,7 +15,7 @@ import {
   resolveClaudeTokenService,
   type HarnessConfig,
 } from "./config.mts";
-import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
+import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
 import { resolveModelPrice } from "./pricing.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
@@ -158,21 +158,22 @@ function buildImage(config: HarnessConfig): void {
     uid: process.getuid?.(),
     gid: process.getgid?.(),
   });
-  const built = spawnSync("docker", args, { stdio: "inherit", env: dockerBuildEnv(process.env, createAnonymousDockerConfig()) });
+  const built = spawnSync("docker", args, { stdio: "inherit", env: dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost()) });
   if (built.status !== 0) {
     throw new StartError(`docker build failed for ${config.image} (exit ${built.status}); the output above says why. Fix ${DOCKERFILE_PATH} and start again.`);
   }
   console.log(`Image ${config.image} built.`);
 }
 
-// Output is captured rather than inherited so a failure can be shown even
-// when the command itself is quiet; on success nothing is printed.
+// Output is captured (to a file, so its size cannot kill the command) rather
+// than inherited so a failure can be shown even when the command itself is
+// quiet; on success nothing is printed.
 function runHostPreStart(config: HarnessConfig): void {
   for (const command of config.hostPreStart) {
     console.log(`hostPreStart: ${command}`);
-    const result = spawnSync("sh", ["-c", command], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const result = captureCommand(command);
     if (result.error) throw new StartError(`hostPreStart command could not start: ${command} (${result.error.message})`);
-    if (result.status !== 0) throw new StartError(hostPreStartFailure(command, result.status, `${result.stdout ?? ""}${result.stderr ?? ""}`));
+    if (result.status !== 0) throw new StartError(hostPreStartFailure(command, result.status, result.output));
   }
 }
 

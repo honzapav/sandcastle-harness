@@ -1,4 +1,5 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -37,8 +38,21 @@ export function dockerBuildArgs({ image, dockerfile, context, uid, gid }: Docker
  * build with `error getting credentials` although the base image is public
  * and needs no login.
  */
-export function dockerBuildEnv(env: NodeJS.ProcessEnv, configDir: string): NodeJS.ProcessEnv {
-  return { ...env, DOCKER_CONFIG: configDir };
+export function dockerBuildEnv(env: NodeJS.ProcessEnv, configDir: string, host?: string): NodeJS.ProcessEnv {
+  // The throwaway config also drops the selected Docker context (Docker
+  // Desktop's `desktop-linux` on a Mac without the /var/run/docker.sock
+  // symlink, or a remote context), so the daemon endpoint of the active
+  // context travels as DOCKER_HOST, which overrides the context. An explicit
+  // DOCKER_HOST in the environment already names the daemon and stays.
+  const daemon = host && !env.DOCKER_HOST ? { DOCKER_HOST: host } : {};
+  return { ...env, DOCKER_CONFIG: configDir, ...daemon };
+}
+
+/** Daemon endpoint of the active Docker context, or undefined when docker cannot say. */
+export function currentDockerHost(): string | undefined {
+  const result = spawnSync("docker", ["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'], { encoding: "utf8" });
+  const host = result.status === 0 ? (result.stdout ?? "").trim() : "";
+  return host === "" ? undefined : host;
 }
 
 /** Creates that throwaway Docker config directory and returns its path. */
@@ -46,6 +60,40 @@ export function createAnonymousDockerConfig(): string {
   const dir = mkdtempSync(join(tmpdir(), "sandcastle-docker-"));
   writeFileSync(join(dir, "config.json"), JSON.stringify({ auths: {} }), "utf8");
   return dir;
+}
+
+export interface CapturedCommand {
+  status: number | null;
+  /** Set when the command could not be started at all. */
+  error?: Error;
+  /** The last `TAIL_BYTES` of stdout and stderr, interleaved as written. */
+  output: string;
+}
+
+/** Bytes of a captured command's output kept for the failure message. */
+export const TAIL_BYTES = 64 * 1024;
+
+/**
+ * Runs `sh -c <command>` with stdout and stderr on a temporary file and
+ * returns the tail of what it wrote. A pipe with spawnSync's maxBuffer would
+ * kill a chatty command (a database reset easily prints more than 1 MiB)
+ * with ENOBUFS; the file has no such limit and only its end is read back.
+ */
+export function captureCommand(command: string, tailBytes: number = TAIL_BYTES): CapturedCommand {
+  const dir = mkdtempSync(join(tmpdir(), "sandcastle-prestart-"));
+  const file = join(dir, "output.log");
+  const fd = openSync(file, "w+");
+  try {
+    const result = spawnSync("sh", ["-c", command], { stdio: ["ignore", fd, fd] });
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, tailBytes);
+    const buffer = Buffer.alloc(length);
+    if (length > 0) readSync(fd, buffer, 0, length, size - length);
+    return { status: result.status, error: result.error, output: buffer.toString("utf8") };
+  } finally {
+    closeSync(fd);
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** Last `maxLines` non-empty-tail lines of a command's output. */

@@ -79,14 +79,17 @@
   with the loop user's `AGENT_UID`/`AGENT_GID`, `.sandcastle` as the context)
   instead of printing the command for a human. The build runs with
   `DOCKER_CONFIG` on a throwaway config so Docker Desktop's credential helper
-  cannot fail it on a locked login keychain; the base image is public.
+  cannot fail it on a locked login keychain; the base image is public. The
+  active Docker context's daemon is passed as `DOCKER_HOST` so the throwaway
+  config does not lose it.
 - `templates/bootstrap.sh`: the one command a clean clone is driven with
   (`./.sandcastle/bootstrap.sh start`). It finds node the way the launcher
   does (nvm included) and runs `npm ci`/`npm install` when
   `.sandcastle/node_modules` is missing.
 - A failing `hostPreStart` command prints the last 30 lines of its output;
   before, its output was inherited and a silenced command failed with no
-  visible cause.
+  visible cause. The output goes to a file, so a chatty command is not
+  killed by the 1 MiB pipe limit.
 - `bin/sandcastle-loop` no longer exits silently (`set -e` on the nvm lookup)
   on a machine that has neither node on `PATH` nor nvm.
 
