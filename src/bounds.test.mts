@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { IterationWatcher, isStuck, nextStuckState, type StreamEvent } from "./bounds.mts";
+import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL } from "./prompt.mts";
+
+const bash = (command: string): StreamEvent => ({ type: "toolCall", name: "Bash", formattedArgs: command });
+const text = (message: string): StreamEvent => ({ type: "text", message });
+
+test("the watcher names the issue an iteration picked", () => {
+  const watcher = new IterationWatcher();
+  watcher.see(text("Let me look at the backlog."));
+  watcher.see(bash("gh issue view 17 --json body"));
+  watcher.see(bash("gh issue view 19 --json body"));
+  assert.deepEqual(watcher.outcome, { issue: 17, closed: false });
+});
+
+test("a commit message is the fallback when the issue was never read", () => {
+  const watcher = new IterationWatcher();
+  watcher.see(bash("git commit -m 'RALPH: fix(x): y\n\nCloses #21'"));
+  assert.deepEqual(watcher.outcome, { issue: 21, closed: false });
+});
+
+test("a tool call after the close aborts the iteration, exactly once", () => {
+  const watcher = new IterationWatcher();
+  assert.equal(watcher.see(bash("gh issue view 14")), false);
+  assert.equal(watcher.see(bash("gh issue close 14 --comment done")), false);
+  assert.equal(watcher.see(text("Now the next issue.")), false);
+  assert.equal(watcher.see(bash("gh issue view 15")), true);
+  assert.equal(watcher.see(bash("npm test")), false);
+  assert.deepEqual(watcher.outcome, { issue: 14, closed: true });
+});
+
+test("a completion signal disarms the watcher: sandcastle ends the iteration itself", () => {
+  for (const signal of [ISSUE_DONE_SIGNAL, COMPLETE_SIGNAL]) {
+    const watcher = new IterationWatcher();
+    watcher.see(bash("gh issue close 14"));
+    assert.equal(watcher.see(text(`Issue closed. ${signal}`)), false);
+    assert.equal(watcher.see(bash("gh pr view")), false);
+    assert.equal(watcher.outcome.closed, true);
+  }
+});
+
+test("an iteration that closed its issue resets the stuck counter", () => {
+  assert.equal(nextStuckState({ issue: 14, count: 1, iterations: ["a"] }, { issue: 14, closed: true }, "b"), undefined);
+  assert.equal(nextStuckState(undefined, { closed: false }, "b"), undefined);
+});
+
+test("two consecutive iterations on the same unclosed issue mean stuck", () => {
+  const first = nextStuckState(undefined, { issue: 14, closed: false }, "run 1/2 iteration 1");
+  assert.deepEqual(first, { issue: 14, count: 1, iterations: ["run 1/2 iteration 1"] });
+  assert.equal(isStuck(first), false);
+  const second = nextStuckState(first, { issue: 14, closed: false }, "run 1/2 iteration 2");
+  assert.deepEqual(second, { issue: 14, count: 2, iterations: ["run 1/2 iteration 1", "run 1/2 iteration 2"] });
+  assert.equal(isStuck(second), true);
+});
+
+test("a different issue starts its own count", () => {
+  const first = nextStuckState(undefined, { issue: 14, closed: false }, "i1");
+  const other = nextStuckState(first, { issue: 15, closed: false }, "i2");
+  assert.deepEqual(other, { issue: 15, count: 1, iterations: ["i2"] });
+  assert.equal(isStuck(other), false);
+});

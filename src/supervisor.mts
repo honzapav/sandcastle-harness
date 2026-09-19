@@ -5,11 +5,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
+import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
 import { CLAUDE_HOME_PATH, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
 import { isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, writePrompt } from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
+import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import {
   ZERO_USAGE,
   addUsage,
@@ -49,6 +51,13 @@ function branchTip(branch: string): string {
   }
 }
 
+// Sandcastle names its log file after the branch and the run name; the
+// supervisor has to build the same path itself because passing `logging` (for
+// the stream events) means passing the path too.
+export function agentLogPath(repoRoot: string, branch: string, name: string): string {
+  return resolve(repoRoot, ".sandcastle/logs", `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${name}.log`);
+}
+
 function requireToken(name: string): string {
   const value = process.env[name];
   if (!value) {
@@ -76,6 +85,8 @@ export interface SupervisorDeps {
   runAgent?: (options: Parameters<typeof run>[0]) => Promise<AgentRunResult>;
   exit?: (code: number) => never;
   sleep?: (ms: number) => Promise<void>;
+  /** Runs `gh` on the host (labelling a stuck issue). */
+  gh?: (args: string[]) => void;
 }
 
 export async function runSupervisor(
@@ -86,6 +97,7 @@ export async function runSupervisor(
   const runAgent = deps.runAgent ?? run;
   const exit: (code: number) => never = deps.exit ?? process.exit;
   const wait = deps.sleep ?? ((ms: number) => sleep(ms));
+  const gh = deps.gh ?? ((args: string[]) => void execFileSync("gh", args, { stdio: "ignore" }));
   const config = applyEnvOverrides(baseConfig);
   const branch = batchBranch(config);
   const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
@@ -113,7 +125,13 @@ export async function runSupervisor(
     ...config.sandboxEnv,
   };
   const claudeHome = resolve(repoRoot, CLAUDE_HOME_PATH);
-  if (config.sandbox === "host") mkdirSync(claudeHome, { recursive: true });
+  // The agent's Claude Code settings are the harness's, not the machine's:
+  // the close guard has to be there in both modes (container: written at
+  // sandbox start, host: in the private config dir).
+  if (config.sandbox === "host") {
+    mkdirSync(claudeHome, { recursive: true });
+    writeSettings(claudeHome);
+  }
   const makeSandbox = () =>
     config.sandbox === "host"
       ? noSandbox({ env: { ...agentEnv, CLAUDE_CONFIG_DIR: claudeHome } })
@@ -121,7 +139,24 @@ export async function runSupervisor(
   // gh auth setup-git wires GH_TOKEN into git inside the container (branch
   // push, PR). On the host git already uses gh as its credential helper
   // (checked at start); rewriting the global config there is not ours to do.
-  const setupCommands = config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }];
+  const setupCommands =
+    config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }, { command: provisionSettingsCommand() }];
+
+  // Labelling a stuck issue is bookkeeping: it must never take the loop down.
+  function markBlocked(state: StuckState): boolean {
+    const issue = String(state.issue);
+    const comment =
+      `The harness left this issue open after ${state.count} consecutive iterations (${state.iterations.join(", ")}) ` +
+      `and added \`${config.labels.blocked}\`, so the agent skips it. Reword or split the issue and remove the label.`;
+    try {
+      gh(["issue", "edit", issue, "--add-label", config.labels.blocked]);
+      gh(["issue", "comment", issue, "--body", comment]);
+      return true;
+    } catch (e) {
+      log(`Could not label issue #${issue} as ${config.labels.blocked}: ${(e as Error).message}`);
+      return false;
+    }
+  }
 
   // Sandcastle reports usage per iteration but neither a clock nor the issue
   // the iteration worked on; both are read from the captured session, and a
@@ -153,6 +188,7 @@ export async function runSupervisor(
 
   let otherFailures = 0;
   let limitWaits = 0;
+  let stuck: StuckState | undefined;
 
   for (let runNumber = 1; runNumber <= config.maxRuns; runNumber++) {
     const runId = `${runNumber}/${config.maxRuns}`;
@@ -164,6 +200,19 @@ export async function runSupervisor(
     const startMessage = `Run ${runId} starting (model=${config.model}, maxIterations=${config.maxIterations}, branch=${branch}).`;
     log(startMessage);
     await notify("run-started", startMessage);
+
+    // A stuck issue is counted across runs: the second iteration that leaves
+    // it open may be the first one of the next run.
+    const trackStuck = async (outcome: IterationOutcome, iterationId: string): Promise<void> => {
+      stuck = nextStuckState(stuck, outcome, iterationId);
+      if (!isStuck(stuck)) return;
+      const message = `Issue #${stuck.issue} left open by ${stuck.count} consecutive iterations (${stuck.iterations.join(", ")}); labelled ${config.labels.blocked}, the agent skips it from now on.`;
+      if (markBlocked(stuck)) {
+        log(message);
+        await notify("issue-blocked", message);
+      }
+      stuck = undefined;
+    };
 
     let stdout = "";
     let failed: Error | null = null;
@@ -185,30 +234,60 @@ export async function runSupervisor(
       while (budget > 0) {
         call++;
         const callStartedAt = Date.now();
-        const result = await runAgent({
-          name: `worker-${runNumber}-${call}`,
-          sandbox: makeSandbox(),
-          // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
-          agent: claudeCode(config.model),
-          promptFile,
-          // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
-          promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
-          maxIterations: budget,
-          idleTimeoutSeconds: config.idleTimeoutSeconds,
-          completionSignal: [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL],
-          branchStrategy: { type: "branch", branch },
-          hooks: {
-            sandbox: {
-              onSandboxReady: [
-                ...setupCommands,
-                // Sandcastle's default hook timeout is 60 s; a cold `npm ci`
-                // or a first cargo fetch exceeds it and would burn the whole
-                // iteration, so setup commands get 10 minutes each.
-                ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
-              ],
+        const iterationId = `run ${runId} iteration ${call}`;
+        const name = `worker-${runNumber}-${call}`;
+        // The watcher reads the agent's own stream: which issue this
+        // iteration picked, whether it closed it, and whether it started new
+        // work afterwards. The last is a hard stop, not a request.
+        const watcher = new IterationWatcher();
+        const controller = new AbortController();
+        let result: AgentRunResult;
+        try {
+          result = await runAgent({
+            name,
+            signal: controller.signal,
+            logging: {
+              type: "file",
+              path: agentLogPath(repoRoot, branch, name),
+              onAgentStreamEvent: (event) => {
+                if (!watcher.see(event)) return;
+                log(`Issue #${watcher.outcome.issue ?? "?"} is closed and the agent started new work; ending the iteration.`);
+                controller.abort(new Error("sandcastle-loop: issue closed"));
+              },
             },
-          },
-        });
+            sandbox: makeSandbox(),
+            // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
+            agent: claudeCode(config.model),
+            promptFile,
+            // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
+            promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
+            maxIterations: budget,
+            idleTimeoutSeconds: config.idleTimeoutSeconds,
+            completionSignal: [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL],
+            branchStrategy: { type: "branch", branch },
+            hooks: {
+              sandbox: {
+                onSandboxReady: [
+                  ...setupCommands,
+                  // Sandcastle's default hook timeout is 60 s; a cold `npm ci`
+                  // or a first cargo fetch exceeds it and would burn the whole
+                  // iteration, so setup commands get 10 minutes each.
+                  ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
+                ],
+              },
+            },
+          });
+        } catch (e) {
+          if (!controller.signal.aborted) throw e;
+          // Everything the iteration had to produce is pushed before the
+          // close, so the abort costs only the tail of the turn. Sandcastle
+          // reports nothing for an aborted run, hence no usage line.
+          iterations += 1;
+          budget -= 1;
+          log(`Iteration aborted after the issue was closed (${iterationId}); no usage reported for it.`);
+          await trackStuck(watcher.outcome, iterationId);
+          continue;
+        }
         stdout = result.stdout;
         iterations += result.iterations.length;
         commits += result.commits.length;
@@ -216,6 +295,7 @@ export async function runSupervisor(
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);
         runUsage = addUsage(runUsage, await reportIterations(result, Date.now() - callStartedAt, notify));
+        await trackStuck(watcher.outcome, iterationId);
         if (result.completionSignal === COMPLETE_SIGNAL) {
           completed = true;
           break;

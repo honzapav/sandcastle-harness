@@ -280,6 +280,9 @@ async function main(): Promise<void> {
         `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
       );
       console.log(
+        `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
+      );
+      console.log(
         `Cost estimate: ${price ? `$${price.input}/$${price.output} per MTok for ${config.model}` : `off, no price for ${config.model} (add it under 'pricing' in ${CONFIG_PATH})`}` +
           `${overrides > 0 ? `, ${overrides} price override(s) from config` : ""}.`,
       );

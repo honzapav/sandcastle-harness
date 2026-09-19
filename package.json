@@ -12,6 +12,7 @@
     "bin",
     "src",
     "prompt",
+    "hooks",
     "templates",
     "README.md"
   ],

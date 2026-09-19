@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 // A failing or hanging notify must never delay or fail the loop, so send()
 // always resolves and a failure is warned about at most once per run.
 
-export type NotifyEvent = "run-started" | "issue-done" | "run-finished" | "complete" | "run-failed" | "limit-wait" | "stopped";
+export type NotifyEvent = "run-started" | "issue-done" | "issue-blocked" | "run-finished" | "complete" | "run-failed" | "limit-wait" | "stopped";
 
 export interface NotifyContext {
   project: string;

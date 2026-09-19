@@ -48,6 +48,8 @@ export interface HarnessConfig {
     ready: string;
     tracking: string;
     humanOnly: string;
+    /** Added by the harness to an issue two consecutive iterations left unclosed; the prompt skips it. */
+    blocked: string;
   };
   /**
    * Token prices in USD per million tokens, keyed by model id, overriding the
@@ -88,7 +90,7 @@ const DEFAULTS = {
   sandboxSetup: [] as string[],
   sandboxEnv: {} as Record<string, string>,
   hostPreStart: [] as string[],
-  labels: { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only" },
+  labels: { ready: "ready-for-agent", tracking: "ralph-tracking", humanOnly: "human-only", blocked: "agent-blocked" },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
   mainBranch: "main",
@@ -187,6 +189,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     ready: nonEmptyString(labelsRaw.ready, "labels.ready", DEFAULTS.labels.ready),
     tracking: nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),
     humanOnly: nonEmptyString(labelsRaw.humanOnly, "labels.humanOnly", DEFAULTS.labels.humanOnly),
+    blocked: nonEmptyString(labelsRaw.blocked, "labels.blocked", DEFAULTS.labels.blocked),
   };
 
   const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;

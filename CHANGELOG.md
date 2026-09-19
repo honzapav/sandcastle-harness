@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Hard bounds for an iteration, so one issue per iteration holds without the
+  model's cooperation: the supervisor aborts an iteration whose agent starts a
+  new tool call after `gh issue close`; the sandbox gets a `PreToolUse` hook
+  (`hooks/close-guard.mjs`) that denies edits, commits, pushes and a second
+  close once the issue is closed; and an issue two consecutive iterations
+  leave open is labelled `labels.blocked` (default `agent-blocked`, new
+  optional config field), commented on, announced as the new `issue-blocked`
+  notify event and skipped by the prompt's issue list from then on.
+- The agent's Claude Code settings are now the harness's in both modes:
+  written into the container at every sandbox start, and into
+  `.sandcastle/claude-home/` in host mode.
 - One issue per iteration. `prompt/core.md` tells the agent to end its turn
   with `<promise>ISSUE_DONE</promise>` once the issue's commit is pushed, its
   PR exists and the issue is closed (or it is blocked and commented on); the

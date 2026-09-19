@@ -143,6 +143,9 @@ test("host mode runs the agent without a container, with a private Claude config
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, join(root, ".sandcastle", "claude-home"));
   assert.equal(sandbox.env.GH_TOKEN, process.env.GH_TOKEN);
   assert.ok(existsSync(join(root, ".sandcastle", "claude-home")));
+  // Host mode writes the same settings into the private Claude config dir.
+  assert.ok(existsSync(join(root, ".sandcastle", "claude-home", "settings.json")));
+  assert.ok(existsSync(join(root, ".sandcastle", "claude-home", "close-guard.mjs")));
   const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);
   assert.deepEqual(commands, []);
 });
@@ -166,7 +169,12 @@ test("docker mode keeps the container sandbox and gh auth setup-git", async () =
   assert.notEqual(sandbox.tag, "none");
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, undefined);
   const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map((h: { command: string }) => h.command);
-  assert.deepEqual(commands, ["gh auth setup-git", "npm ci"]);
+  assert.equal(commands[0], "gh auth setup-git");
+  // The container gets the harness's Claude Code settings (the close guard).
+  assert.match(commands[1], /^mkdir -p \$HOME\/\.claude && /);
+  assert.match(commands[1], /\$HOME\/\.claude\/settings\.json/);
+  assert.match(commands[1], /\$HOME\/\.claude\/close-guard\.mjs/);
+  assert.equal(commands[2], "npm ci");
   assert.ok(!existsSync(join(root, ".sandcastle", "claude-home")));
 });
 
@@ -293,4 +301,92 @@ test("both signals are handed to the agent run", async () => {
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.deepEqual(seen?.completionSignal, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
+});
+
+// The stream callback and the abort signal are sandcastle's; the stub below
+// plays the part: it feeds the supervisor's watcher a few events and then
+// behaves like an aborted run() (a rejected promise).
+function emit(options: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0], events: { type: "text" | "toolCall"; message?: string; name?: string; formattedArgs?: string }[]): void {
+  const logging = options.logging as { onAgentStreamEvent?: (event: unknown) => void } | undefined;
+  for (const event of events) logging?.onAgentStreamEvent?.({ ...event, iteration: 1, timestamp: new Date() });
+}
+
+test("an agent that keeps working after closing its issue is aborted, and the loop goes on", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 1);
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        calls++;
+        if (calls > 1) return okResult();
+        emit(options, [
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue view 17" },
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment done" },
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue view 19" },
+        ]);
+        assert.equal(options.signal?.aborted, true);
+        throw new Error("The operation was aborted");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(calls, 2);
+  // The abort is an ended iteration, not a failed run.
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/1 testproj",
+    "issue-done 1/1 testproj",
+    "run-finished 1/1 testproj",
+    "complete 1/1 testproj",
+  ]);
+});
+
+test("a failure that is not our abort is still a failed run", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 1);
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        throw new Error("sandbox died");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(eventLines(events), ["run-started 1/1 testproj", "run-failed 1/1 testproj", "stopped 1/1 testproj"]);
+});
+
+test("an issue two consecutive iterations leave open is labelled and announced", async () => {
+  const root = makeRepoRoot();
+  const messages = join(root, "messages.txt");
+  const config = normalizeConfig({
+    project: "stuckproj",
+    keychain: { githubToken: "test.github" },
+    maxIterations: 3,
+    maxRuns: 1,
+    notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+  });
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => ghCalls.push(args),
+      runAgent: async (options) => {
+        emit(options, [{ type: "toolCall", name: "Bash", formattedArgs: "gh issue view 20 --json body" }]);
+        return issueDoneResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(ghCalls[0], ["issue", "edit", "20", "--add-label", "agent-blocked"]);
+  assert.equal(ghCalls[1][0], "issue");
+  assert.equal(ghCalls[1][1], "comment");
+  assert.equal(ghCalls[1][2], "20");
+  assert.match(ghCalls[1][4], /two consecutive iterations|2 consecutive iterations/);
+  // Labelled once, at the second iteration; the third starts a fresh count.
+  assert.equal(ghCalls.length, 2);
+  const blocked = eventLines(messages).filter((l) => l.startsWith("issue-blocked|"));
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0], /Issue #20 left open by 2 consecutive iterations \(run 1\/1 iteration 1, run 1\/1 iteration 2\)/);
 });

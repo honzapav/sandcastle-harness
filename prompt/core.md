@@ -2,7 +2,7 @@
 
 ## Open, agent-ready issues
 
-!`gh issue list --state open --label {{LABEL_READY}} --limit 100 --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`
+!`gh issue list --state open --label {{LABEL_READY}} --limit 100 --json number,title,body,labels,comments --jq '[.[] | select([.labels[].name] | index("{{LABEL_BLOCKED}}") | not) | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`
 
 This list is the sole source of truth for what work exists. Each issue carries its own acceptance criteria (Gherkin) and QA procedure; implement what the issue asks for, nothing more.
 
@@ -29,7 +29,7 @@ You are RALPH, an autonomous coding agent working through the `{{LABEL_READY}}` 
 ## Which issue to pick
 
 1. The lowest-numbered open `{{LABEL_READY}}` issue whose predecessors (tracking issue dependency lists) are all closed. An issue no tracking issue mentions has no predecessors and is picked by number like any other.
-2. Never pick a `{{LABEL_HUMAN_ONLY}}` issue.
+2. Never pick a `{{LABEL_HUMAN_ONLY}}` issue, and never an issue labelled `{{LABEL_BLOCKED}}`: the harness adds that label to an issue two consecutive iterations failed to close, and only a human takes it off. The issue list above already leaves them out.
 3. Exactly one issue per iteration, start to finish. When its commit is pushed, its PR exists and the issue is closed, output `<promise>ISSUE_DONE</promise>` and end your turn; the harness starts the next iteration on the same branch with a fresh context and a fresh issue list, so nothing is lost. Never start a second issue in the same iteration, and never end a turn without one of the two signals.
 4. Finishing the issues a tracking issue lists is not a stopping point: the next iterations continue with the remaining open `{{LABEL_READY}}` issues. Output COMPLETE only under the condition in "Done".
 

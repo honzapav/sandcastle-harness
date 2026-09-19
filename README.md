@@ -98,7 +98,7 @@ reset, resumes on the same branch).
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured; on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
-| `labels` | see above | `ready`, `tracking`, `humanOnly` |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
@@ -146,6 +146,33 @@ budget, not the loop. Nothing is lost between iterations: the worktree and the
 batch branch stay, and an unfinished issue is simply open again on the next
 issue list.
 
+### Iteration bounds
+
+The one-issue rule does not depend on the model keeping it:
+
+- The supervisor reads the agent's stream. A `gh issue close` marks the issue
+  closed; if the agent then starts another tool call instead of ending its
+  turn, the iteration is aborted. Everything the issue needed (commit, push,
+  PR, close) is done before that point, so only the tail of the turn is lost --
+  together with sandcastle's usage report for that iteration, which is why an
+  aborted iteration logs no usage line.
+- The sandbox gets a `PreToolUse` hook (`hooks/close-guard.mjs`, written to
+  the agent's Claude Code settings at every sandbox start). Once
+  `gh issue close` has run in a session, `Edit`, `Write`, `MultiEdit`,
+  `NotebookEdit` and any `git commit`, `git push` or second `gh issue close`
+  are denied with "This iteration's issue is closed. Output
+  `<promise>ISSUE_DONE</promise>` and stop." Reading, searching and running
+  the gate stay allowed. This catches what the stream cannot: Claude Code
+  reports no `Edit` calls in its stream.
+- An issue that two consecutive iterations pick and do not close gets the
+  `labels.blocked` label, a comment naming those iterations and an
+  `issue-blocked` notification. The prompt's issue list leaves labelled issues
+  out, so one unworkable issue cannot eat a whole loop; a human removes the
+  label after fixing the issue.
+
+`--max-turns` as a fourth bound is not available: sandcastle 0.12 builds the
+`claude -p` command itself and takes no extra flags.
+
 ### Usage and cost
 
 Every finished iteration logs one line to `.sandcastle/logs/loop.log`:
@@ -173,7 +200,8 @@ price; `check` prints which price is in use.
 
 With `notify` set, the supervisor runs the command on the host at every
 lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
-its usage line), `run-finished`, `complete`, `run-failed`, `limit-wait`, and
+its usage line), `issue-blocked` (an issue two iterations left open, now
+labelled), `run-finished`, `complete`, `run-failed`, `limit-wait`, and
 `stopped` (any terminal stop that needs a human). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in

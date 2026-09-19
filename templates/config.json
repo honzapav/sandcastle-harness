@@ -24,7 +24,8 @@
   "labels": {
     "ready": "ready-for-agent",
     "tracking": "ralph-tracking",
-    "humanOnly": "human-only"
+    "humanOnly": "human-only",
+    "blocked": "agent-blocked"
   },
   "pricing": {},
   "commitPrefix": "RALPH",
