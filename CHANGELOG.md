@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - Optional `review` config block (`profile`, `model`, `prompt?`, `when`): a
   second phase that reads the batch on another account and another model,
