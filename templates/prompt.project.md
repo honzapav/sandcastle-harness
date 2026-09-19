@@ -2,6 +2,10 @@
 
 `scripts/agent-gate.sh` (the same checks CI runs). Nothing is committed while it is red.
 
+## Gate output
+
+The gate prints summary lines and failures only and writes its full log to `.sandcastle/logs/gate.log`. Claude Code cuts a command's output at 30 000 characters, and everything the gate prints costs the iteration context it needs for the issue.
+
 ## Tests
 
 - Server: `test/*.test.ts`, node test runner.

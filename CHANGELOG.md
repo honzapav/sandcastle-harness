@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Context budget. The agent's `settings.json` carries `autoCompactWindow`
+  (new optional config field, default 25, percentage of the context window
+  left when Claude Code compacts); `bashOutputMaxChars` stays at Claude
+  Code's default of 30 000 and the harness never raises it. `prompt/core.md`
+  no longer tells the agent to read `CLAUDE.md` (Claude Code injects it
+  already, so it entered the context twice) and asks it to read a file once,
+  run the gate once per issue and send long output to a file.
+  `templates/prompt.project.md` gained a "Gate output" section stating the
+  contract for gate scripts.
 - Hard bounds for an iteration, so one issue per iteration holds without the
   model's cooperation: the supervisor aborts an iteration whose agent starts a
   new tool call after `gh issue close`; the sandbox gets a `PreToolUse` hook

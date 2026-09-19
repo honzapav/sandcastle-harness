@@ -16,6 +16,7 @@
   "maxIterations": 10,
   "maxRuns": 24,
   "idleTimeoutSeconds": 1200,
+  "autoCompactWindow": 25,
   "sandboxSetup": [
     "npm ci"
   ],

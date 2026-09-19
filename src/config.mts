@@ -37,6 +37,11 @@ export interface HarnessConfig {
   maxRuns: number;
   /** Agent idle timeout; long for repos whose first build is quiet for minutes. */
   idleTimeoutSeconds: number;
+  /**
+   * Percentage of the context window Claude Code compacts at, written into
+   * the agent's settings.json. Not nested under `sandbox`, which is the mode.
+   */
+  autoCompactWindow: number;
   /** Commands run inside the sandbox after `gh auth setup-git`, before the agent starts. */
   sandboxSetup: string[];
   /** Non-secret environment injected into the sandbox. */
@@ -87,6 +92,7 @@ const DEFAULTS = {
   maxIterations: 10,
   maxRuns: 24,
   idleTimeoutSeconds: 1800,
+  autoCompactWindow: 25,
   sandboxSetup: [] as string[],
   sandboxEnv: {} as Record<string, string>,
   hostPreStart: [] as string[],
@@ -115,6 +121,14 @@ function positiveInt(value: unknown, key: string, fallback: number): number {
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
     throw new ConfigError(`${key} must be a positive integer`);
+  }
+  return value;
+}
+
+function percentage(value: unknown, key: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 99) {
+    throw new ConfigError(`${key} must be an integer percentage between 1 and 99`);
   }
   return value;
 }
@@ -218,6 +232,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     maxIterations: positiveInt(raw.maxIterations, "maxIterations", DEFAULTS.maxIterations),
     maxRuns: positiveInt(raw.maxRuns, "maxRuns", DEFAULTS.maxRuns),
     idleTimeoutSeconds: positiveInt(raw.idleTimeoutSeconds, "idleTimeoutSeconds", DEFAULTS.idleTimeoutSeconds),
+    autoCompactWindow: percentage(raw.autoCompactWindow, "autoCompactWindow", DEFAULTS.autoCompactWindow),
     sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),
     sandboxEnv: sandboxEnvRaw as Record<string, string>,
     hostPreStart: stringList(raw.hostPreStart, "hostPreStart"),

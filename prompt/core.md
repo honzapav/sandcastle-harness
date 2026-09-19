@@ -18,7 +18,13 @@ Tracking issues add order, dependencies and operating rules for the issues they 
 
 # Ground yourself first (every iteration)
 
-Read before writing code: `CLAUDE.md` (repo truth: dev loop, release conventions, security rules, gotchas), the issue body and its comments (re-read every iteration; review is asynchronous), and the design spec the issue links to.
+Read before writing code: the issue body and its comments (re-read every iteration; review is asynchronous) and the design spec the issue links to. `CLAUDE.md` is already in your context; do not read it again.
+
+Your context is the iteration's budget, so spend it on the issue:
+
+- Read a file once. Keep what you need as notes in your reasoning instead of reading it again.
+- Run the project's gate once the issue is implemented, not after every edit.
+- When a command's output is long, send it to a file and print the summary (`... > /tmp/build.log 2>&1; tail -20 /tmp/build.log`). Output above 30 000 characters is cut off anyway, and reading it back costs the same context twice.
 
 # Task
 

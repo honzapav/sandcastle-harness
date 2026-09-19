@@ -95,6 +95,7 @@ reset, resumes on the same branch).
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
+| `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured; on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
@@ -172,6 +173,26 @@ The one-issue rule does not depend on the model keeping it:
 
 `--max-turns` as a fourth bound is not available: sandcastle 0.12 builds the
 `claude -p` command itself and takes no extra flags.
+
+### Context budget
+
+The agent's context is one iteration's budget, and a compaction near the top
+of the window is the most expensive thing that can happen in it (the Portuni
+loop peaked at 967k tokens with two compactions in one iteration; 87 % of its
+token cost was cache reads of that context). Three things keep it bounded:
+
+- `autoCompactWindow` (default 25) goes into the agent's `settings.json`, so
+  Claude Code compacts with a quarter of the window left instead of at the
+  edge.
+- The prompt tells the agent to read a file once, to run the gate once per
+  issue, and to send long command output to a file and print the summary.
+- `bashOutputMaxChars` stays at Claude Code's default of 30 000 characters.
+  The harness never raises it: a gate that prints more than that is the thing
+  to fix, which is what the "Gate output" section of
+  `templates/prompt.project.md` asks projects to do.
+
+The settings file is written at every sandbox start, together with the close
+guard, so changing `autoCompactWindow` needs no image rebuild.
 
 ### Usage and cost
 

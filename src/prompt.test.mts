@@ -60,3 +60,13 @@ test("the core tells the agent to end an iteration with one issue done", () => {
   // A blocked issue must not end the turn silently either.
   assert.match(prompt, /do not close it, and end the iteration with `<promise>ISSUE_DONE<\/promise>`/);
 });
+
+test("the core spends the context on the issue, not on re-reading", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"));
+  // CLAUDE.md is injected by Claude Code itself; reading it again doubles it.
+  assert.doesNotMatch(prompt, /Read before writing code: `CLAUDE\.md`/);
+  assert.match(prompt, /`CLAUDE\.md` is already in your context; do not read it again/);
+  assert.match(prompt, /Read a file once/);
+  assert.match(prompt, /Run the project's gate once the issue is implemented/);
+  assert.match(prompt, /send it to a file and print the summary/);
+});

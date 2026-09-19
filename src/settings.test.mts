@@ -4,7 +4,15 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { HOOK_FILENAME, SETTINGS_FILENAME, claudeSettings, closeGuardScript, provisionSettingsCommand, writeSettings } from "./settings.mts";
+import {
+  DEFAULT_AUTO_COMPACT_WINDOW,
+  HOOK_FILENAME,
+  SETTINGS_FILENAME,
+  claudeSettings,
+  closeGuardScript,
+  provisionSettingsCommand,
+  writeSettings,
+} from "./settings.mts";
 
 // The hook is run for real, with fake Claude Code payloads on stdin. Every
 // case gets its own session id and therefore its own marker file.
@@ -87,7 +95,7 @@ test("settings register the guard as a PreToolUse hook for the tools it decides 
 });
 
 test("the sandbox command carries both files without a character a shell would eat", () => {
-  const command = provisionSettingsCommand("$HOME/.claude");
+  const command = provisionSettingsCommand(undefined, "$HOME/.claude");
   assert.doesNotMatch(command, /[`"$]\w*\(/);
   const payloads = [...command.matchAll(/printf %s '([A-Za-z0-9+/=]+)'/g)].map((m) => Buffer.from(m[1], "base64").toString("utf8"));
   assert.equal(payloads.length, 2);
@@ -101,4 +109,11 @@ test("host mode writes settings pointing at the hook next to them", () => {
   assert.equal(hookPath, join(dir, HOOK_FILENAME));
   assert.equal(readFileSync(hookPath, "utf8"), closeGuardScript());
   assert.deepEqual(JSON.parse(readFileSync(join(dir, SETTINGS_FILENAME), "utf8")), claudeSettings(hookPath));
+});
+
+test("the context budget is part of the same settings file", () => {
+  assert.equal((claudeSettings("/h/close-guard.mjs") as { autoCompactWindow: number }).autoCompactWindow, DEFAULT_AUTO_COMPACT_WINDOW);
+  assert.equal((claudeSettings("/h/close-guard.mjs", 40) as { autoCompactWindow: number }).autoCompactWindow, 40);
+  // Claude Code's own default bounds Bash output; the harness never raises it.
+  assert.equal("bashOutputMaxChars" in claudeSettings("/h/close-guard.mjs"), false);
 });

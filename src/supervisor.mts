@@ -130,7 +130,7 @@ export async function runSupervisor(
   // sandbox start, host: in the private config dir).
   if (config.sandbox === "host") {
     mkdirSync(claudeHome, { recursive: true });
-    writeSettings(claudeHome);
+    writeSettings(claudeHome, config.autoCompactWindow);
   }
   const makeSandbox = () =>
     config.sandbox === "host"
@@ -140,7 +140,7 @@ export async function runSupervisor(
   // push, PR). On the host git already uses gh as its credential helper
   // (checked at start); rewriting the global config there is not ours to do.
   const setupCommands =
-    config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }, { command: provisionSettingsCommand() }];
+    config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }, { command: provisionSettingsCommand(config.autoCompactWindow) }];
 
   // Labelling a stuck issue is bookkeeping: it must never take the loop down.
   function markBlocked(state: StuckState): boolean {

@@ -146,3 +146,11 @@ test("rejects a price that is not a non-negative number", () => {
   assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: 2 } } }), ConfigError);
   assert.throws(() => normalizeConfig({ ...minimal, pricing: [] }), ConfigError);
 });
+
+test("autoCompactWindow defaults to a quarter of the window and must be a sane percentage", () => {
+  assert.equal(normalizeConfig(minimal).autoCompactWindow, 25);
+  assert.equal(normalizeConfig({ ...minimal, autoCompactWindow: 40 }).autoCompactWindow, 40);
+  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 0 }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 100 }), ConfigError);
+  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 12.5 }), ConfigError);
+});
