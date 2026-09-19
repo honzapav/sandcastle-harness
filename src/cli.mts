@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { CLAUDE_HOME_PATH, CONFIG_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, resolveClaudeTokenService, type HarnessConfig } from "./config.mts";
 import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
 import { resolveModelPrice } from "./pricing.mts";
+import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
@@ -63,6 +64,7 @@ function checkEnvFile(): void {
 
 function checkKeychain(config: HarnessConfig, claudeService: string): void {
   const services = [claudeService, config.keychain.githubToken];
+  if (config.telemetry) services.push(config.telemetry.headerKeychainService);
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
@@ -168,13 +170,20 @@ function runHostPreStart(config: HarnessConfig): void {
 // this process's, so exporting the tokens here would be dropped or, on a
 // server shared with another loop, replaced by that loop's tokens. PATH is
 // passed for the same reason.
-function loopCommand(config: HarnessConfig, claudeService: string): string {
+function loopCommand(config: HarnessConfig, claudeService: string, profile?: string): string {
   const path = process.env.PATH ?? "";
   if (path.includes("'")) throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
+  // The OTLP header is a secret and travels like the tokens: read inside the
+  // session, never in argv, config or the log.
+  const telemetry = config.telemetry
+    ? [`export ${HEADER_ENV}="$(security find-generic-password -s '${config.telemetry.headerKeychainService}' -w)"`]
+    : [];
   return [
     `export PATH='${path}'`,
+    `export ${PROFILE_ENV}='${profile ?? "default"}'`,
     `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${claudeService}' -w)"`,
     `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
+    ...telemetry,
     `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
     `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
     `  exit 1`,
@@ -197,7 +206,7 @@ function start(config: HarnessConfig, profile?: string): void {
   mkdirSync(".sandcastle/logs", { recursive: true });
 
   const session = socket(config);
-  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config, claudeService)], { inherit: true });
+  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config, claudeService, profile)], { inherit: true });
   if (created.status !== 0) throw new StartError("tmux new-session failed.");
   spawnSync("sleep", ["2"]);
   if (!sessionAlive(config)) {
@@ -278,6 +287,11 @@ async function main(): Promise<void> {
       const price = resolveModelPrice(config.model, config.pricing);
       console.log(
         `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
+      );
+      console.log(
+        config.telemetry
+          ? `Telemetry: on, OTLP to ${config.telemetry.endpoint} (header from Keychain ${config.telemetry.headerKeychainService}, prompts ${config.telemetry.logUserPrompts ? "included" : "not included"}).`
+          : "Telemetry: off (no 'telemetry' in the config).",
       );
       console.log(
         `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,

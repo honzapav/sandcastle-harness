@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Optional `telemetry` config field: the agent exports Claude Code's own
+  metrics and events over OTLP to the configured endpoint, with
+  `service.name=sandcastle-<project>`, `project`, `run`, `iteration` and
+  `profile` as resource attributes. The auth header is read from the Keychain
+  inside the tmux command like the tokens and is refused in `config.json`;
+  `check` verifies the entry and reports telemetry on or off. A missing
+  header turns telemetry off, never the loop.
 - `prompt/core.md` states what done means: the numbered items of an issue are
   its done-list and a partial leaves the issue open, the fix touches the code
   location the issue named or the PR says why not, a measurement or test run

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ModelPrice } from "./pricing.mts";
+import type { TelemetryConfig } from "./telemetry.mts";
 
 // Per-repo behaviour of the loop. Everything else (launcher, supervisor,
 // prompt core) is shared and versioned in this package.
@@ -82,6 +83,8 @@ export interface HarnessConfig {
   mainBranch: string;
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
   requireMain: boolean;
+  /** OTLP export of the agent's own metrics and events. Unset: no telemetry. */
+  telemetry?: TelemetryConfig;
   /**
    * Shell command the supervisor runs on loop lifecycle events (run-started,
    * run-finished, complete, run-failed, limit-wait, stopped). Gets the event
@@ -182,6 +185,35 @@ function pricing(value: unknown): Record<string, ModelPrice> {
   return out;
 }
 
+function secretLooking(key: string, where: string): void {
+  if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
+    throw new ConfigError(`${where}.${key} looks like a secret; secrets live in the Keychain, not in config.json`);
+  }
+}
+
+function telemetry(value: unknown): TelemetryConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new ConfigError("telemetry must be an object with endpoint and headerKeychainService");
+  const endpoint = nonEmptyString(value.endpoint, "telemetry.endpoint");
+  if (!/^https?:\/\//.test(endpoint)) throw new ConfigError("telemetry.endpoint must be an http(s) URL");
+  const attributesRaw = value.resourceAttributes === undefined ? {} : value.resourceAttributes;
+  if (!isRecord(attributesRaw) || Object.values(attributesRaw).some((v) => typeof v !== "string")) {
+    throw new ConfigError("telemetry.resourceAttributes must be an object of string values");
+  }
+  for (const key of Object.keys(attributesRaw)) secretLooking(key, "telemetry.resourceAttributes");
+  if (value.headers !== undefined || value.header !== undefined) {
+    throw new ConfigError("telemetry headers are read from the Keychain (telemetry.headerKeychainService), never from config.json");
+  }
+  const logUserPrompts = value.logUserPrompts === undefined ? false : value.logUserPrompts;
+  if (typeof logUserPrompts !== "boolean") throw new ConfigError("telemetry.logUserPrompts must be a boolean");
+  return {
+    endpoint,
+    headerKeychainService: nonEmptyString(value.headerKeychainService, "telemetry.headerKeychainService"),
+    resourceAttributes: attributesRaw as Record<string, string>,
+    logUserPrompts,
+  };
+}
+
 function promptVars(value: unknown): HarnessConfig["promptVars"] {
   if (value === undefined) return {};
   if (!isRecord(value)) throw new ConfigError("promptVars must be an object");
@@ -239,11 +271,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   if (!isRecord(sandboxEnvRaw) || Object.values(sandboxEnvRaw).some((v) => typeof v !== "string")) {
     throw new ConfigError("sandboxEnv must be an object of string values");
   }
-  for (const key of Object.keys(sandboxEnvRaw)) {
-    if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
-      throw new ConfigError(`sandboxEnv.${key} looks like a secret; secrets live in the Keychain, not in config.json`);
-    }
-  }
+  for (const key of Object.keys(sandboxEnvRaw)) secretLooking(key, "sandboxEnv");
 
   const sandbox = raw.sandbox === undefined ? DEFAULTS.sandbox : raw.sandbox;
   if (sandbox !== "docker" && sandbox !== "host") throw new ConfigError('sandbox must be "docker" or "host"');
@@ -272,6 +300,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
+    telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
   };
 }

@@ -34,5 +34,11 @@
   "promptProject": ".sandcastle/prompt.project.md",
   "mainBranch": "main",
   "requireMain": true,
+  "telemetry": {
+    "endpoint": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
+    "headerKeychainService": "skill.grafana-cloud.otlp-auth-header",
+    "resourceAttributes": {},
+    "logUserPrompts": false
+  },
   "notify": "curl -s -m 8 -H \"Title: sandcastle $SANDCASTLE_PROJECT: $SANDCASTLE_EVENT\" -d \"$SANDCASTLE_MESSAGE\" https://ntfy.sh/sandcastle-honzapav-8159501a >/dev/null"
 }

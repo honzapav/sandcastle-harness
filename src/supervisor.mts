@@ -12,6 +12,7 @@ import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, writePrompt } from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
+import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
 import {
   ZERO_USAGE,
   addUsage,
@@ -124,6 +125,15 @@ export async function runSupervisor(
     GH_TOKEN: githubToken,
     ...config.sandboxEnv,
   };
+  // The agent exports its own OTLP metrics and events when the environment
+  // says so. The header comes from the Keychain through the launcher, never
+  // from config, and a missing one turns telemetry off instead of the loop.
+  const otlpHeader = process.env[HEADER_ENV];
+  const profile = process.env[PROFILE_ENV] ?? "default";
+  if (config.telemetry && !otlpHeader) {
+    log(`telemetry is configured but ${HEADER_ENV} is empty; the agent runs without it. Check the Keychain entry ${config.telemetry.headerKeychainService}.`);
+  }
+
   const claudeHome = resolve(repoRoot, CLAUDE_HOME_PATH);
   // The agent's Claude Code settings are the harness's, not the machine's:
   // the close guard has to be there in both modes (container: written at
@@ -132,10 +142,10 @@ export async function runSupervisor(
     mkdirSync(claudeHome, { recursive: true });
     writeSettings(claudeHome, config.autoCompactWindow);
   }
-  const makeSandbox = () =>
+  const makeSandbox = (extraEnv: Record<string, string>) =>
     config.sandbox === "host"
-      ? noSandbox({ env: { ...agentEnv, CLAUDE_CONFIG_DIR: claudeHome } })
-      : docker({ imageName: config.image, env: agentEnv });
+      ? noSandbox({ env: { ...agentEnv, ...extraEnv, CLAUDE_CONFIG_DIR: claudeHome } })
+      : docker({ imageName: config.image, env: { ...agentEnv, ...extraEnv } });
   // gh auth setup-git wires GH_TOKEN into git inside the container (branch
   // push, PR). On the host git already uses gh as its credential helper
   // (checked at start); rewriting the global config there is not ours to do.
@@ -255,7 +265,9 @@ export async function runSupervisor(
                 controller.abort(new Error("sandcastle-loop: issue closed"));
               },
             },
-            sandbox: makeSandbox(),
+            sandbox: makeSandbox(
+              telemetryEnv(config.telemetry, { project: config.project, run: runNumber, iteration: call, profile, header: otlpHeader }),
+            ),
             // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
             agent: claudeCode(config.model),
             promptFile,

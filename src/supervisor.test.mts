@@ -390,3 +390,57 @@ test("an issue two consecutive iterations leave open is labelled and announced",
   assert.equal(blocked.length, 1);
   assert.match(blocked[0], /Issue #20 left open by 2 consecutive iterations \(run 1\/1 iteration 1, run 1\/1 iteration 2\)/);
 });
+
+test("with telemetry configured the agent gets the OTLP environment, with the header from the launcher", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    project: "teleproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    telemetry: { endpoint: "https://otlp.example.net/otlp", headerKeychainService: "otlp.header" },
+  });
+  process.env.SANDCASTLE_OTLP_HEADER = "Authorization=Basic abc";
+  process.env.SANDCASTLE_PROFILE = "tempo";
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          seen = options;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_OTLP_HEADER;
+    delete process.env.SANDCASTLE_PROFILE;
+  }
+  const env = (seen?.sandbox as unknown as { env: Record<string, string> }).env;
+  assert.equal(env.CLAUDE_CODE_ENABLE_TELEMETRY, "1");
+  assert.equal(env.OTEL_EXPORTER_OTLP_ENDPOINT, "https://otlp.example.net/otlp");
+  assert.equal(env.OTEL_EXPORTER_OTLP_HEADERS, "Authorization=Basic abc");
+  assert.equal(env.OTEL_RESOURCE_ATTRIBUTES, "service.name=sandcastle-teleproj,project=teleproj,run=1,iteration=1,profile=tempo");
+  // The tokens are still there; telemetry is added, not substituted.
+  assert.equal(env.GH_TOKEN, process.env.GH_TOKEN);
+});
+
+test("without telemetry the agent environment is untouched", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const env = (seen?.sandbox as unknown as { env: Record<string, string> }).env;
+  assert.equal(env.CLAUDE_CODE_ENABLE_TELEMETRY, undefined);
+  assert.equal(env.OTEL_EXPORTER_OTLP_HEADERS, undefined);
+});

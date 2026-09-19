@@ -106,6 +106,7 @@ reset, resumes on the same branch).
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
+| `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
 `SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
@@ -217,6 +218,46 @@ The loop runs on a Claude subscription, so the dollars are not an invoice —
 they are the unit that makes issues, models and projects comparable. A model
 the built-in table does not know logs `cost=n/a` until `pricing` gives it a
 price; `check` prints which price is in use.
+
+### Telemetry
+
+Claude Code exports its own metrics (`claude_code.cost.usage`,
+`claude_code.token.usage`, `lines_of_code.count`, `commit.count`,
+`pull_request.count`) and events (`api_request`, `tool_result`, `api_error`)
+over OTLP when its environment says so. The loop cannot use managed settings
+for this (they need a Team login and an approval dialog `claude -p` cannot
+show), so the harness builds that environment itself:
+
+```json
+"telemetry": {
+  "endpoint": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
+  "headerKeychainService": "skill.grafana-cloud.otlp-auth-header",
+  "resourceAttributes": { "deployment.environment": "loop-mac" },
+  "logUserPrompts": false
+}
+```
+
+The auth header never goes in `config.json` (a `headers` key there is
+refused): the loop process reads it from the Keychain inside the tmux command,
+exactly as it reads the Claude and GitHub tokens, and `check` verifies the
+entry exists. On the main Mac that entry already exists as
+`skill.grafana-cloud.otlp-auth-header`; the loop machine needs the same one:
+
+```bash
+security add-generic-password -U -s skill.grafana-cloud.otlp-auth-header -a "$USER" -w
+```
+
+Every iteration exports to the endpoint directly, no collector, with
+`service.name=sandcastle-<project>`, `project`, `run`, `iteration` and
+`profile` (the Claude token profile `start` was given) as resource
+attributes, plus whatever `resourceAttributes` adds. Interactive sessions and
+loops can therefore share one Grafana Cloud stack and still be told apart by
+`service.name` and `profile`, so one technical setup serves several
+dashboards. `logUserPrompts` (default false) decides whether prompt text goes
+with the events.
+
+Telemetry never takes the loop down: with the Keychain entry missing the loop
+logs one line and runs without export.
 
 ### Notifications
 
