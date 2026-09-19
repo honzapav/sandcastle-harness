@@ -53,6 +53,11 @@ const baseDeps = {
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
 process.env.GH_TOKEN ??= "test-gh-token";
+// The supervisor refuses to start when the main working tree holds the batch
+// branch, and it asks the git repo the gate runs in. When the harness runs
+// its own loop, that branch is today's batch branch and every test here would
+// fail on it, so pin a branch no worktree holds.
+process.env.SANDCASTLE_BRANCH = "test/supervisor-batch";
 
 test("notifies run-started, run-finished and complete before exiting 0", async () => {
   const root = makeRepoRoot();

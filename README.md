@@ -13,7 +13,7 @@ bind-mounted git worktree, works through GitHub issues labelled
 never merges. The supervisor survives Claude usage limits (waits for the
 reset, resumes on the same branch).
 
-## Install into a repo
+## Set up a repo
 
 1. Files in `<repo>/.sandcastle/`:
 
@@ -23,6 +23,7 @@ reset, resumes on the same branch).
    | `config.json` | `templates/config.json` — see Config |
    | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
    | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |
+   | `bootstrap.sh` | `templates/bootstrap.sh` — the one command the loop is driven with; installs the harness when it is missing (keep it executable: `chmod +x`) |
    | `README.md` | optional, repo-specific notes |
 
    Add to the repo `.gitignore`:
@@ -61,14 +62,21 @@ reset, resumes on the same branch).
    per repo; a PAT shared between loops silently gives every loop the same
    permissions.
 
-4. `(cd .sandcastle && npm ci)`, then build the image (`sandbox: docker`):
+4. Start it. There is no install step: `bootstrap.sh` finds node (nvm
+   included, which a non-interactive ssh shell does not have on `PATH`) and
+   runs `npm ci` when `.sandcastle/node_modules` is missing, and the launcher
+   builds the Docker image when it is missing:
 
    ```bash
-   ./.sandcastle/node_modules/.bin/sandcastle docker build-image \
-     --image-name sandcastle:<project> --dockerfile .sandcastle/Dockerfile
+   ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start'
    ```
 
-   With `sandbox: host` there is no image and no Dockerfile; see Host mode.
+   The image build runs `docker build -t <image> -f .sandcastle/Dockerfile`
+   with `AGENT_UID`/`AGENT_GID` of the loop user and `DOCKER_CONFIG` pointing
+   at a throwaway config: the credential helper of Docker Desktop fails on a
+   locked login keychain over ssh, and the base image is public. First build
+   takes minutes; later starts reuse the image. With `sandbox: host` there is
+   no image and no Dockerfile; see Host mode.
 
 ## Config
 
@@ -89,7 +97,7 @@ reset, resumes on the same branch).
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
-| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like) |
+| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured; on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
 | `labels` | see above | `ready`, `tracking`, `humanOnly` |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
@@ -149,12 +157,16 @@ From the repo root on the loop machine (`-t` because the launcher may prompt
 for the login keychain password):
 
 ```bash
-ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop start'
-ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop watch'    # detach Ctrl-b d
-ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop status'
-ssh    <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop stop'
-ssh -t <host> 'cd <repo> && ./.sandcastle/node_modules/.bin/sandcastle-loop check'    # preflight only
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start'
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh watch'    # detach Ctrl-b d
+ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh status'
+ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh stop'
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh check'    # preflight only (builds the image if it is missing)
 ```
+
+`bootstrap.sh` only adds the install and the `PATH` an ssh shell lacks;
+`./.sandcastle/node_modules/.bin/sandcastle-loop <command>` stays equivalent
+once the harness is installed.
 
 `start <profile>` runs on that profile's Claude token (a key of
 `keychain.claudeTokens`); without one it uses `keychain.claudeToken`, as
@@ -162,7 +174,8 @@ before. The profile is a Keychain lookup only -- one loop per project either
 way, so switching accounts means `stop` and `start <other>`.
 
 `start` runs the preflight (tools, Keychain entries, working tree on
-`mainBranch` and equal to origin, Docker daemon and image, `hostPreStart`),
+`mainBranch` and equal to origin, Docker daemon, the image (built when it is
+missing), `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
 `.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
@@ -204,8 +217,10 @@ a plain `npm install` keeps the old commit sha in `package-lock.json` and
 `npm ci` on the loop machine then installs the old version) and commit
 `package.json` + `package-lock.json`. Check the resolved sha in the lockfile
 against `git rev-parse <tag>` here. On the loop machine `git pull
---ff-only` and `(cd .sandcastle && npm ci)`; the image needs a rebuild only when
-the repo's Dockerfile changed.
+--ff-only` and `(cd .sandcastle && npm ci)`: `bootstrap.sh` installs only when
+nothing is installed at all, it does not notice a pin bump. The image needs a
+rebuild only when the repo's Dockerfile changed (`docker image rm
+sandcastle:<project>`, the next `start` builds it again).
 
 ## Troubleshooting
 
@@ -234,6 +249,10 @@ the repo's Dockerfile changed.
 - **`Host mode needs gh as the git credential helper`.** Run `gh auth setup-git`
   on the loop machine once; the launcher checks for `gh auth git-credential`
   in the global `credential.helper`.
-- **`Missing Docker image`.** Build it with the command the launcher prints.
-  Over ssh run `docker logout` first if the credential helper fails on a
-  locked keychain.
+- **The image build fails over ssh.** The launcher builds with an empty
+  `DOCKER_CONFIG`, so a locked login keychain cannot break the pull of the
+  public base image. A build that needs a private registry has to run by hand
+  with the machine's own Docker credentials.
+- **`hostPreStart command failed`.** The last 30 lines of the command's
+  output follow the message; a command that hides its own output behind
+  `>/dev/null` shows nothing, so drop the redirect.

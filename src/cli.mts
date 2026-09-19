@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, resolveClaudeTokenService, type HarnessConfig } from "./config.mts";
+import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -12,8 +13,6 @@ import { CLAUDE_HOME_PATH, ConfigError, LOOP_LOG_PATH, batchBranch, loadConfig, 
 
 const BIN = fileURLToPath(new URL("../bin/sandcastle-loop", import.meta.url));
 const ENV_FILE = ".sandcastle/.env";
-const IMAGE_BUILD_HINT = (image: string) =>
-  `  ./.sandcastle/node_modules/.bin/sandcastle docker build-image --image-name ${image} --dockerfile .sandcastle/Dockerfile`;
 
 class StartError extends Error {}
 
@@ -125,16 +124,39 @@ function checkDocker(config: HarnessConfig): void {
   if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
     throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
   }
-  if (spawnSync("docker", ["image", "inspect", config.image], { stdio: "ignore" }).status !== 0) {
-    throw new StartError(`Missing Docker image ${config.image}. Build it:\n${IMAGE_BUILD_HINT(config.image)}`);
-  }
+  if (spawnSync("docker", ["image", "inspect", config.image], { stdio: "ignore" }).status !== 0) buildImage(config);
 }
 
+// A clean clone has no image; building it is a step nobody should have to
+// remember, so the launcher does it with its own PATH and without the
+// credential helper (see dockerBuildEnv).
+function buildImage(config: HarnessConfig): void {
+  if (!existsSync(DOCKERFILE_PATH)) {
+    throw new StartError(`Missing Docker image ${config.image} and no ${DOCKERFILE_PATH} to build it from (copy templates/Dockerfile from the harness package).`);
+  }
+  console.log(`Building Docker image ${config.image} from ${DOCKERFILE_PATH}; this takes minutes on a first start or after a Dockerfile change.`);
+  const args = dockerBuildArgs({
+    image: config.image,
+    dockerfile: DOCKERFILE_PATH,
+    context: DOCKER_CONTEXT_PATH,
+    uid: process.getuid?.(),
+    gid: process.getgid?.(),
+  });
+  const built = spawnSync("docker", args, { stdio: "inherit", env: dockerBuildEnv(process.env, createAnonymousDockerConfig()) });
+  if (built.status !== 0) {
+    throw new StartError(`docker build failed for ${config.image} (exit ${built.status}); the output above says why. Fix ${DOCKERFILE_PATH} and start again.`);
+  }
+  console.log(`Image ${config.image} built.`);
+}
+
+// Output is captured rather than inherited so a failure can be shown even
+// when the command itself is quiet; on success nothing is printed.
 function runHostPreStart(config: HarnessConfig): void {
   for (const command of config.hostPreStart) {
     console.log(`hostPreStart: ${command}`);
-    const result = spawnSync("sh", ["-c", command], { stdio: "inherit" });
-    if (result.status !== 0) throw new StartError(`hostPreStart command failed (${result.status}): ${command}`);
+    const result = spawnSync("sh", ["-c", command], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    if (result.error) throw new StartError(`hostPreStart command could not start: ${command} (${result.error.message})`);
+    if (result.status !== 0) throw new StartError(hostPreStartFailure(command, result.status, `${result.stdout ?? ""}${result.stderr ?? ""}`));
   }
 }
 
