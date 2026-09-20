@@ -42,18 +42,25 @@ export class IterationWatcher {
   }
 
   see(event: StreamEvent): boolean {
-    const text = event.type === "toolCall" ? event.formattedArgs : event.type === "text" ? event.message : event.line;
-    if (this.#armed) {
-      // Only a tool call proves the agent kept working. Text is either the
-      // signal (then sandcastle ends the iteration) or talk before it.
-      if (event.type !== "toolCall") {
-        if (text.includes(ISSUE_DONE_SIGNAL) || text.includes(COMPLETE_SIGNAL)) this.#armed = false;
-        return false;
+    // Sandcastle emits every stdout line twice, verbatim as "raw" and then
+    // parsed as "toolCall", so a raw line is never evidence of anything the
+    // typed event does not carry; reading it would arm the watcher on the
+    // close command and fire on that same command's typed event. Prose is
+    // the same trap ("next I run gh issue close 14"): only a tool call
+    // closes or picks an issue, text is read for the signal alone.
+    if (event.type === "raw") return false;
+    if (event.type === "text") {
+      if (this.#armed && (event.message.includes(ISSUE_DONE_SIGNAL) || event.message.includes(COMPLETE_SIGNAL))) {
+        this.#armed = false;
       }
+      return false;
+    }
+    if (this.#armed) {
       this.#armed = false;
       return true;
     }
-    const closed = CLOSE_RE.exec(text);
+    const command = event.formattedArgs;
+    const closed = CLOSE_RE.exec(command);
     if (closed) {
       this.#issue = Number(closed[1]);
       this.#closed = true;
@@ -61,7 +68,7 @@ export class IterationWatcher {
       return false;
     }
     if (this.#issue === undefined) {
-      const picked = PICK_RE.exec(text) ?? CLOSES_RE.exec(text);
+      const picked = PICK_RE.exec(command) ?? CLOSES_RE.exec(command);
       if (picked) this.#issue = Number(picked[1]);
     }
     return false;

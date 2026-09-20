@@ -60,3 +60,35 @@ test("a different issue starts its own count", () => {
   assert.deepEqual(other, { issue: 15, count: 1, iterations: ["i2"] });
   assert.equal(isStuck(other), false);
 });
+
+// Sandcastle emits every stdout line twice: first verbatim as "raw", then
+// parsed as "toolCall". The close command therefore reaches the watcher
+// twice, and the second sighting must not read as "kept working".
+const raw = (line: string): StreamEvent => ({ type: "raw", line });
+
+test("the raw line of the closing call does not arm the watcher against its own typed event", () => {
+  const watcher = new IterationWatcher();
+  const close = 'gh issue close 14 --comment "done"';
+  assert.equal(watcher.see(raw(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"${close}"}}]}}`)), false);
+  assert.equal(watcher.see(bash(close)), false);
+  assert.equal(watcher.see(raw('{"type":"user","message":{"content":[{"type":"tool_result","content":"Closed issue #14"}]}}')), false);
+  assert.equal(watcher.see(text("Issue closed.")), false);
+  assert.deepEqual(watcher.outcome, { issue: 14, closed: true });
+  assert.equal(watcher.see(bash("gh issue view 15")), true);
+});
+
+test("prose that mentions the close command does not arm the watcher either", () => {
+  const watcher = new IterationWatcher();
+  assert.equal(watcher.see(text("Next I run gh issue close 14 and end the turn.")), false);
+  assert.equal(watcher.see(bash("gh issue close 14")), false);
+  assert.deepEqual(watcher.outcome, { issue: 14, closed: true });
+});
+
+test("a raw line never names the picked issue: only a tool call does", () => {
+  const watcher = new IterationWatcher();
+  watcher.see(raw('{"type":"assistant","message":{"content":[{"type":"text","text":"gh issue view 99 is what I would run"}]}}'));
+  watcher.see(text("Closes #98 is in the plan"));
+  assert.deepEqual(watcher.outcome, { issue: undefined, closed: false });
+  watcher.see(bash("gh issue view 17"));
+  assert.deepEqual(watcher.outcome, { issue: 17, closed: false });
+});
