@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.1
+
+- The iteration watcher reads only typed `toolCall` events. Sandcastle emits
+  every agent stdout line twice, verbatim as `raw` and then parsed as
+  `toolCall`, so the watcher armed itself on the raw line of the
+  `gh issue close` call and killed the iteration on that same call's typed
+  event -- every iteration that closed its issue was aborted at the close
+  instead of ending on `ISSUE_DONE`. Effects in 0.5.0: no usage line and no
+  commit count for any such iteration (`Run finished: N iterations, 0
+  commits`), the `issue-done` notification never sent, the OTLP iteration
+  attributes never closed out, and the close itself raced the kill: the
+  comment landed and the issue stayed open, so a later iteration picked it
+  again and re-verified it end to end. Prose that mentions the close command
+  cannot arm the watcher either; text is read for the completion signal only.
+
 ## 0.5.0
 
 - Optional `review` config block (`profile`, `model`, `prompt?`, `when`): a
