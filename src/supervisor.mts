@@ -13,6 +13,7 @@ import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL, writePrompt, writeReviewPrompt } from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
+import { secretEnvForAgent } from "./secrets.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
 import {
@@ -140,6 +141,8 @@ export async function runSupervisor(
   const price = resolveModelPrice(config.model, config.pricing);
   const claudeToken = requireToken("CLAUDE_CODE_OAUTH_TOKEN");
   const githubToken = requireToken("GH_TOKEN");
+  // Repo-declared secrets arrive the same way, under launcher-private names.
+  const sandboxSecrets = secretEnvForAgent(config);
 
   // Git refuses to check out one branch in two worktrees. The agent gets the
   // batch branch in its own worktree under .sandcastle/worktrees/, so the main
@@ -168,6 +171,7 @@ export async function runSupervisor(
     CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
     GH_TOKEN: githubToken,
     ...config.sandboxEnv,
+    ...sandboxSecrets,
   };
   // The agent exports its own OTLP metrics and events when the environment
   // says so. The header comes from the Keychain through the launcher, never

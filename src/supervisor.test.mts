@@ -523,6 +523,45 @@ test("an issue two consecutive iterations leave open is labelled and announced",
   assert.match(blocked[0], /Issue #20 left open by 2 consecutive iterations \(run 1\/1 iteration 1, run 1\/1 iteration 2\)/);
 });
 
+test("sandboxSecrets reach the agent environment under their names and nowhere else", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    project: "secretproj",
+    keychain: { githubToken: "test.github", sandboxSecrets: { TURSO_TOKEN: "skill.turso.token" } },
+    maxRuns: 1,
+  });
+  process.env.SANDCASTLE_SECRET_TURSO_TOKEN = "turso-secret-value";
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          seen = options;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_SECRET_TURSO_TOKEN;
+  }
+  assert.ok(seen);
+  const { sandbox, ...rest } = seen;
+  assert.equal((sandbox as unknown as { env: Record<string, string> }).env.TURSO_TOKEN, "turso-secret-value");
+  assert.doesNotMatch(JSON.stringify(rest), /turso-secret-value/);
+  assert.doesNotMatch(readFileSync(join(root, ".sandcastle", "prompt.generated.md"), "utf8"), /turso-secret-value/);
+});
+
+test("a sandboxSecrets entry the launcher could not read stops the supervisor before any run", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 1);
+  const withSecret = { ...config, keychain: { ...config.keychain, sandboxSecrets: { TURSO_TOKEN: "skill.turso.token" } } };
+  delete process.env.SANDCASTLE_SECRET_TURSO_TOKEN;
+  await assert.rejects(runSupervisor(withSecret, root, { ...baseDeps, runAgent: async () => okResult() }), /sandboxSecrets\.TURSO_TOKEN/);
+  assert.deepEqual(eventLines(events), []);
+});
+
 test("with telemetry configured the agent gets the OTLP environment, with the header from the launcher", async () => {
   const root = makeRepoRoot();
   const config = normalizeConfig({

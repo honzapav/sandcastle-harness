@@ -204,3 +204,19 @@ test("the template config carries only known keys", () => {
   const template = JSON.parse(readFileSync(new URL("../templates/config.json", import.meta.url), "utf8"));
   assert.doesNotThrow(() => normalizeConfig(template));
 });
+
+test("sandboxSecrets default to none and keep ENV_NAME -> Keychain service", () => {
+  assert.deepEqual(normalizeConfig(minimal).keychain.sandboxSecrets, {});
+  const c = normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, sandboxSecrets: { TURSO_TOKEN: "skill.turso.token" } } });
+  assert.deepEqual(c.keychain.sandboxSecrets, { TURSO_TOKEN: "skill.turso.token" });
+});
+
+test("sandboxSecrets names are environment variable names with non-empty services", () => {
+  const withSecrets = (sandboxSecrets: unknown) => normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, sandboxSecrets } });
+  assert.throws(() => withSecrets({ "turso-token": "s" }), /must match/);
+  assert.throws(() => withSecrets({ TURSO_TOKEN: "" }), /keychain.sandboxSecrets.TURSO_TOKEN must be a non-empty string/);
+  assert.throws(() => withSecrets({ TURSO_TOKEN: 3 }), ConfigError);
+  assert.throws(() => withSecrets(["TURSO_TOKEN"]), ConfigError);
+  assert.throws(() => withSecrets({ GH_TOKEN: "s" }), /set by the harness itself/);
+  assert.throws(() => withSecrets({ CLAUDE_CODE_OAUTH_TOKEN: "s" }), /set by the harness itself/);
+});

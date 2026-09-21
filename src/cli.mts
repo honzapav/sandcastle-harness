@@ -18,6 +18,7 @@ import {
 import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseImageCreated } from "./host.mts";
 import { INSTALLED_LAUNCHER, INSTALLED_PACKAGE_JSON, SANDCASTLE_DIR, SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
 import { resolveModelPrice } from "./pricing.mts";
+import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 
@@ -88,6 +89,7 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   const services = [claudeService, config.keychain.githubToken];
   if (config.telemetry) services.push(config.telemetry.headerKeychainService);
   if (config.review) services.push(resolveClaudeTokenService(config, config.review.profile));
+  services.push(...Object.values(config.keychain.sandboxSecrets));
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
@@ -246,11 +248,14 @@ function loopCommand(config: HarnessConfig, claudeService: string, profile?: str
     `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
     ...telemetry,
     ...review,
+    // Further secrets a repo declares: read the same way, one line each.
+    ...secretExportLines(config.keychain.sandboxSecrets),
     ...(reviewOnly ? [`export ${REVIEW_ONLY_ENV}=1`] : []),
     `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
     `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
     `  exit 1`,
     `fi`,
+    ...secretGuardLines(config.keychain.sandboxSecrets, LOOP_LOG_PATH),
     `caffeinate -is '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
   ].join("\n");
 }
@@ -365,6 +370,12 @@ async function main(): Promise<void> {
         config.telemetry
           ? `Telemetry: on, OTLP to ${config.telemetry.endpoint} (header from Keychain ${config.telemetry.headerKeychainService}, prompts ${config.telemetry.logUserPrompts ? "included" : "not included"}).`
           : "Telemetry: off (no 'telemetry' in the config).",
+      );
+      const secretNames = Object.keys(config.keychain.sandboxSecrets);
+      console.log(
+        secretNames.length > 0
+          ? `Sandbox secrets: ${secretNames.join(", ")} (from the Keychain, values never printed).`
+          : "Sandbox secrets: none (keychain.sandboxSecrets).",
       );
       console.log(
         config.maxHours === undefined
