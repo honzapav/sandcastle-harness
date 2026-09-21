@@ -211,12 +211,16 @@ Every finished iteration logs one line to `.sandcastle/logs/loop.log`:
 
 ```
 [loop 2026-09-19T08:31:02.104Z] Iteration 1/10 issue=#17 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23
-[loop 2026-09-19T11:02:41.882Z] Run finished: 4 iterations, 6 commits, duration=2h31m39s in=... cost=$7.41
+[loop 2026-09-19T11:02:41.882Z] Run finished: 4 iterations, 6 commits closing #17, #19, #20, duration=2h31m39s in=... cost=$7.41
 ```
 
 `issue` is the issue the iteration closed and `duration` its own clock, both
 read from the captured session; an iteration whose session was not captured
-logs `issue=-` and `duration=-` but still counts its tokens. `status` sums the
+logs `issue=-` and `duration=-` but still counts its tokens. `closing` on
+the run line lists the issues the run's iterations closed: the ones whose
+`gh issue close` the supervisor saw in the stream, plus, for an iteration
+it did not, the issues named by closing keywords (`Closes #N`, `fixes #N`)
+in that iteration's commits. `status` sums the
 lines of the current loop (the run since the last `Run 1/N starting`), and the
 `issue-done`, `run-finished` and `complete` notifications carry the same
 numbers.
