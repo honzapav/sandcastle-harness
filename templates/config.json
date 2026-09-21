@@ -9,7 +9,8 @@
       "tempo": "sandcastle.claude-code.oauth-token-tempo",
       "jrd": "skill.sandcastle-jrd.claude-oauth-token"
     },
-    "githubToken": "sandcastle.myrepo.github-pat"
+    "githubToken": "sandcastle.myrepo.github-pat",
+    "sandboxSecrets": {}
   },
   "model": "claude-sonnet-5",
   "branchPrefix": "ralph/backlog",

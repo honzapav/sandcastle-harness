@@ -93,6 +93,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token used when `start` gets no profile |
 | `keychain.claudeTokens` | `{}` | Profile -> Keychain service, selected by `start <profile>`. An unknown profile is refused, never defaulted |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
+| `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
 | `model` | `claude-sonnet-5` | Claude model; `SANDCASTLE_MODEL` overrides |
 | `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
@@ -101,7 +102,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
 | `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
-| `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused |
+| `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
@@ -392,6 +393,13 @@ loop, would be that loop's tokens. Each project has its own socket on top of
 that so `watch`/`stop` never touch another loop. Inside the container the
 tokens arrive as environment (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`); no file
 carries them. A `.sandcastle/.env` with a non-empty value makes `start` refuse.
+
+`keychain.sandboxSecrets` travel the same road: the tmux command reads each
+entry with `security find-generic-password` into a launcher-private
+variable (`SANDCASTLE_SECRET_<NAME>`), an empty one fails the start naming
+the entry, and the supervisor puts the value into the agent environment
+under `<NAME>` (container env in Docker, process env in host mode). The
+values are never in `config.json`, in argv or in `loop.log`.
 
 ## Prompt
 

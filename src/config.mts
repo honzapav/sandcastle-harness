@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ModelPrice } from "./pricing.mts";
+import { RESERVED_SECRET_NAMES } from "./secrets.mts";
 import type { TelemetryConfig } from "./telemetry.mts";
 
 // Per-repo behaviour of the loop. Everything else (launcher, supervisor,
@@ -27,6 +28,12 @@ export interface HarnessConfig {
      */
     claudeTokens: Record<string, string>;
     githubToken: string;
+    /**
+     * Further secrets the agent needs, ENV_NAME -> Keychain service. Read by
+     * the launcher inside the tmux command like the tokens and handed to the
+     * agent as environment; never in config.json, argv or the log.
+     */
+    sandboxSecrets: Record<string, string>;
   };
   /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
   model: string;
@@ -197,7 +204,7 @@ export const KNOWN_KEYS = {
     "telemetry",
     "notify",
   ],
-  keychain: ["claudeToken", "claudeTokens", "githubToken"],
+  keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets"],
   labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent"],
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
@@ -258,6 +265,24 @@ function claudeTokens(value: unknown): Record<string, string> {
       throw new ConfigError(`keychain.claudeTokens key '${profile}' must match /^[a-z0-9][a-z0-9-]*$/ (it is typed as a start argument)`);
     }
     out[profile] = nonEmptyString(service, `keychain.claudeTokens.${profile}`);
+  }
+  return out;
+}
+
+const SECRET_NAME_RE = /^[A-Z_]+$/;
+
+function sandboxSecrets(value: unknown): Record<string, string> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new ConfigError("keychain.sandboxSecrets must be an object of ENV_NAME -> Keychain service name");
+  const out: Record<string, string> = {};
+  for (const [name, service] of Object.entries(value)) {
+    if (!SECRET_NAME_RE.test(name)) {
+      throw new ConfigError(`keychain.sandboxSecrets key '${name}' must match /^[A-Z_]+$/ (it is an environment variable name)`);
+    }
+    if (RESERVED_SECRET_NAMES.includes(name)) {
+      throw new ConfigError(`keychain.sandboxSecrets.${name} is set by the harness itself (keychain.claudeToken, keychain.githubToken)`);
+    }
+    out[name] = nonEmptyString(service, `keychain.sandboxSecrets.${name}`);
   }
   return out;
 }
@@ -380,6 +405,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     claudeToken: nonEmptyString(keychainRaw.claudeToken, "keychain.claudeToken", "sandcastle.claude-code.oauth-token"),
     claudeTokens: claudeTokens(keychainRaw.claudeTokens),
     githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
+    sandboxSecrets: sandboxSecrets(keychainRaw.sandboxSecrets),
   };
 
   const labelsRaw = raw.labels === undefined ? {} : raw.labels;

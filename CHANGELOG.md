@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Optional `keychain.sandboxSecrets` (`{ "ENV_NAME": "<keychain service>" }`):
+  further secrets the agent's tests need, read by the launcher inside the
+  tmux command like the two tokens and handed to the agent as environment
+  under `ENV_NAME` in both sandbox modes. `check` verifies the entries and
+  lists the names; an empty value fails `start` naming the entry. Values
+  never appear in `config.json`, argv or the log. Names must be `[A-Z_]+`
+  and cannot be the two token names.
 - Optional `instructionsFile` config field (default `CLAUDE.md`). With the
   default the prompt keeps saying the file is already in the context; with
   another name (`AGENTS.md`) the grounding section tells the agent to read
