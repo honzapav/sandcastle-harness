@@ -18,7 +18,7 @@ Tracking issues add order, dependencies and operating rules for the issues they 
 
 # Ground yourself first (every iteration)
 
-Read before writing code: the issue body and its comments via `gh issue view <N> --comments` (re-read every iteration; review is asynchronous) and the design spec the issue links to. `CLAUDE.md` is already in your context; do not read it again.
+Read before writing code: the issue body and its comments via `gh issue view <N> --comments` (re-read every iteration; review is asynchronous) and the design spec the issue links to. {{INSTRUCTIONS_NOTE}}
 
 Your context is the iteration's budget, so spend it on the issue:
 

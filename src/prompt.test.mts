@@ -73,6 +73,13 @@ test("the core tells the agent to end an iteration with one issue done", () => {
   assert.match(prompt, /do not close it, and end the iteration with `<promise>ISSUE_DONE<\/promise>`/);
 });
 
+test("a repo written for another instruction file is told to read it once", () => {
+  const agents = normalizeConfig({ project: "demo", keychain: { githubToken: "g" }, instructionsFile: "AGENTS.md" });
+  const prompt = assemblePrompt(agents, repoWithProjectSection("x"));
+  assert.match(prompt, /Read `AGENTS\.md` once, at the start of the iteration/);
+  assert.doesNotMatch(prompt, /CLAUDE\.md/);
+});
+
 test("the core spends the context on the issue, not on re-reading", () => {
   const prompt = assemblePrompt(config, repoWithProjectSection("x"));
   // CLAUDE.md is injected by Claude Code itself; reading it again doubles it.

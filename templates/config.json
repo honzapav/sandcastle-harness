@@ -35,6 +35,7 @@
   "commitPrefix": "RALPH",
   "promptVars": {},
   "promptProject": ".sandcastle/prompt.project.md",
+  "instructionsFile": "CLAUDE.md",
   "mainBranch": "main",
   "requireMain": true,
   "review": {

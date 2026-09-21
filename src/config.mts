@@ -90,6 +90,11 @@ export interface HarnessConfig {
   };
   /** Repo-relative path of the project section appended to the prompt core. */
   promptProject: string;
+  /**
+   * The repo's agent instruction file. Claude Code injects `CLAUDE.md` by
+   * itself; any other name the prompt tells the agent to read once.
+   */
+  instructionsFile: string;
   /** Branch the agent branches from and merges back into via PR. */
   mainBranch: string;
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
@@ -152,6 +157,7 @@ const DEFAULTS = {
   },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
+  instructionsFile: "CLAUDE.md",
   mainBranch: "main",
   requireMain: true,
 };
@@ -184,6 +190,7 @@ export const KNOWN_KEYS = {
     "commitPrefix",
     "promptVars",
     "promptProject",
+    "instructionsFile",
     "mainBranch",
     "requireMain",
     "review",
@@ -419,6 +426,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
     promptVars: promptVars(raw.promptVars),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
+    instructionsFile: nonEmptyString(raw.instructionsFile, "instructionsFile", DEFAULTS.instructionsFile),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
     review: review(raw.review, keychain.claudeTokens),
