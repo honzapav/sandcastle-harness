@@ -7,7 +7,7 @@ import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
 import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, REVIEW_TOKEN_ENV, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
-import { isLimitError, parseResetWaitMs } from "./limit.mts";
+import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL, writePrompt, writeReviewPrompt } from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
@@ -420,6 +420,15 @@ export async function runSupervisor(
       log(completeMessage);
       await notify("complete", completeMessage);
       exit(0);
+    }
+
+    // A bad or expired token is terminal: the backoff would burn hours on a
+    // failure that only a human can fix.
+    if (failed && isAuthError(failed.message)) {
+      const message = `Authentication failed, stopping: ${failed.message.slice(0, 300)}`;
+      log(message);
+      await notify("stopped", message);
+      exit(1);
     }
 
     // A usage limit makes Claude Code exit non-zero, and sandcastle turns

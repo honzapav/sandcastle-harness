@@ -1,7 +1,8 @@
-// Detects a Claude usage/rate limit in the agent output and computes how long
-// to wait for the reset. The exact wording differs between CLI versions, so
-// several patterns plus a fallback (the caller waits a fixed 30 minutes when
-// no reset time can be parsed).
+// Classifies the error of a failed run. A usage/rate limit is waited out
+// (parseResetWaitMs computes how long; the caller falls back to 30 minutes
+// when no reset time can be parsed). An authentication failure is terminal:
+// no amount of waiting turns a bad or expired token into a good one, so the
+// supervisor stops at once instead of walking the failure backoff.
 
 const LIMIT_PATTERNS = [
   /usage limit/i,
@@ -17,6 +18,24 @@ const LIMIT_PATTERNS = [
 
 export function isLimitError(text: string): boolean {
   return LIMIT_PATTERNS.some((re) => re.test(text));
+}
+
+const AUTH_PATTERNS = [
+  // Bare 401 would also match a line number in a stack trace.
+  /\b(?:error|status|http)[: ]+401\b/i,
+  /\b401 unauthorized\b/i,
+  /authentication[_ ]error/i,
+  /invalid (?:api key|token|oauth token|credentials)/i,
+  /not logged in/i,
+  /please (?:run|use) \/login/i,
+  /oauth token (?:has )?(?:expired|revoked)/i,
+  /token (?:has )?expired/i,
+  /bad credentials/i,
+];
+
+/** A bad, expired or missing token: waiting does not help, the loop must stop. */
+export function isAuthError(text: string): boolean {
+  return AUTH_PATTERNS.some((re) => re.test(text));
 }
 
 const MAX_WAIT_MS = 6 * 3_600_000;
