@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ import {
   resolveClaudeTokenService,
   type HarnessConfig,
 } from "./config.mts";
-import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
+import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseImageCreated } from "./host.mts";
 import { INSTALLED_LAUNCHER, INSTALLED_PACKAGE_JSON, SANDCASTLE_DIR, SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
 import { resolveModelPrice } from "./pricing.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
@@ -167,17 +167,27 @@ function checkDocker(config: HarnessConfig): void {
   if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
     throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
   }
-  if (spawnSync("docker", ["image", "inspect", config.image], { stdio: "ignore" }).status !== 0) buildImage(config);
+  if (!existsSync(DOCKERFILE_PATH)) {
+    throw new StartError(`${DOCKERFILE_PATH} not found; copy templates/Dockerfile from the harness package.`);
+  }
+  const reason = imageBuildReason({ imageCreated: imageCreated(config.image), dockerfileModified: statSync(DOCKERFILE_PATH).mtime });
+  if (reason === "missing") buildImage(config, `Docker image ${config.image} is missing`);
+  else if (reason === "dockerfile-newer") buildImage(config, `${DOCKERFILE_PATH} is newer than image ${config.image}`);
 }
 
-// A clean clone has no image; building it is a step nobody should have to
-// remember, so the launcher does it with its own PATH and without the
-// credential helper (see dockerBuildEnv).
-function buildImage(config: HarnessConfig): void {
-  if (!existsSync(DOCKERFILE_PATH)) {
-    throw new StartError(`Missing Docker image ${config.image} and no ${DOCKERFILE_PATH} to build it from (copy templates/Dockerfile from the harness package).`);
-  }
-  console.log(`Building Docker image ${config.image} from ${DOCKERFILE_PATH}; this takes minutes on a first start or after a Dockerfile change.`);
+function imageCreated(image: string): Date | null {
+  const result = spawnSync("docker", ["image", "inspect", "--format", "{{.Created}}", image], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return result.status === 0 ? parseImageCreated(result.stdout ?? "") : null;
+}
+
+// A clean clone has no image and a Dockerfile change leaves a stale one;
+// building it is a step nobody should have to remember, so the launcher does
+// it with its own PATH and without the credential helper (see dockerBuildEnv).
+function buildImage(config: HarnessConfig, reason: string): void {
+  console.log(`${reason}; building it from ${DOCKERFILE_PATH}. This takes minutes.`);
   const args = dockerBuildArgs({
     image: config.image,
     dockerfile: DOCKERFILE_PATH,

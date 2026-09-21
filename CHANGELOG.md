@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `start` and `check` rebuild the Docker image when `.sandcastle/Dockerfile`
+  is newer than the image (`docker image inspect --format {{.Created}}`
+  against the file's mtime), not only when the image is missing. The manual
+  `docker image rm` after a Dockerfile change goes away.
 - `start` and `check` compare the tag pinned in `.sandcastle/package.json`
   with the version of the harness running from `.sandcastle/node_modules`.
   On a mismatch they run `npm ci` there and restart from the fresh install;

@@ -65,7 +65,8 @@ with a limit message waits for the reset and resumes on the same branch).
 4. Start it. There is no install step: `bootstrap.sh` finds node (nvm
    included, which a non-interactive ssh shell does not have on `PATH`) and
    runs `npm ci` when `.sandcastle/node_modules` is missing, and the launcher
-   builds the Docker image when it is missing:
+   builds the Docker image when it is missing or older than
+   `.sandcastle/Dockerfile`:
 
    ```bash
    ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start'
@@ -346,7 +347,7 @@ ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start'
 ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh watch'    # detach Ctrl-b d
 ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh status'
 ssh    <host> 'cd <repo> && ./.sandcastle/bootstrap.sh stop'
-ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh check'    # preflight only (builds the image if it is missing)
+ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh check'    # preflight only (builds the image if it is missing or stale)
 ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start <profile> --review-only'   # review the current batch, no implementation
 ```
 
@@ -362,7 +363,8 @@ way, so switching accounts means `stop` and `start <other>`.
 `start` first reinstalls the harness when `.sandcastle/package.json` pins a
 tag other than the version running (see Upgrade), then runs the preflight
 (tools, Keychain entries, working tree on `mainBranch` and equal to origin,
-Docker daemon, the image (built when it is missing), `hostPreStart`),
+Docker daemon, the image (built when it is missing or older than
+`.sandcastle/Dockerfile`), `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
 `.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
@@ -468,8 +470,9 @@ from the fresh install (`check` prints the harness version). When the
 lockfile was not regenerated, `npm ci` installs the old commit again and
 `start` refuses with the regenerate command. A harness checkout run directly
 against a repo is not governed by that repo's pin. The image needs a
-rebuild only when the repo's Dockerfile changed (`docker image rm
-sandcastle:<project>`, the next `start` builds it again).
+rebuild when the repo's Dockerfile changed, and the next `start` does that
+itself: it compares the image's creation time with the mtime of
+`.sandcastle/Dockerfile` and rebuilds when the file is newer.
 
 ## Troubleshooting
 
@@ -507,6 +510,12 @@ sandcastle:<project>`, the next `start` builds it again).
   public base image; the active context's daemon still travels as
   `DOCKER_HOST`. A build that needs a private registry has to run by hand
   with the machine's own Docker credentials.
+- **The image is rebuilt at every start, or a rebuild fails after a
+  Dockerfile change.** The launcher rebuilds when `.sandcastle/Dockerfile` is
+  newer than the image; a `git pull` or checkout that touches the file bumps
+  its mtime, as does an editor that saves it unchanged. A failing rebuild
+  prints the `docker build` output above the message; the old image stays
+  until a build succeeds, so fix the Dockerfile and start again.
 - **`hostPreStart command failed`.** The last 30 lines of the command's
   output follow the message; a command that hides its own output behind
   `>/dev/null` shows nothing, so drop the redirect.
