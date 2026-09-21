@@ -49,6 +49,11 @@ test("the run totals line keeps the iteration and commit counts it always had", 
   );
 });
 
+test("the run totals line names the issues the run closed", () => {
+  const line = formatRunTotals(3, 5, 3_723_000, usage, 12.5, [12, 15]);
+  assert.match(line, /^Run finished: 3 iterations, 5 commits closing #12, #15, duration=1h02m03s /);
+});
+
 test("usage sums, and a missing snapshot counts as nothing", () => {
   assert.deepEqual(addUsage(usage, undefined), usage);
   assert.deepEqual(addUsage(usage, usage), {

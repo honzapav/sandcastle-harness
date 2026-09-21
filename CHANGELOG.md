@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The `Run finished:` line and the `run-finished` notification name the
+  issues the run closed (`6 commits closing #17, #19`): the closes the
+  supervisor saw in the agent's stream, and for an iteration without one,
+  the closing keywords in that iteration's commit messages.
 - `prompt/core.md` lists the backlog as number, title and labels only; the
   agent reads the body and comments of the issue it picked with
   `gh issue view <N> --comments`. Bodies and comments of every ready issue

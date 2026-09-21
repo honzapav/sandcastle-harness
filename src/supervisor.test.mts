@@ -489,6 +489,39 @@ test("without telemetry the agent environment is untouched", async () => {
   assert.equal(env.OTEL_EXPORTER_OTLP_HEADERS, undefined);
 });
 
+test("run-finished names the issues the run closed, from the stream or from the commits", async () => {
+  const root = makeRepoRoot();
+  const messages = join(root, "messages.txt");
+  const config = normalizeConfig({
+    project: "closedproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+  });
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: () => {},
+      commitMessage: (sha) => ({ b2: "RALPH: auth fail-fast\n\nCloses #15", c3: "RALPH: docs\n\nRefs #40" })[sha] ?? "",
+      runAgent: async (options) => {
+        calls++;
+        // First iteration: the stream shows the close. Second: no stream
+        // event, the commit message says what it closed. Third: nothing.
+        if (calls === 1) {
+          emit(options, [{ type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment done" }]);
+          return { ...issueDoneResult(), commits: [{ sha: "a1" }] };
+        }
+        if (calls === 2) return { ...issueDoneResult(), commits: [{ sha: "b2" }] };
+        return { ...okResult(), commits: [{ sha: "c3" }] };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const finished = eventLines(messages).find((l) => l.startsWith("run-finished|"));
+  assert.match(finished ?? "", /^run-finished\|Run finished: 3 iterations, 3 commits closing #15, #17, duration=/);
+});
+
 test("an issue the agent closed gets the closed-by-agent label from the harness too", async () => {
   const root = makeRepoRoot();
   const { config } = makeConfig(root, 1);

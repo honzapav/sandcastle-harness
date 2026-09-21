@@ -74,8 +74,16 @@ export function formatIterationLine(report: IterationReport): string {
   ].join(" ");
 }
 
-export function formatRunTotals(iterations: number, commits: number, durationMs: number | undefined, usage: TokenUsage, costUsd: number | undefined): string {
-  return `Run finished: ${iterations} iterations, ${commits} commits, duration=${formatDuration(durationMs)} ${formatUsage(usage)} ${formatCost(costUsd)}`;
+export function formatRunTotals(
+  iterations: number,
+  commits: number,
+  durationMs: number | undefined,
+  usage: TokenUsage,
+  costUsd: number | undefined,
+  closedIssues: number[] = [],
+): string {
+  const closing = closedIssues.length > 0 ? ` closing ${closedIssues.map((n) => `#${n}`).join(", ")}` : "";
+  return `Run finished: ${iterations} iterations, ${commits} commits${closing}, duration=${formatDuration(durationMs)} ${formatUsage(usage)} ${formatCost(costUsd)}`;
 }
 
 /** Cost of a usage snapshot, or undefined when the model has no price. */

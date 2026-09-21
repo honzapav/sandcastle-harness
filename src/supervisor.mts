@@ -7,6 +7,7 @@ import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
 import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, REVIEW_TOKEN_ENV, applyEnvOverrides, batchBranch, type HarnessConfig } from "./config.mts";
+import { closedIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL, writePrompt, writeReviewPrompt } from "./prompt.mts";
@@ -38,8 +39,8 @@ function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${message}`);
 }
 
-function git(args: string[]): string {
-  return execFileSync("git", args, { encoding: "utf8" }).trim();
+function git(args: string[], cwd?: string): string {
+  return execFileSync("git", args, { encoding: "utf8", cwd }).trim();
 }
 
 // Progress is measured by movement of the batch branch ref, not by run()'s
@@ -78,7 +79,8 @@ export interface AgentRunResult {
   stdout: string;
   completionSignal?: string | undefined;
   iterations: AgentIteration[];
-  commits: unknown[];
+  /** SHAs only; the messages come from git (the worktree shares the repo's object store). */
+  commits: { sha: string }[];
 }
 
 /** Injection points for tests; production uses the defaults. */
@@ -88,6 +90,8 @@ export interface SupervisorDeps {
   sleep?: (ms: number) => Promise<void>;
   /** Runs `gh` on the host (labelling a stuck issue). */
   gh?: (args: string[]) => void;
+  /** Full commit message of a SHA in the repo; "" when unreadable. */
+  commitMessage?: (sha: string) => string;
 }
 
 export async function runSupervisor(
@@ -99,6 +103,15 @@ export async function runSupervisor(
   const exit: (code: number) => never = deps.exit ?? process.exit;
   const wait = deps.sleep ?? ((ms: number) => sleep(ms));
   const gh = deps.gh ?? ((args: string[]) => void execFileSync("gh", args, { stdio: "ignore" }));
+  const commitMessage =
+    deps.commitMessage ??
+    ((sha: string) => {
+      try {
+        return git(["show", "-s", "--format=%B", sha], repoRoot);
+      } catch {
+        return "";
+      }
+    });
   const config = applyEnvOverrides(baseConfig);
   const branch = batchBranch(config);
   const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
@@ -312,6 +325,17 @@ export async function runSupervisor(
     let runUsage = ZERO_USAGE;
     let iterations = 0;
     let commits = 0;
+    // What the run closed, for the run-finished line: the watcher saw the
+    // close in the stream; for an iteration it did not, the closing keywords
+    // of the iteration's commits say so.
+    const closed = new Set<number>();
+    const noteClosed = (outcome: IterationOutcome, iterationCommits: { sha: string }[]): void => {
+      if (outcome.closed && outcome.issue !== undefined) {
+        closed.add(outcome.issue);
+        return;
+      }
+      for (const issue of closedIssues(iterationCommits.map((commit) => commitMessage(commit.sha)))) closed.add(issue);
+    };
     const startedAt = Date.now();
     const tipBefore = branchTip(branch);
 
@@ -379,6 +403,7 @@ export async function runSupervisor(
           iterations += 1;
           budget -= 1;
           log(`Iteration aborted after the issue was closed (${iterationId}); no usage reported for it.`);
+          noteClosed(watcher.outcome, []);
           labelClosed(watcher.outcome);
           await trackStuck(watcher.outcome, iterationId);
           continue;
@@ -389,6 +414,7 @@ export async function runSupervisor(
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);
         runUsage = addUsage(runUsage, await reportIterations(result, Date.now() - callStartedAt, notify));
+        noteClosed(watcher.outcome, result.commits);
         labelClosed(watcher.outcome);
         await trackStuck(watcher.outcome, iterationId);
         if (result.completionSignal === COMPLETE_SIGNAL) {
@@ -404,7 +430,7 @@ export async function runSupervisor(
         // issue. The next run starts a new sandbox and syncs the branch.
         break;
       }
-      const finishMessage = formatRunTotals(iterations, commits, Date.now() - startedAt, runUsage, costOf(runUsage, price));
+      const finishMessage = formatRunTotals(iterations, commits, Date.now() - startedAt, runUsage, costOf(runUsage, price), [...closed].sort((a, b) => a - b));
       log(finishMessage);
       await notify("run-finished", finishMessage);
       if (config.review?.when === "run") await runReviewPhase(runNumber, notify);
