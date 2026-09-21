@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `prompt/core.md` lists the backlog as number, title and labels only; the
+  agent reads the body and comments of the issue it picked with
+  `gh issue view <N> --comments`. Bodies and comments of every ready issue
+  no longer enter every iteration's context. Tracking issues keep their
+  bodies, they carry the rules.
 - `start` and `check` rebuild the Docker image when `.sandcastle/Dockerfile`
   is newer than the image (`docker image inspect --format {{.Created}}`
   against the file's mtime), not only when the image is missing. The manual
