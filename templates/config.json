@@ -15,6 +15,7 @@
   "branchPrefix": "ralph/backlog",
   "maxIterations": 10,
   "maxRuns": 24,
+  "maxHours": 12,
   "idleTimeoutSeconds": 1200,
   "autoCompactWindow": 25,
   "sandboxSetup": [

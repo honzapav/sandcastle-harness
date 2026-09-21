@@ -360,6 +360,11 @@ async function main(): Promise<void> {
           : "Telemetry: off (no 'telemetry' in the config).",
       );
       console.log(
+        config.maxHours === undefined
+          ? `Time cap: off (no 'maxHours' in the config; maxRuns=${config.maxRuns} caps attempts, not time).`
+          : `Time cap: maxHours=${config.maxHours}, the loop stops at the deadline instead of starting or waiting for another run.`,
+      );
+      console.log(
         `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
       );
       console.log(

@@ -74,10 +74,21 @@ test("environment overrides model and limits", () => {
     SANDCASTLE_MODEL: "claude-opus-5",
     SANDCASTLE_MAX_ITERATIONS: "3",
     SANDCASTLE_MAX_RUNS: "2",
+    SANDCASTLE_MAX_HOURS: "1.5",
   });
   assert.equal(c.model, "claude-opus-5");
   assert.equal(c.maxIterations, 3);
   assert.equal(c.maxRuns, 2);
+  assert.equal(c.maxHours, 1.5);
+});
+
+test("maxHours is optional and must be a positive number", () => {
+  assert.equal(normalizeConfig(minimal).maxHours, undefined);
+  assert.equal(normalizeConfig({ ...minimal, maxHours: 8 }).maxHours, 8);
+  assert.equal(normalizeConfig({ ...minimal, maxHours: 0.5 }).maxHours, 0.5);
+  assert.throws(() => normalizeConfig({ ...minimal, maxHours: 0 }), /maxHours must be a positive number/);
+  assert.throws(() => normalizeConfig({ ...minimal, maxHours: "8" }), /maxHours/);
+  assert.throws(() => applyEnvOverrides(normalizeConfig(minimal), { SANDCASTLE_MAX_HOURS: "soon" }), /SANDCASTLE_MAX_HOURS/);
 });
 
 test("batch branch is dated unless pinned", () => {

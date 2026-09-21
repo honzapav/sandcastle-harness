@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Optional `maxHours` config field (`SANDCASTLE_MAX_HOURS` overrides; the
+  template sets 12): a wall-clock deadline from the supervisor's start, shown
+  in the `run-started` message. The loop stops with `stopped` before a run,
+  a limit wait or a backoff that would end past it. `maxRuns` capped
+  attempts, not time; with waits and backoffs a loop could run for days.
 - The `Run finished:` line and the `run-finished` notification name the
   issues the run closed (`6 commits closing #17, #19`): the closes the
   supervisor saw in the agent's stream, and for an iteration without one,
