@@ -474,6 +474,10 @@ sandcastle:<project>`, the next `start` builds it again).
 - **Loop runs with another project's token.** Both loops on one tmux socket
   (harness versions before 0.1.0). Upgrade; the launcher now reads tokens
   inside the tmux command and uses a per-project socket.
+- **`Authentication failed, stopping`** in `loop.log`. The Claude token in the
+  Keychain is bad or expired (or, for a 401 from GitHub, the PAT is). Renew it
+  (`claude setup-token`, `security add-generic-password -U ...`) and start
+  again; the loop does not retry authentication failures.
 - **`Keychain read failed inside the tmux session`.** The login keychain
   locked between preflight and the tmux command, or the entry names in
   `config.json` differ from the Keychain. Run `sandcastle-loop check` over

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLimitError, parseResetWaitMs } from "./limit.mts";
+import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 
 test("recognizes the limit wordings", () => {
   for (const text of [
@@ -48,4 +48,30 @@ test("caps the wait at six hours", () => {
 test("returns null without a parsable time", () => {
   assert.equal(parseResetWaitMs("usage limit, try later"), null);
   assert.equal(parseResetWaitMs("resets at 25:00"), null);
+});
+
+test("recognizes authentication failures", () => {
+  for (const text of [
+    "API Error: 401 Unauthorized",
+    'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid authentication credentials"}}',
+    "Invalid API key · Please run /login",
+    "Not logged in · Please run /login",
+    "OAuth token has expired. Please obtain a new token or refresh your existing token.",
+    "Bad credentials (HTTP 401)",
+  ]) {
+    assert.equal(isAuthError(text), true, text);
+  }
+});
+
+test("auth patterns do not match limits or ordinary failures", () => {
+  for (const text of [
+    "You've hit your usage limit · resets 11:30pm (UTC)",
+    "API Error: 429 Too Many Requests",
+    "TypeError: x is undefined",
+    "gate failed: 3 tests red",
+    "Permission denied (403)",
+    "TypeError at /app/dist/index.js:401:12",
+  ]) {
+    assert.equal(isAuthError(text), false, text);
+  }
 });

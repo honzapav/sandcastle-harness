@@ -114,6 +114,25 @@ test("notifies run-failed and limit-wait, then continues", async () => {
   ]);
 });
 
+test("an authentication failure stops the loop at once instead of backing off", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 3);
+  const sleeps: number[] = [];
+  const runAgent = async (): Promise<AgentRunResult> => {
+    throw new Error("claude-code exited with code 1:\nInvalid API key · Please run /login");
+  };
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, sleep: async (ms) => { sleeps.push(ms); }, runAgent }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/3 testproj",
+    "run-failed 1/3 testproj",
+    "stopped 1/3 testproj",
+  ]);
+  assert.deepEqual(sleeps, []);
+});
+
 test("limit wording in the output of a finished run is not a limit", async () => {
   const root = makeRepoRoot();
   const { config, events } = makeConfig(root, 2);
