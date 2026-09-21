@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Usage-limit detection reads only the error of a failed run (stderr or the
+  final `result` event of the iteration that exited non-zero), never the
+  output of a finished run. An issue about rate limiting or a test printing
+  429 no longer parks the loop for 30 minutes.
+
 ## 0.5.1
 
 - The iteration watcher reads only typed `toolCall` events. Sandcastle emits

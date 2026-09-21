@@ -307,7 +307,6 @@ export async function runSupervisor(
       stuck = undefined;
     };
 
-    let stdout = "";
     let failed: Error | null = null;
     let completed = false;
     let runUsage = ZERO_USAGE;
@@ -384,7 +383,6 @@ export async function runSupervisor(
           await trackStuck(watcher.outcome, iterationId);
           continue;
         }
-        stdout = result.stdout;
         iterations += result.iterations.length;
         commits += result.commits.length;
         // A call that somehow reports no iteration still costs one, otherwise
@@ -412,7 +410,6 @@ export async function runSupervisor(
       if (config.review?.when === "run") await runReviewPhase(runNumber, notify);
     } catch (e) {
       failed = e instanceof Error ? e : new Error(String(e));
-      stdout = failed.message;
       const failMessage = `Run failed: ${failed.message.slice(0, 300)}`;
       log(failMessage);
       await notify("run-failed", failMessage);
@@ -425,8 +422,12 @@ export async function runSupervisor(
       exit(0);
     }
 
-    const probe = stdout.slice(-4000);
-    if (isLimitError(probe)) {
+    // A usage limit makes Claude Code exit non-zero, and sandcastle turns
+    // that into an error carrying stderr or the final `result` event of the
+    // failed iteration. Only that text is probed: the agent's own output of
+    // a finished run is not, so an issue about rate limiting or a test that
+    // prints 429 no longer parks the loop for 30 minutes.
+    if (failed && isLimitError(failed.message)) {
       limitWaits = branchTip(branch) !== tipBefore ? 1 : limitWaits + 1;
       if (limitWaits > 6) {
         const message = "Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.";
@@ -434,7 +435,7 @@ export async function runSupervisor(
         await notify("stopped", message);
         exit(1);
       }
-      const waitMs = parseResetWaitMs(probe) ?? LIMIT_FALLBACK_MS;
+      const waitMs = parseResetWaitMs(failed.message) ?? LIMIT_FALLBACK_MS;
       const waitMessage = `Usage limit, waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`;
       log(waitMessage);
       await notify("limit-wait", waitMessage);
