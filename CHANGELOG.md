@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - Optional `keychain.sandboxSecrets` (`{ "ENV_NAME": "<keychain service>" }`):
   further secrets the agent's tests need, read by the launcher inside the
