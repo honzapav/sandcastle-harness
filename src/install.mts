@@ -1,0 +1,80 @@
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// The repo pins this harness by tag in .sandcastle/package.json; the launcher
+// runs from whatever `npm ci` last installed into .sandcastle/node_modules.
+// After a bump the two drift apart until someone remembers to reinstall, and
+// the loop silently runs the old harness. The launcher compares the two at
+// start and reinstalls itself when they differ.
+
+export const HARNESS_PACKAGE = "@honzapav/sandcastle-harness";
+export const SANDCASTLE_DIR = ".sandcastle";
+export const SANDCASTLE_PACKAGE_PATH = ".sandcastle/package.json";
+/** Where npm puts this package inside a repo's `.sandcastle`. */
+export const INSTALLED_PACKAGE_JSON = `.sandcastle/node_modules/${HARNESS_PACKAGE}/package.json`;
+/** The launcher of the installed copy, which a re-exec after a reinstall hands over to. */
+export const INSTALLED_LAUNCHER = ".sandcastle/node_modules/.bin/sandcastle-loop";
+const OWN_PACKAGE_JSON = fileURLToPath(new URL("../package.json", import.meta.url));
+
+export interface HarnessInstallState {
+  /** Version the repo pins (`#v1.2.3` on the git dependency), null when not pinned by a version tag. */
+  pinned: string | null;
+  /** Version of the harness that is running (its own package.json). */
+  installed: string;
+  /**
+   * Whether the running copy is the one under `.sandcastle/node_modules`. A
+   * harness checkout driving a repo directly is not governed by that repo's
+   * pin and is never reinstalled.
+   */
+  runningFromInstall: boolean;
+}
+
+/** Version from a git dependency spec such as `git+https://.../sandcastle-harness.git#v0.3.2`; null for a sha, a branch or no ref. */
+export function pinnedHarnessVersion(sandcastlePackageJson: unknown): string | null {
+  if (typeof sandcastlePackageJson !== "object" || sandcastlePackageJson === null) return null;
+  const deps = (sandcastlePackageJson as { dependencies?: Record<string, unknown> }).dependencies;
+  const spec = deps?.[HARNESS_PACKAGE];
+  if (typeof spec !== "string") return null;
+  const m = spec.match(/#v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/);
+  return m ? m[1] : null;
+}
+
+export function installedHarnessVersion(packageJsonPath: string = OWN_PACKAGE_JSON): string {
+  return String(JSON.parse(readFileSync(packageJsonPath, "utf8")).version);
+}
+
+function samePath(a: string, b: string): boolean {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pinned vs installed for `<repoRoot>/.sandcastle`; null when the repo has no
+ * `.sandcastle/package.json`. `ownPackageJson` is the running copy's; after a
+ * reinstall the launcher asks again with the installed copy's path, since the
+ * running one is by then the old version's file.
+ */
+export function harnessInstallState(repoRoot: string, ownPackageJson: string = OWN_PACKAGE_JSON): HarnessInstallState | null {
+  const path = resolve(repoRoot, SANDCASTLE_PACKAGE_PATH);
+  if (!existsSync(path)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+  return {
+    pinned: pinnedHarnessVersion(parsed),
+    installed: installedHarnessVersion(ownPackageJson),
+    runningFromInstall: samePath(ownPackageJson, resolve(repoRoot, INSTALLED_PACKAGE_JSON)),
+  };
+}
+
+/** True when the pin names a version tag other than the one running from the repo's install. */
+export function installIsStale(state: HarnessInstallState | null): boolean {
+  return state !== null && state.runningFromInstall && state.pinned !== null && state.pinned !== state.installed;
+}

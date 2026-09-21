@@ -16,6 +16,7 @@ import {
   type HarnessConfig,
 } from "./config.mts";
 import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure } from "./host.mts";
+import { INSTALLED_LAUNCHER, INSTALLED_PACKAGE_JSON, SANDCASTLE_DIR, SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
 import { resolveModelPrice } from "./pricing.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
@@ -27,6 +28,9 @@ import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 
 const BIN = fileURLToPath(new URL("../bin/sandcastle-loop", import.meta.url));
 const ENV_FILE = ".sandcastle/.env";
+// Set on the re-executed launcher after a self-reinstall so a lockfile that
+// still resolves the old version cannot loop the install forever.
+const REEXEC_ENV = "SANDCASTLE_LOOP_REEXEC";
 
 class StartError extends Error {}
 
@@ -123,6 +127,29 @@ function checkHostGit(): void {
   }
 }
 
+// After a pin bump the launcher would run from the previous install until
+// someone reinstalls by hand. Compare the pin with the running version; when
+// they differ, reinstall and hand over to the fresh copy with the same
+// arguments. A lockfile that still resolves the old sha leaves the install
+// stale after `npm ci`; that needs the regenerate step from README/Upgrade.
+function syncHarnessInstall(): void {
+  const state = harnessInstallState(process.cwd());
+  if (state === null || !installIsStale(state)) return;
+  const mismatch = `${SANDCASTLE_PACKAGE_PATH} pins harness v${state.pinned}, the installed harness is v${state.installed}`;
+  const regenerate =
+    `${mismatch} even after npm ci: the lockfile still resolves the old commit. Regenerate it:\n` +
+    `  (cd ${SANDCASTLE_DIR} && rm -rf package-lock.json node_modules && npm install) and commit package.json + package-lock.json.`;
+  if (process.env[REEXEC_ENV]) throw new StartError(regenerate);
+  console.log(`${mismatch}; running npm ci in ${SANDCASTLE_DIR}.`);
+  const install = spawnSync("npm", ["ci"], { cwd: SANDCASTLE_DIR, stdio: "inherit" });
+  if (install.status !== 0) throw new StartError(`npm ci in ${SANDCASTLE_DIR} failed (${install.status}); the harness stays at v${state.installed}.`);
+  const now = harnessInstallState(process.cwd(), resolve(INSTALLED_PACKAGE_JSON));
+  if (now === null || now.installed === state.installed) throw new StartError(regenerate);
+  console.log(`Harness v${now.installed} installed; restarting sandcastle-loop ${process.argv.slice(2).join(" ")} from it.`);
+  const rerun = spawnSync(INSTALLED_LAUNCHER, process.argv.slice(2), { stdio: "inherit", env: { ...process.env, [REEXEC_ENV]: "1" } });
+  process.exit(rerun.status ?? 1);
+}
+
 function requiredTools(config: HarnessConfig): string[] {
   const shared = ["tmux", "caffeinate", "security", "git", "gh"];
   return config.sandbox === "host" ? [...shared, "claude"] : [...shared, "docker"];
@@ -213,6 +240,7 @@ function loopCommand(config: HarnessConfig, claudeService: string, profile?: str
 
 function start(config: HarnessConfig, profile?: string, reviewOnly = false): void {
   const claudeService = resolveClaudeTokenService(config, profile);
+  syncHarnessInstall();
   for (const tool of requiredTools(config)) requireTool(tool);
   checkEnvFile();
   checkKeychain(config, claudeService);
@@ -300,6 +328,7 @@ async function main(): Promise<void> {
       return;
     case "check": {
       const claudeService = resolveClaudeTokenService(config, profile);
+      syncHarnessInstall();
       for (const tool of requiredTools(config)) requireTool(tool);
       checkEnvFile();
       checkKeychain(config, claudeService);
@@ -308,7 +337,7 @@ async function main(): Promise<void> {
       const overrides = Object.keys(config.pricing).length;
       const price = resolveModelPrice(config.model, config.pricing);
       console.log(
-        `Preflight passed for ${config.project} (${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
+        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
       );
       console.log(
         config.review
