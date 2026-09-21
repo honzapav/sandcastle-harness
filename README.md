@@ -112,6 +112,11 @@ with a limit message waits for the reset and resumes on the same branch).
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
+Unknown keys are refused at start (`unknown config key: ...`, with the known
+keys listed), so a typo cannot silently leave a default in force. This holds
+for every nested block too; `keychain.claudeTokens` and `pricing` are
+free-form maps.
+
 `SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
 
 ### Host mode
