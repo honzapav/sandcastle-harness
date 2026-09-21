@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { ConfigError, applyEnvOverrides, batchBranch, normalizeConfig, resolveClaudeTokenService } from "./config.mts";
 
@@ -160,4 +161,32 @@ test("autoCompactWindow defaults to a quarter of the window and must be a sane p
   assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 0 }), ConfigError);
   assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 100 }), ConfigError);
   assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 12.5 }), ConfigError);
+});
+
+test("rejects unknown keys instead of ignoring them", () => {
+  assert.throws(() => normalizeConfig({ ...minimal, maxIteration: 5 }), /unknown config key: maxIteration \(known: project, /);
+  assert.throws(() => normalizeConfig({ ...minimal, foo: 1, bar: 2 }), /unknown config keys: foo, bar/);
+  assert.throws(() => normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, github: "x" } }), /unknown keychain key: keychain.github/);
+  assert.throws(() => normalizeConfig({ ...minimal, labels: { ready: "r", human: "h" } }), /unknown labels key: labels.human/);
+  assert.throws(() => normalizeConfig({ ...minimal, promptVars: { lessons: "x" } }), /unknown promptVars key: promptVars.lessons/);
+  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: 1, output: 2, cached: 0.1 } } }), /unknown pricing.m key: pricing.m.cached/);
+  assert.throws(
+    () => normalizeConfig({ ...withProfiles, review: { profile: "tempo", model: "m", after: "run" } }),
+    /unknown review key: review.after/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, telemetry: { endpoint: "https://x", headerKeychainService: "s", attributes: {} } }),
+    /unknown telemetry key: telemetry.attributes/,
+  );
+});
+
+test("a free-form map is not checked for known keys", () => {
+  const c = normalizeConfig({ ...withProfiles, pricing: { "any-model-id": { input: 1, output: 2 } } });
+  assert.deepEqual(Object.keys(c.keychain.claudeTokens), ["osobni", "tempo", "jrd"]);
+  assert.deepEqual(Object.keys(c.pricing), ["any-model-id"]);
+});
+
+test("the template config carries only known keys", () => {
+  const template = JSON.parse(readFileSync(new URL("../templates/config.json", import.meta.url), "utf8"));
+  assert.doesNotThrow(() => normalizeConfig(template));
 });

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `config.json` refuses unknown keys at every level (`unknown config key:
+  maxIteration (known: ...)`), so a typo no longer leaves a default silently
+  in force. `keychain.claudeTokens` and `pricing` stay free-form maps. A test
+  validates `templates/config.json` against the known-key lists.
 - A run failing on authentication (401, invalid or expired token, `not logged
   in`) stops the loop at once with a `stopped` notification instead of
   walking the 5+10+20+40+80+160 minute failure backoff.

@@ -151,6 +151,53 @@ const DEFAULTS = {
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
+// Every key config.json may carry, per block. A key outside its list is a
+// typo or a field from another harness version; silently ignoring it means
+// the loop runs with a default the operator believes they overrode.
+// `keychain.claudeTokens` and `pricing` are free-form maps and are not listed;
+// the values of `pricing` are.
+export const KNOWN_KEYS = {
+  "": [
+    "project",
+    "sandbox",
+    "image",
+    "keychain",
+    "model",
+    "branchPrefix",
+    "maxIterations",
+    "maxRuns",
+    "idleTimeoutSeconds",
+    "autoCompactWindow",
+    "sandboxSetup",
+    "sandboxEnv",
+    "hostPreStart",
+    "labels",
+    "pricing",
+    "commitPrefix",
+    "promptVars",
+    "promptProject",
+    "mainBranch",
+    "requireMain",
+    "review",
+    "telemetry",
+    "notify",
+  ],
+  keychain: ["claudeToken", "claudeTokens", "githubToken"],
+  labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent"],
+  price: ["input", "output", "cacheWrite", "cacheRead"],
+  promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
+  review: ["profile", "model", "prompt", "when"],
+  telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
+} as const;
+
+function rejectUnknownKeys(value: Record<string, unknown>, known: readonly string[], section: string): void {
+  const unknown = Object.keys(value).filter((key) => !known.includes(key));
+  if (unknown.length === 0) return;
+  const where = section === "" ? "config" : section;
+  const names = unknown.map((key) => (section === "" ? key : `${section}.${key}`)).join(", ");
+  throw new ConfigError(`unknown ${where} key${unknown.length > 1 ? "s" : ""}: ${names} (known: ${known.join(", ")})`);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -205,6 +252,7 @@ function pricing(value: unknown): Record<string, ModelPrice> {
   const out: Record<string, ModelPrice> = {};
   for (const [model, price] of Object.entries(value)) {
     if (!isRecord(price)) throw new ConfigError(`pricing.${model} must be an object with input and output`);
+    rejectUnknownKeys(price, KNOWN_KEYS.price, `pricing.${model}`);
     out[model] = {
       input: priceNumber(price.input, `pricing.${model}.input`),
       output: priceNumber(price.output, `pricing.${model}.output`),
@@ -224,6 +272,7 @@ function secretLooking(key: string, where: string): void {
 function review(value: unknown, claudeTokens: Record<string, string>): HarnessConfig["review"] {
   if (value === undefined) return undefined;
   if (!isRecord(value)) throw new ConfigError("review must be an object with profile and model");
+  rejectUnknownKeys(value, KNOWN_KEYS.review, "review");
   const profile = nonEmptyString(value.profile, "review.profile");
   if (claudeTokens[profile] === undefined) {
     const known = Object.keys(claudeTokens).sort().join(", ") || "none";
@@ -252,6 +301,7 @@ function telemetry(value: unknown): TelemetryConfig | undefined {
   if (value.headers !== undefined || value.header !== undefined) {
     throw new ConfigError("telemetry headers are read from the Keychain (telemetry.headerKeychainService), never from config.json");
   }
+  rejectUnknownKeys(value, KNOWN_KEYS.telemetry, "telemetry");
   const logUserPrompts = value.logUserPrompts === undefined ? false : value.logUserPrompts;
   if (typeof logUserPrompts !== "boolean") throw new ConfigError("telemetry.logUserPrompts must be a boolean");
   return {
@@ -265,6 +315,7 @@ function telemetry(value: unknown): TelemetryConfig | undefined {
 function promptVars(value: unknown): HarnessConfig["promptVars"] {
   if (value === undefined) return {};
   if (!isRecord(value)) throw new ConfigError("promptVars must be an object");
+  rejectUnknownKeys(value, KNOWN_KEYS.promptVars, "promptVars");
   const out: HarnessConfig["promptVars"] = {};
   if (value.runtimeTargets !== undefined) {
     const list = stringList(value.runtimeTargets, "promptVars.runtimeTargets");
@@ -292,6 +343,7 @@ function nonEmptyString(value: unknown, key: string, fallback?: string): string 
 /** Validates a parsed config object and fills defaults. */
 export function normalizeConfig(raw: unknown): HarnessConfig {
   if (!isRecord(raw)) throw new ConfigError("config must be a JSON object");
+  rejectUnknownKeys(raw, KNOWN_KEYS[""], "");
 
   const project = nonEmptyString(raw.project, "project");
   if (!ID_RE.test(project)) {
@@ -300,6 +352,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
 
   const keychainRaw = raw.keychain;
   if (!isRecord(keychainRaw)) throw new ConfigError("keychain must be an object with claudeToken and githubToken");
+  rejectUnknownKeys(keychainRaw, KNOWN_KEYS.keychain, "keychain");
   const keychain = {
     claudeToken: nonEmptyString(keychainRaw.claudeToken, "keychain.claudeToken", "sandcastle.claude-code.oauth-token"),
     claudeTokens: claudeTokens(keychainRaw.claudeTokens),
@@ -308,6 +361,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
 
   const labelsRaw = raw.labels === undefined ? {} : raw.labels;
   if (!isRecord(labelsRaw)) throw new ConfigError("labels must be an object");
+  rejectUnknownKeys(labelsRaw, KNOWN_KEYS.labels, "labels");
   const labels = {
     ready: nonEmptyString(labelsRaw.ready, "labels.ready", DEFAULTS.labels.ready),
     tracking: nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),
