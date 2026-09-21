@@ -108,6 +108,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `promptVars` | `{}` | Values for the optional sentences of the prompt core: `runtimeTargets` (array), `lessonsDoc` (path), `evidenceCommands` (array). An unset one removes its sentence — see Prompt |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
+| `instructionsFile` | `CLAUDE.md` | The repo's agent instruction file. `CLAUDE.md` is injected by Claude Code, so the prompt says not to read it again; any other name (`AGENTS.md`) the prompt tells the agent to read once at the start of the iteration |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `review` | unset | Second phase on another account and model: `profile` (a key of `keychain.claudeTokens`), `model`, optional `prompt`, `when` (`run` default, or `issue`) — see Review phase |

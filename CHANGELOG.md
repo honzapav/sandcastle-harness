@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Optional `instructionsFile` config field (default `CLAUDE.md`). With the
+  default the prompt keeps saying the file is already in the context; with
+  another name (`AGENTS.md`) the grounding section tells the agent to read
+  that file once at the start of the iteration, since Claude Code injects
+  only `CLAUDE.md`.
 - A start continues on the newest `<branchPrefix>-YYYY-MM-DD` branch whose
   PR into `mainBranch` is still open (`gh pr list --state open`), and opens
   today's branch only when no batch PR is open. A restart the next day no
