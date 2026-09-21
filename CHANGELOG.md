@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `start` and `check` compare the tag pinned in `.sandcastle/package.json`
+  with the version of the harness running from `.sandcastle/node_modules`.
+  On a mismatch they run `npm ci` there and restart from the fresh install;
+  when the lockfile still resolves the old commit they refuse with the
+  regenerate command. The manual `npm ci` after a pin bump goes away, and
+  `check` prints the harness version. A sha or branch pin is not compared,
+  and a harness checkout driving a repo directly is never reinstalled.
 - `config.json` refuses unknown keys at every level (`unknown config key:
   maxIteration (known: ...)`), so a typo no longer leaves a default silently
   in force. `keychain.claudeTokens` and `pricing` stay free-form maps. A test

@@ -40,6 +40,6 @@ if [[ ! -x "$LAUNCHER" ]]; then
   exit 1
 fi
 
-# After a pin bump run (cd .sandcastle && npm ci) once: this script only
-# installs when nothing is installed at all.
+# A pin bump is the launcher's business: start and check compare the tag in
+# package.json with the installed version and run npm ci themselves.
 exec "$LAUNCHER" "$@"
