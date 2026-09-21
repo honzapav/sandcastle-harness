@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A start continues on the newest `<branchPrefix>-YYYY-MM-DD` branch whose
+  PR into `mainBranch` is still open (`gh pr list --state open`), and opens
+  today's branch only when no batch PR is open. A restart the next day no
+  longer opens a second branch and PR beside the one under review.
+  `SANDCASTLE_BRANCH` still pins one and skips the lookup; a failing `gh`
+  falls back to today's branch. The supervisor logs `Continuing on <branch>`,
+  and `start` and `status` show `(resumed, its PR is open)`.
 - Optional `maxHours` config field (`SANDCASTLE_MAX_HOURS` overrides; the
   template sets 12): a wall-clock deadline from the supervisor's start, shown
   in the `run-started` message. The loop stops with `stopped` before a run,

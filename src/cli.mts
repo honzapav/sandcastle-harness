@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
 import {
   CLAUDE_HOME_PATH,
   CONFIG_PATH,
@@ -10,7 +11,6 @@ import {
   LOOP_LOG_PATH,
   REVIEW_ONLY_ENV,
   REVIEW_TOKEN_ENV,
-  batchBranch,
   loadConfig,
   resolveClaudeTokenService,
   type HarnessConfig,
@@ -36,6 +36,13 @@ class StartError extends Error {}
 
 function socket(config: HarnessConfig): string {
   return `sandcastle-${config.project}`;
+}
+
+// Same choice the supervisor makes: the newest batch branch with an open PR,
+// otherwise today's. The host gh login is enough to list PRs.
+function describeBatchBranch(config: HarnessConfig): { branch: string; label: string } {
+  const batch = resolveBatchBranch(config, () => openPullRequestHeads(config));
+  return { branch: batch.branch, label: batch.resumed ? `${batch.branch} (resumed, its PR is open)` : batch.branch };
 }
 
 function tmux(config: HarnessConfig, args: string[], opts: { inherit?: boolean } = {}): { status: number | null; stdout: string } {
@@ -271,7 +278,7 @@ function start(config: HarnessConfig, profile?: string, reviewOnly = false): voi
   }
   const where = config.sandbox === "host" ? `on the host (Claude config in ${CLAUDE_HOME_PATH})` : `in Docker image ${config.image}`;
   console.log(
-    `Loop running in tmux session ${session} (socket ${session}), branch ${batchBranch(config)}, agent ${where}, Claude token ${profile ?? "default"} (${claudeService}). Log: ${LOOP_LOG_PATH}`,
+    `Loop running in tmux session ${session} (socket ${session}), branch ${describeBatchBranch(config).label}, agent ${where}, Claude token ${profile ?? "default"} (${claudeService}). Log: ${LOOP_LOG_PATH}`,
   );
   console.log(`Watch: ./.sandcastle/node_modules/.bin/sandcastle-loop watch   (detach Ctrl-b d)`);
   console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop`);
@@ -293,9 +300,9 @@ function watch(config: HarnessConfig): void {
 }
 
 function status(config: HarnessConfig): void {
-  const branch = batchBranch(config);
+  const batch = describeBatchBranch(config);
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
-  console.log(`branch ${branch}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`);
+  console.log(`branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`);
   if (existsSync(LOOP_LOG_PATH)) {
     const log = readFileSync(LOOP_LOG_PATH, "utf8");
     const totals = parseLoopTotals(log);
