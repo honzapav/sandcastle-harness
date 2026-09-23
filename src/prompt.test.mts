@@ -149,7 +149,7 @@ test("the review prompt is the packaged one plus this repo's project section", (
     project: "demo",
     keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
     mainBranch: "develop",
-    review: { profile: "osobni", model: "claude-opus-5" },
+    review: { model: "claude-opus-5" },
   });
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assembleReviewPrompt(withReview, root);
@@ -166,7 +166,7 @@ test("a repo can bring its own review prompt", () => {
   const withReview = normalizeConfig({
     project: "demo",
     keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
-    review: { profile: "osobni", model: "claude-opus-5", prompt: ".sandcastle/review.md" },
+    review: { model: "claude-opus-5", prompt: ".sandcastle/review.md" },
   });
   const root = repoWithProjectSection("x");
   writeFileSync(join(root, ".sandcastle/review.md"), "# Review\n\nour own rules\n\n<promise>REVIEW_DONE</promise>\n");
@@ -177,7 +177,7 @@ test("the review prompt is written next to the implementation one", () => {
   const withReview = normalizeConfig({
     project: "demo",
     keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
-    review: { profile: "osobni", model: "claude-opus-5" },
+    review: { model: "claude-opus-5" },
   });
   const root = repoWithProjectSection("x");
   assert.equal(writeReviewPrompt(withReview, root), join(root, ".sandcastle/prompt.review.generated.md"));

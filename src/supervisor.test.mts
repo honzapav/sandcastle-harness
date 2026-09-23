@@ -691,37 +691,32 @@ const reviewConfig = (root: string, when: "run" | "issue", events: string) =>
     keychain: { githubToken: "test.github", claudeTokens: { tempo: "s.tempo", osobni: "s.osobni" } },
     maxIterations: 2,
     maxRuns: 1,
-    review: { profile: "osobni", model: "claude-opus-5", when },
+    review: { model: "claude-opus-5", when },
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
   });
 
-test("the review phase runs on its own token and model after the run", async () => {
+test("the review phase runs as its own session on the start token, with its own model, after the run", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
-  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
   const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
-  try {
-    await assert.rejects(
-      runSupervisor(config, root, {
-        ...baseDeps,
-        runAgent: async (options) => {
-          seen.push(options);
-          return options.promptFile?.includes("review") ? { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] } : okResult();
-        },
-      }),
-      (e: unknown) => e instanceof ExitError && e.code === 0,
-    );
-  } finally {
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
-  }
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen.push(options);
+        return options.promptFile?.includes("review") ? { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] } : okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
   assert.equal(seen.length, 2);
   const review = seen[1];
   assert.match(review.promptFile ?? "", /prompt\.review\.generated\.md$/);
   assert.equal(review.completionSignal, REVIEW_DONE_SIGNAL);
   assert.equal(review.maxIterations, 1);
   const env = (review.sandbox as unknown as { env: Record<string, string> }).env;
-  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, "review-token");
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, process.env.CLAUDE_CODE_OAUTH_TOKEN);
   const lines = eventLines(events);
   assert.ok(lines.some((l) => l.startsWith("review-started|")));
   assert.ok(lines.some((l) => l.startsWith("review-finished|Iteration 1/1 phase=review")));
@@ -733,65 +728,55 @@ test("a failed review is a missing opinion, not a failed run", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
-  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
-  try {
-    await assert.rejects(
-      runSupervisor(config, root, {
-        ...baseDeps,
-        runAgent: async (options) => {
-          if (options.promptFile?.includes("review")) throw new Error("reviewer ran out of turns");
-          return okResult();
-        },
-      }),
-      (e: unknown) => e instanceof ExitError && e.code === 0,
-    );
-  } finally {
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
-  }
-  const lines = eventLines(events);
-  assert.ok(lines.some((l) => l.startsWith("review-failed|Review failed: reviewer ran out of turns")));
-  assert.ok(lines.some((l) => l.startsWith("complete|")));
-});
-
-test("without the review token the loop implements and says why it did not review", async () => {
-  const root = makeRepoRoot();
-  const events = join(root, "events.txt");
-  const config = reviewConfig(root, "run", events);
-  delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
-  let calls = 0;
   await assert.rejects(
     runSupervisor(config, root, {
       ...baseDeps,
-      runAgent: async () => {
-        calls++;
+      runAgent: async (options) => {
+        if (options.promptFile?.includes("review")) throw new Error("reviewer ran out of turns");
         return okResult();
       },
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
-  assert.equal(calls, 1);
-  assert.ok(!eventLines(events).some((l) => l.startsWith("review-started|")));
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("review-failed|Review failed: reviewer ran out of turns")));
+  assert.ok(lines.some((l) => l.startsWith("complete|")));
+});
+
+test("the review runs on the profile the loop was started with", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  process.env.SANDCASTLE_PROFILE = "tempo";
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) =>
+          options.promptFile?.includes("review") ? { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] } : okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_PROFILE;
+  }
+  assert.ok(eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("profile=tempo")));
 });
 
 test("review.when=issue reviews after every issue", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "issue", events);
-  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
-  try {
-    await assert.rejects(
-      runSupervisor(config, root, {
-        ...baseDeps,
-        runAgent: async (options) => {
-          if (options.promptFile?.includes("review")) return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
-          return issueDoneResult();
-        },
-      }),
-      (e: unknown) => e instanceof ExitError && e.code === 1,
-    );
-  } finally {
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
-  }
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        if (options.promptFile?.includes("review")) return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+        return issueDoneResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
   // Two issues in the run (maxIterations), a review after each of them.
   assert.equal(eventLines(events).filter((l) => l.startsWith("review-started|")).length, 2);
 });
@@ -800,7 +785,6 @@ test("--review-only reviews the batch and exits without implementing", async () 
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
-  process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW = "review-token";
   process.env.SANDCASTLE_REVIEW_ONLY = "1";
   const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
   try {
@@ -815,7 +799,6 @@ test("--review-only reviews the batch and exits without implementing", async () 
       (e: unknown) => e instanceof ExitError && e.code === 0,
     );
   } finally {
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN_REVIEW;
     delete process.env.SANDCASTLE_REVIEW_ONLY;
   }
   assert.equal(seen.length, 1);

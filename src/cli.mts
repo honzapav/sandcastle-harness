@@ -10,7 +10,6 @@ import {
   ConfigError,
   LOOP_LOG_PATH,
   REVIEW_ONLY_ENV,
-  REVIEW_TOKEN_ENV,
   loadConfig,
   resolveClaudeTokenService,
   type HarnessConfig,
@@ -88,7 +87,6 @@ function checkEnvFile(): void {
 function checkKeychain(config: HarnessConfig, claudeService: string): void {
   const services = [claudeService, config.keychain.githubToken];
   if (config.telemetry) services.push(config.telemetry.headerKeychainService);
-  if (config.review) services.push(resolveClaudeTokenService(config, config.review.profile));
   services.push(...Object.values(config.keychain.sandboxSecrets));
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
@@ -237,17 +235,12 @@ function loopCommand(config: HarnessConfig, claudeService: string, profile?: str
   const telemetry = config.telemetry
     ? [`export ${HEADER_ENV}="$(security find-generic-password -s '${config.telemetry.headerKeychainService}' -w)"`]
     : [];
-  // The review phase runs on another account: a second token, read the same way.
-  const review = config.review
-    ? [`export ${REVIEW_TOKEN_ENV}="$(security find-generic-password -s '${resolveClaudeTokenService(config, config.review.profile)}' -w)"`]
-    : [];
   return [
     `export PATH='${path}'`,
     `export ${PROFILE_ENV}='${profile ?? "default"}'`,
     `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${claudeService}' -w)"`,
     `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
     ...telemetry,
-    ...review,
     // Further secrets a repo declares: read the same way, one line each.
     ...secretExportLines(config.keychain.sandboxSecrets),
     ...(reviewOnly ? [`export ${REVIEW_ONLY_ENV}=1`] : []),
@@ -363,7 +356,7 @@ async function main(): Promise<void> {
       );
       console.log(
         config.review
-          ? `Review phase: on, ${config.review.model} on profile ${config.review.profile}, after every ${config.review.when}.`
+          ? `Review phase: on, ${config.review.model} on the start profile (${profile ?? "default"}), after every ${config.review.when}.`
           : "Review phase: off (no 'review' in the config).",
       );
       console.log(

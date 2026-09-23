@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- The review phase runs on the profile `start` was given, as its own
+  session without the implementation phase's context. `review.profile` is
+  gone: a config that still has it is refused with a message naming the
+  field (delete it from `.sandcastle/config.json`). The launcher no longer
+  reads a second Claude token, and `check` shows the review on the start
+  profile.
+
 ## 0.6.0
 
 - Optional `keychain.sandboxSecrets` (`{ "ENV_NAME": "<keychain service>" }`):
