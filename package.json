@@ -1,6 +1,6 @@
 {
   "name": "@honzapav/sandcastle-harness",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Config-driven RALPH loop on top of @ai-hero/sandcastle: launcher, supervisor, prompt core. One copy for every repo, per-repo behaviour in .sandcastle/config.json.",

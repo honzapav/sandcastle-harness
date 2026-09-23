@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - The review phase runs on the profile `start` was given, as its own
   session without the implementation phase's context. `review.profile` is
