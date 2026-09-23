@@ -495,9 +495,7 @@ a plain `npm install` keeps the old commit sha in `package-lock.json` and
 against `git rev-parse <tag>` here. On the loop machine a plain `start` (or
 `check`) is enough: it fast-forwards the clone, notices that the pulled pin
 and the installed version differ, runs `npm ci` in `.sandcastle` itself and
-restarts from the fresh install (`check` prints the harness version). Do not
-run `npm install` there: it can rewrite the lockfile's `resolved` URL
-(`git+https` to `git+ssh`), and `start` then refuses the dirty tree. An
+restarts from the fresh install (`check` prints the harness version). An
 install older than 0.9.0 pulls after this check, so the first upgrade from
 it needs `(cd .sandcastle && npm ci)` before `start`. When the
 lockfile was not regenerated, `npm ci` installs the old commit again and
