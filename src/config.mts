@@ -107,12 +107,11 @@ export interface HarnessConfig {
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
   requireMain: boolean;
   /**
-   * Second phase: a review run on another account and model. Unset: the loop
-   * implements only, as before.
+   * Second phase: a review run as its own session, without the implementation
+   * phase's context, on the account the loop was started with. Unset: the
+   * loop implements only, as before.
    */
   review?: {
-    /** Key of `keychain.claudeTokens` whose token the review runs on. */
-    profile: string;
     /** Claude model for the review (an Opus reading a Sonnet's work, typically). */
     model: string;
     /** Repo-relative review prompt replacing the packaged `prompt/review.md`. */
@@ -134,8 +133,6 @@ export const CONFIG_PATH = ".sandcastle/config.json";
 export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
 export const GENERATED_REVIEW_PROMPT_PATH = ".sandcastle/prompt.review.generated.md";
 export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
-/** Environment variable the launcher puts the review profile's Claude token in. */
-export const REVIEW_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN_REVIEW";
 /** Set by `start --review-only`: skip the implementation phase. */
 export const REVIEW_ONLY_ENV = "SANDCASTLE_REVIEW_ONLY";
 /** Claude Code config dir for `sandbox: host`: the agent must not see the machine's own profile. */
@@ -208,7 +205,7 @@ export const KNOWN_KEYS = {
   labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent"],
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
-  review: ["profile", "model", "prompt", "when"],
+  review: ["model", "prompt", "when"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
 } as const;
 
@@ -317,19 +314,20 @@ function secretLooking(key: string, where: string): void {
   }
 }
 
-function review(value: unknown, claudeTokens: Record<string, string>): HarnessConfig["review"] {
+function review(value: unknown): HarnessConfig["review"] {
   if (value === undefined) return undefined;
-  if (!isRecord(value)) throw new ConfigError("review must be an object with profile and model");
-  rejectUnknownKeys(value, KNOWN_KEYS.review, "review");
-  const profile = nonEmptyString(value.profile, "review.profile");
-  if (claudeTokens[profile] === undefined) {
-    const known = Object.keys(claudeTokens).sort().join(", ") || "none";
-    throw new ConfigError(`review.profile '${profile}' is not a key of keychain.claudeTokens (configured: ${known})`);
+  if (!isRecord(value)) throw new ConfigError("review must be an object with a model");
+  if (value.profile !== undefined) {
+    throw new ConfigError(
+      "review.profile is gone (0.7.0): the review runs on the account the loop was started with. Delete review.profile from " +
+        CONFIG_PATH +
+        ".",
+    );
   }
+  rejectUnknownKeys(value, KNOWN_KEYS.review, "review");
   const when = value.when === undefined ? "run" : value.when;
   if (when !== "run" && when !== "issue") throw new ConfigError('review.when must be "run" or "issue"');
   return {
-    profile,
     model: nonEmptyString(value.model, "review.model"),
     ...(value.prompt === undefined ? {} : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
     when,
@@ -455,7 +453,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     instructionsFile: nonEmptyString(raw.instructionsFile, "instructionsFile", DEFAULTS.instructionsFile),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
-    review: review(raw.review, keychain.claudeTokens),
+    review: review(raw.review),
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
   };

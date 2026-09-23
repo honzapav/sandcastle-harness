@@ -185,7 +185,7 @@ test("rejects unknown keys instead of ignoring them", () => {
   assert.throws(() => normalizeConfig({ ...minimal, promptVars: { lessons: "x" } }), /unknown promptVars key: promptVars.lessons/);
   assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: 1, output: 2, cached: 0.1 } } }), /unknown pricing.m key: pricing.m.cached/);
   assert.throws(
-    () => normalizeConfig({ ...withProfiles, review: { profile: "tempo", model: "m", after: "run" } }),
+    () => normalizeConfig({ ...withProfiles, review: { model: "m", after: "run" } }),
     /unknown review key: review.after/,
   );
   assert.throws(
@@ -219,4 +219,12 @@ test("sandboxSecrets names are environment variable names with non-empty service
   assert.throws(() => withSecrets(["TURSO_TOKEN"]), ConfigError);
   assert.throws(() => withSecrets({ GH_TOKEN: "s" }), /set by the harness itself/);
   assert.throws(() => withSecrets({ CLAUDE_CODE_OAUTH_TOKEN: "s" }), /set by the harness itself/);
+});
+
+test("review.profile is refused by name: the review runs on the start profile", () => {
+  assert.throws(
+    () => normalizeConfig({ ...withProfiles, review: { profile: "osobni", model: "m" } }),
+    /review\.profile is gone \(0\.7\.0\): the review runs on the account the loop was started with/,
+  );
+  assert.deepEqual(normalizeConfig({ ...withProfiles, review: { model: "m" } }).review, { model: "m", when: "run" });
 });

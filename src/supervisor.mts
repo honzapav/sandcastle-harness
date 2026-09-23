@@ -7,7 +7,7 @@ import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
-import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, REVIEW_TOKEN_ENV, applyEnvOverrides, type HarnessConfig } from "./config.mts";
+import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, applyEnvOverrides, type HarnessConfig } from "./config.mts";
 import { closedIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
@@ -154,14 +154,10 @@ export async function runSupervisor(
   }
 
   const promptFile = writePrompt(config, repoRoot);
-  // The review phase reads the batch on another account and another model, so
-  // limits are split and the review is a second model's reading. Its token
-  // comes from the launcher like the others.
+  // The review phase reads the batch as its own session, without the
+  // implementation phase's context, on the same account: the loop's limits
+  // are the account's limits, whichever phase spends them.
   const reviewPromptFile = config.review ? writeReviewPrompt(config, repoRoot) : undefined;
-  const reviewToken = process.env[REVIEW_TOKEN_ENV];
-  if (config.review && !reviewToken) {
-    log(`review is configured but ${REVIEW_TOKEN_ENV} is empty; the loop implements without reviewing. Check the Keychain entry for profile '${config.review.profile}'.`);
-  }
   const reviewOnly = process.env[REVIEW_ONLY_ENV] === "1";
 
   // The tokens travel as agent environment, never via files. Docker: container
@@ -262,8 +258,8 @@ export async function runSupervisor(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
   ): Promise<void> {
-    if (!config.review || !reviewPromptFile || !reviewToken) return;
-    const startMessage = `Review phase starting (model=${config.review.model}, profile=${config.review.profile}, branch=${branch}).`;
+    if (!config.review || !reviewPromptFile) return;
+    const startMessage = `Review phase starting (model=${config.review.model}, profile=${profile}, branch=${branch}).`;
     log(startMessage);
     await notify("review-started", startMessage);
     const startedAt = Date.now();
@@ -271,12 +267,12 @@ export async function runSupervisor(
       const result = await runAgent({
         name: `review-${runNumber}`,
         sandbox: makeSandbox({
-          CLAUDE_CODE_OAUTH_TOKEN: reviewToken,
+          CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
           ...telemetryEnv(config.telemetry, {
             project: config.project,
             run: runNumber,
             iteration: 1,
-            profile: config.review.profile,
+            profile,
             phase: "review",
             header: otlpHeader,
           }),
@@ -315,7 +311,7 @@ export async function runSupervisor(
       exit(1);
     }
     await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
-    exit(reviewToken ? 0 : 1);
+    exit(0);
   }
 
   let otherFailures = 0;
