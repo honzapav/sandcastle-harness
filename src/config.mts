@@ -112,6 +112,11 @@ export interface HarnessConfig {
    * loop implements only, as before.
    */
   review?: {
+    /**
+     * Model the review falls back to, on the same account, when the review
+     * model hits a usage limit. Unset: a limit ends the review.
+     */
+    fallbackModel?: string;
     /** Claude model for the review (an Opus reading a Sonnet's work, typically). */
     model: string;
     /** Repo-relative review prompt replacing the packaged `prompt/review.md`. */
@@ -205,7 +210,7 @@ export const KNOWN_KEYS = {
   labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent"],
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
-  review: ["model", "prompt", "when"],
+  review: ["model", "fallbackModel", "prompt", "when"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
 } as const;
 
@@ -329,6 +334,7 @@ function review(value: unknown): HarnessConfig["review"] {
   if (when !== "run" && when !== "issue") throw new ConfigError('review.when must be "run" or "issue"');
   return {
     model: nonEmptyString(value.model, "review.model"),
+    ...(value.fallbackModel === undefined ? {} : { fallbackModel: nonEmptyString(value.fallbackModel, "review.fallbackModel") }),
     ...(value.prompt === undefined ? {} : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
     when,
   };

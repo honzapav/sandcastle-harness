@@ -253,17 +253,22 @@ export async function runSupervisor(
   }
 
   // The reviewer never edits code, so a failed review is a missing opinion,
-  // not a failed batch: it is logged and the loop goes on.
+  // not a failed batch: it is logged and the loop goes on. A usage limit on
+  // the review model hands the review to review.fallbackModel on the same
+  // account, once.
   async function runReviewPhase(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
   ): Promise<void> {
     if (!config.review || !reviewPromptFile) return;
-    const startMessage = `Review phase starting (model=${config.review.model}, profile=${profile}, branch=${branch}).`;
+    const review = config.review;
+    const promptFile = reviewPromptFile;
+    const startMessage = `Review phase starting (model=${review.model}, profile=${profile}, branch=${branch}).`;
     log(startMessage);
     await notify("review-started", startMessage);
-    const startedAt = Date.now();
-    try {
+
+    async function reviewOn(model: string): Promise<void> {
+      const startedAt = Date.now();
       const result = await runAgent({
         name: `review-${runNumber}`,
         sandbox: makeSandbox({
@@ -277,8 +282,8 @@ export async function runSupervisor(
             header: otlpHeader,
           }),
         }),
-        agent: claudeCode(config.review.model),
-        promptFile: reviewPromptFile,
+        agent: claudeCode(model),
+        promptFile,
         maxIterations: 1,
         idleTimeoutSeconds: config.idleTimeoutSeconds,
         completionSignal: REVIEW_DONE_SIGNAL,
@@ -294,10 +299,23 @@ export async function runSupervisor(
         phase: "review",
         durationMs: reviewMs,
         usage,
-        costUsd: costOf(usage, resolveModelPrice(config.review.model, config.pricing)),
+        costUsd: costOf(usage, resolveModelPrice(model, config.pricing)),
       });
-      log(line);
+      log(`${line} model=${model}`);
       await notify("review-finished", line);
+    }
+
+    try {
+      try {
+        await reviewOn(review.model);
+      } catch (e) {
+        const message = (e as Error).message;
+        if (!review.fallbackModel || !isLimitError(message)) throw e;
+        const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
+        log(fallbackMessage);
+        await notify("review-started", fallbackMessage);
+        await reviewOn(review.fallbackModel);
+      }
     } catch (e) {
       const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
       log(message);

@@ -112,7 +112,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `instructionsFile` | `CLAUDE.md` | The repo's agent instruction file. `CLAUDE.md` is injected by Claude Code, so the prompt says not to read it again; any other name (`AGENTS.md`) the prompt tells the agent to read once at the start of the iteration |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
-| `review` | unset | Second phase, its own session on the start profile's account: `model`, optional `prompt`, `when` (`run` default, or `issue`) — see Review phase |
+| `review` | unset | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`) — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
@@ -243,7 +243,8 @@ with none of the implementation's context, on the model the block names.
 
 ```json
 "review": {
-  "model": "claude-opus-5",
+  "model": "claude-fable-5-1",
+  "fallbackModel": "opus",
   "when": "run"
 }
 ```
@@ -253,6 +254,12 @@ account it was started with: `start tempo` implements and reviews on the
 Tempo token. `when` decides when the review runs: `run` (default) after a
 run's implementation phase ends, `issue` after every finished issue. A
 `review.profile` left over from 0.6 is refused by name, not ignored.
+
+`fallbackModel` covers a model with its own usage limit: when the review on
+`model` fails on a usage limit, the same review runs once more on
+`fallbackModel`, same account, and the log and `review-started` notification
+say so. Any other failure ends the review as before. Without it a limit ends
+the review.
 
 The reviewer works from `prompt/review.md` (a repo can replace it with
 `review.prompt`) with the same project section the implementation phase gets.
