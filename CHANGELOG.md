@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 - Optional `review.fallbackModel`: when the review model fails on a usage
   limit, the review runs once more on the fallback model on the same
