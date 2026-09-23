@@ -14,7 +14,7 @@ import {
   resolveClaudeTokenService,
   type HarnessConfig,
 } from "./config.mts";
-import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseImageCreated } from "./host.mts";
+import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseClaudeCodeVersion, parseImageCreated } from "./host.mts";
 import { INSTALLED_LAUNCHER, INSTALLED_PACKAGE_JSON, SANDCASTLE_DIR, SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
 import { resolveModelPrice } from "./pricing.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
@@ -188,9 +188,29 @@ function checkDocker(config: HarnessConfig): void {
   if (!existsSync(DOCKERFILE_PATH)) {
     throw new StartError(`${DOCKERFILE_PATH} not found; copy templates/Dockerfile from the harness package.`);
   }
-  const reason = imageBuildReason({ imageCreated: imageCreated(config.image), dockerfileModified: statSync(DOCKERFILE_PATH).mtime });
+  const created = imageCreated(config.image);
+  const imageClaudeCode = created === null ? null : claudeCodeInImage(config.image);
+  const latestClaudeCode = created === null ? null : latestPublishedClaudeCode();
+  const reason = imageBuildReason({ imageCreated: created, dockerfileModified: statSync(DOCKERFILE_PATH).mtime, imageClaudeCode, latestClaudeCode });
   if (reason === "missing") buildImage(config, `Docker image ${config.image} is missing`);
   else if (reason === "dockerfile-newer") buildImage(config, `${DOCKERFILE_PATH} is newer than image ${config.image}`);
+  else if (reason === "claude-code-outdated") {
+    buildImage(config, `Image ${config.image} has Claude Code ${imageClaudeCode}, the latest is ${latestClaudeCode}`, true);
+  }
+}
+
+// A newer model can need a newer Claude Code than the image was built with
+// (the CLI refuses it with a 400), and the cached install layer never picks
+// up a new release on its own. Both lookups are best effort: when either
+// fails, the image stays as it is.
+function claudeCodeInImage(image: string): string | null {
+  const result = spawnSync("docker", ["run", "--rm", "--entrypoint", "claude", image, "--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  return result.status === 0 ? parseClaudeCodeVersion(result.stdout ?? "") : null;
+}
+
+function latestPublishedClaudeCode(): string | null {
+  const result = spawnSync("npm", ["view", "@anthropic-ai/claude-code", "version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  return result.status === 0 ? parseClaudeCodeVersion(result.stdout ?? "") : null;
 }
 
 function imageCreated(image: string): Date | null {
@@ -204,7 +224,7 @@ function imageCreated(image: string): Date | null {
 // A clean clone has no image and a Dockerfile change leaves a stale one;
 // building it is a step nobody should have to remember, so the launcher does
 // it with its own PATH and without the credential helper (see dockerBuildEnv).
-function buildImage(config: HarnessConfig, reason: string): void {
+function buildImage(config: HarnessConfig, reason: string, noCache = false): void {
   console.log(`${reason}; building it from ${DOCKERFILE_PATH}. This takes minutes.`);
   const args = dockerBuildArgs({
     image: config.image,
@@ -212,6 +232,7 @@ function buildImage(config: HarnessConfig, reason: string): void {
     context: DOCKER_CONTEXT_PATH,
     uid: process.getuid?.(),
     gid: process.getgid?.(),
+    noCache,
   });
   const built = spawnSync("docker", args, { stdio: "inherit", env: dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost()) });
   if (built.status !== 0) {

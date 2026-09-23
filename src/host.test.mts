@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { captureCommand, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseImageCreated, tailLines } from "./host.mts";
+import { captureCommand, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseClaudeCodeVersion, parseImageCreated, tailLines } from "./host.mts";
 
 test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
   assert.deepEqual(
@@ -91,4 +91,25 @@ test("parses docker's creation timestamp with nanoseconds", () => {
   assert.equal(parseImageCreated("2026-09-03T18:39:12Z")?.toISOString(), "2026-09-03T18:39:12.000Z");
   assert.equal(parseImageCreated(""), null);
   assert.equal(parseImageCreated("Error: No such image"), null);
+});
+
+test("an image with an older Claude Code than the latest is rebuilt; equal, newer or unknown versions are not", () => {
+  const at = (iso: string) => new Date(iso);
+  const base = { imageCreated: at("2026-09-02T10:00:00Z"), dockerfileModified: at("2026-09-01T08:00:00Z") };
+  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: "2.1.281" }), "claude-code-outdated");
+  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.99", latestClaudeCode: "2.1.100" }), "claude-code-outdated");
+  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.281", latestClaudeCode: "2.1.281" }), null);
+  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.2.0", latestClaudeCode: "2.1.281" }), null);
+  assert.equal(imageBuildReason({ ...base, imageClaudeCode: null, latestClaudeCode: "2.1.281" }), null);
+  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: null }), null);
+});
+
+test("Claude Code versions parse from claude --version and npm view output", () => {
+  assert.equal(parseClaudeCodeVersion("2.1.281 (Claude Code)\n"), "2.1.281");
+  assert.equal(parseClaudeCodeVersion("2.1.281\n"), "2.1.281");
+  assert.equal(parseClaudeCodeVersion("command not found"), null);
+});
+
+test("a rebuild for an outdated Claude Code skips the layer cache", () => {
+  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: ".", noCache: true }), ["build", "-t", "img", "--no-cache", "-f", resolve("D"), resolve(".")]);
 });
