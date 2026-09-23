@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 - `start` and `check` fast-forward the clone before comparing the pinned
   harness with the installed one, so a pin bump that arrives with the pull
