@@ -373,10 +373,12 @@ once the harness is installed.
 before. The profile is a Keychain lookup only -- one loop per project either
 way, so switching accounts means `stop` and `start <other>`.
 
-`start` first reinstalls the harness when `.sandcastle/package.json` pins a
-tag other than the version running (see Upgrade), then runs the preflight
-(tools, Keychain entries, working tree on `mainBranch` and equal to origin,
-Docker daemon, the image (built when it is missing or older than
+`start` first brings the clone to origin (working tree on `mainBranch`,
+clean, fast-forwarded), then reinstalls the harness when the pulled
+`.sandcastle/package.json` pins a tag other than the version running (see
+Upgrade) and restarts from the fresh install; when the pull brought commits
+but no new pin, it restarts too, so the pulled `config.json` applies. Then
+the preflight (tools, Keychain entries, Docker daemon, the image (built when it is missing or older than
 `.sandcastle/Dockerfile`), `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
@@ -490,10 +492,14 @@ bump the tag in `.sandcastle/package.json`, regenerate the lockfile
 a plain `npm install` keeps the old commit sha in `package-lock.json` and
 `npm ci` on the loop machine then installs the old version) and commit
 `package.json` + `package-lock.json`. Check the resolved sha in the lockfile
-against `git rev-parse <tag>` here. On the loop machine `git pull
---ff-only`; the next `start` (or `check`) notices that the pin and the
-installed version differ, runs `npm ci` in `.sandcastle` itself and restarts
-from the fresh install (`check` prints the harness version). When the
+against `git rev-parse <tag>` here. On the loop machine a plain `start` (or
+`check`) is enough: it fast-forwards the clone, notices that the pulled pin
+and the installed version differ, runs `npm ci` in `.sandcastle` itself and
+restarts from the fresh install (`check` prints the harness version). Do not
+run `npm install` there: it can rewrite the lockfile's `resolved` URL
+(`git+https` to `git+ssh`), and `start` then refuses the dirty tree. An
+install older than 0.9.0 pulls after this check, so the first upgrade from
+it needs `(cd .sandcastle && npm ci)` before `start`. When the
 lockfile was not regenerated, `npm ci` installs the old commit again and
 `start` refuses with the regenerate command. A harness checkout run directly
 against a repo is not governed by that repo's pin. The image needs a

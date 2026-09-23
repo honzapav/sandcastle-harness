@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `start` and `check` fast-forward the clone before comparing the pinned
+  harness with the installed one, so a pin bump that arrives with the pull
+  is installed (`npm ci`) in the same `start`. When the pull brought commits
+  but no new pin, the launcher restarts itself so the pulled `config.json`
+  applies. A pin bump no longer needs a manual install on the loop machine.
+
 ## 0.8.0
 
 - Optional `review.fallbackModel`: when the review model fails on a usage

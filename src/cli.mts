@@ -105,15 +105,16 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
 // The agent branches off HEAD of this clone, so HEAD must be exactly
 // origin/<main>: on the main branch, clean, fast-forwarded. A clone that is
 // AHEAD (local commits) is refused, otherwise those commits would leak into
-// the agent's batch PR.
-function checkMainTree(config: HarnessConfig): void {
-  if (!config.requireMain) return;
+// the agent's batch PR. Returns whether the fast-forward moved HEAD.
+function checkMainTree(config: HarnessConfig): boolean {
+  if (!config.requireMain) return false;
   const main = config.mainBranch;
   const head = sh("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
   if (head !== main) throw new StartError(`Main working tree must have '${main}' checked out (is on ${head}).`);
   if (sh("git", ["status", "--porcelain", "--untracked-files=no"]) !== "") {
     throw new StartError("Main working tree has uncommitted changes to tracked files; commit, stash or discard them first.");
   }
+  const before = sh("git", ["rev-parse", "HEAD"]);
   spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit" });
   const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], { stdio: "inherit" });
   if (merge.status !== 0) throw new StartError(`Could not fast-forward ${main} to origin/${main}.`);
@@ -121,6 +122,7 @@ function checkMainTree(config: HarnessConfig): void {
     const ahead = sh("git", ["rev-list", "--count", `origin/${main}..HEAD`]);
     throw new StartError(`HEAD is ahead of origin/${main} (${ahead} local commits). Push or drop them first.`);
   }
+  return sh("git", ["rev-parse", "HEAD"]) !== before;
 }
 
 // Host mode: the agent's git push goes through the machine's git, so gh must
@@ -134,14 +136,19 @@ function checkHostGit(): void {
   }
 }
 
-// After a pin bump the launcher would run from the previous install until
-// someone reinstalls by hand. Compare the pin with the running version; when
-// they differ, reinstall and hand over to the fresh copy with the same
-// arguments. A lockfile that still resolves the old sha leaves the install
-// stale after `npm ci`; that needs the regenerate step from README/Upgrade.
-function syncHarnessInstall(): void {
+// Runs right after checkMainTree's fast-forward, so the pin it compares is
+// the one just pulled. When the pin and the running version differ, reinstall
+// and hand over to the fresh copy with the same arguments. When only the
+// checkout moved, hand over to the same launcher so config.json is read from
+// the pulled tree, not the one this process loaded before the pull. A
+// lockfile that still resolves the old sha leaves the install stale after
+// `npm ci`; that needs the regenerate step from README/Upgrade.
+function syncHarnessInstall(pulled: boolean): void {
   const state = harnessInstallState(process.cwd());
-  if (state === null || !installIsStale(state)) return;
+  if (state === null || !installIsStale(state)) {
+    if (pulled && !process.env[REEXEC_ENV]) handOver(BIN, "Pulled new commits");
+    return;
+  }
   const mismatch = `${SANDCASTLE_PACKAGE_PATH} pins harness v${state.pinned}, the installed harness is v${state.installed}`;
   const regenerate =
     `${mismatch} even after npm ci: the lockfile still resolves the old commit. Regenerate it:\n` +
@@ -152,8 +159,12 @@ function syncHarnessInstall(): void {
   if (install.status !== 0) throw new StartError(`npm ci in ${SANDCASTLE_DIR} failed (${install.status}); the harness stays at v${state.installed}.`);
   const now = harnessInstallState(process.cwd(), resolve(INSTALLED_PACKAGE_JSON));
   if (now === null || now.installed === state.installed) throw new StartError(regenerate);
-  console.log(`Harness v${now.installed} installed; restarting sandcastle-loop ${process.argv.slice(2).join(" ")} from it.`);
-  const rerun = spawnSync(INSTALLED_LAUNCHER, process.argv.slice(2), { stdio: "inherit", env: { ...process.env, [REEXEC_ENV]: "1" } });
+  handOver(INSTALLED_LAUNCHER, `Harness v${now.installed} installed`);
+}
+
+function handOver(launcher: string, reason: string): never {
+  console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
+  const rerun = spawnSync(launcher, process.argv.slice(2), { stdio: "inherit", env: { ...process.env, [REEXEC_ENV]: "1" } });
   process.exit(rerun.status ?? 1);
 }
 
@@ -254,12 +265,11 @@ function loopCommand(config: HarnessConfig, claudeService: string, profile?: str
 }
 
 function start(config: HarnessConfig, profile?: string, reviewOnly = false): void {
-  const claudeService = resolveClaudeTokenService(config, profile);
-  syncHarnessInstall();
   for (const tool of requiredTools(config)) requireTool(tool);
+  syncHarnessInstall(checkMainTree(config));
+  const claudeService = resolveClaudeTokenService(config, profile);
   checkEnvFile();
   checkKeychain(config, claudeService);
-  checkMainTree(config);
   checkSandbox(config);
   if (sessionAlive(config)) {
     throw new StartError(`Session ${socket(config)} is already running: sandcastle-loop watch`);
@@ -342,12 +352,11 @@ async function main(): Promise<void> {
       status(config);
       return;
     case "check": {
-      const claudeService = resolveClaudeTokenService(config, profile);
-      syncHarnessInstall();
       for (const tool of requiredTools(config)) requireTool(tool);
+      syncHarnessInstall(checkMainTree(config));
+      const claudeService = resolveClaudeTokenService(config, profile);
       checkEnvFile();
       checkKeychain(config, claudeService);
-      checkMainTree(config);
       checkSandbox(config);
       const overrides = Object.keys(config.pricing).length;
       const price = resolveModelPrice(config.model, config.pricing);
