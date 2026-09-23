@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Optional `review.fallbackModel`: when the review model fails on a usage
+  limit, the review runs once more on the fallback model on the same
+  account (for example Fable, falling back to Opus). Any other failure ends
+  the review as before. The review's usage line names the model it ran on.
+
 ## 0.7.0
 
 - The review phase runs on the profile `start` was given, as its own

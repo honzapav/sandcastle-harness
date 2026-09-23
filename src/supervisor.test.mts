@@ -685,13 +685,13 @@ test("an iteration that closed nothing labels nothing", async () => {
   assert.deepEqual(ghCalls, []);
 });
 
-const reviewConfig = (root: string, when: "run" | "issue", events: string) =>
+const reviewConfig = (root: string, when: "run" | "issue", events: string, fallbackModel?: string) =>
   normalizeConfig({
     project: "reviewproj",
     keychain: { githubToken: "test.github", claudeTokens: { tempo: "s.tempo", osobni: "s.osobni" } },
     maxIterations: 2,
     maxRuns: 1,
-    review: { model: "claude-opus-5", when },
+    review: { model: "claude-opus-5", when, ...(fallbackModel ? { fallbackModel } : {}) },
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
   });
 
@@ -761,6 +761,72 @@ test("the review runs on the profile the loop was started with", async () => {
     delete process.env.SANDCASTLE_PROFILE;
   }
   assert.ok(eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("profile=tempo")));
+});
+
+test("a usage limit on the review model hands the review to the fallback model", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, "opus");
+  const reviewModels: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        if (!options.promptFile?.includes("review")) return okResult();
+        const model = /--model '([^']+)'/.exec(options.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command)?.[1] ?? "";
+        reviewModels.push(model);
+        if (reviewModels.length === 1) throw new Error("You've hit your session limit · resets 11:30pm (UTC)");
+        return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(reviewModels.length, 2);
+  assert.equal(reviewModels[1], "opus");
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.includes("hit a usage limit; reviewing on opus instead")));
+  assert.ok(lines.some((l) => l.startsWith("review-finished|")));
+  assert.ok(!lines.some((l) => l.startsWith("review-failed|")));
+});
+
+test("a review failure that is not a limit does not fall back", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, "opus");
+  let reviews = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        if (!options.promptFile?.includes("review")) return okResult();
+        reviews++;
+        throw new Error("reviewer ran out of turns");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(reviews, 1);
+  assert.ok(eventLines(events).some((l) => l.startsWith("review-failed|Review failed: reviewer ran out of turns")));
+});
+
+test("without a fallback model a usage limit ends the review", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  let reviews = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        if (!options.promptFile?.includes("review")) return okResult();
+        reviews++;
+        throw new Error("usage limit reached");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(reviews, 1);
+  assert.ok(eventLines(events).some((l) => l.startsWith("review-failed|")));
 });
 
 test("review.when=issue reviews after every issue", async () => {
