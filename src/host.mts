@@ -21,11 +21,13 @@ export interface DockerBuildOptions {
   /** Owner of the worktree; the image's agent user must match it (sandcastle refuses a UID mismatch). */
   uid?: number;
   gid?: number;
+  /** Rebuild every layer; the cached `npm install -g @anthropic-ai/claude-code@latest` layer would keep the old version. */
+  noCache?: boolean;
 }
 
 /** `docker <args>` for building the sandbox image, same shape as sandcastle's build-image. */
-export function dockerBuildArgs({ image, dockerfile, context, uid, gid }: DockerBuildOptions): string[] {
-  const buildArgs: string[] = [];
+export function dockerBuildArgs({ image, dockerfile, context, uid, gid, noCache }: DockerBuildOptions): string[] {
+  const buildArgs: string[] = noCache ? ["--no-cache"] : [];
   if (uid !== undefined) buildArgs.push("--build-arg", `AGENT_UID=${uid}`);
   if (gid !== undefined) buildArgs.push("--build-arg", `AGENT_GID=${gid}`);
   return ["build", "-t", image, ...buildArgs, "-f", resolve(dockerfile), resolve(context)];
@@ -67,9 +69,13 @@ export interface ImageState {
   imageCreated: Date | null;
   /** mtime of `.sandcastle/Dockerfile`. */
   dockerfileModified: Date;
+  /** `claude --version` inside the image; null when it could not be read. */
+  imageClaudeCode?: string | null;
+  /** Latest published Claude Code (`npm view`); null when npm could not say (offline). */
+  latestClaudeCode?: string | null;
 }
 
-export type ImageBuildReason = "missing" | "dockerfile-newer" | null;
+export type ImageBuildReason = "missing" | "dockerfile-newer" | "claude-code-outdated" | null;
 
 /**
  * Whether the image has to be (re)built before a start: it is missing, or
@@ -80,7 +86,23 @@ export type ImageBuildReason = "missing" | "dockerfile-newer" | null;
 export function imageBuildReason(state: ImageState): ImageBuildReason {
   if (state.imageCreated === null) return "missing";
   if (state.dockerfileModified.getTime() > state.imageCreated.getTime()) return "dockerfile-newer";
+  if (state.imageClaudeCode && state.latestClaudeCode && compareVersions(state.imageClaudeCode, state.latestClaudeCode) < 0) {
+    return "claude-code-outdated";
+  }
   return null;
+}
+
+/** First `x.y.z` in a `claude --version` or `npm view` line, such as `2.1.281 (Claude Code)`. */
+export function parseClaudeCodeVersion(output: string): string | null {
+  const m = output.match(/\d+\.\d+\.\d+/);
+  return m ? m[0] : null;
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  return 0;
 }
 
 /** Parses the `{{.Created}}` output of `docker image inspect` (RFC 3339, sometimes with nanoseconds). */

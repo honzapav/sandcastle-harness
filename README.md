@@ -379,7 +379,8 @@ clean, fast-forwarded), then reinstalls the harness when the pulled
 Upgrade) and restarts from the fresh install; when the pull brought commits
 but no new pin, it restarts too, so the pulled `config.json` applies. Then
 the preflight (tools, Keychain entries, Docker daemon, the image (built when it is missing or older than
-`.sandcastle/Dockerfile`), `hostPreStart`),
+`.sandcastle/Dockerfile`, and rebuilt without the layer cache when its Claude
+Code is older than the latest published one), `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
 `.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`

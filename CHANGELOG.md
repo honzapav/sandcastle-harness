@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1
+
+- `start` and `check` rebuild the Docker image without the layer cache when
+  the Claude Code inside it is older than the latest published version. A
+  newer model can need a newer Claude Code (the CLI refuses it with a 400),
+  and the cached install layer never picked up a new release on its own.
+  When either version cannot be read (offline), the image stays as it is.
+
 ## 0.9.0
 
 - `start` and `check` fast-forward the clone before comparing the pinned
