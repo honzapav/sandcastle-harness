@@ -17,7 +17,7 @@ OTLP export the loop sends with `telemetry` on (README -> Telemetry).
 | `agent-blocked` label + a comment naming the iterations | the supervisor | config `labels.blocked` |
 | `Regression of #<PR>` / `Scope cut of #<PR>` as the first line of a follow-up issue | the agent, and humans filing bugs | `prompt/core.md`, README |
 | `run`, `iteration`, `project`, `profile` resource attributes | the supervisor | OTLP, per iteration |
-| tokens, duration, cost per iteration | the supervisor | `.sandcastle/logs/loop.log`, `issue-done` notification |
+| tokens, duration, cost, subagents per iteration | the supervisor | `.sandcastle/logs/loop.log`, `issue-done` notification |
 
 The three labels have to exist in each repo before the loop runs there:
 
@@ -107,6 +107,16 @@ with many Bash calls needs the count of `api_request` events per session as a
 proxy for iteration length instead. The prompt asks for one gate run per
 issue; a session with many is a context budget problem (README -> Context
 budget).
+
+### Subagent use
+
+`subagents=N` on each iteration line of `loop.log` is how many subagents the
+iteration spawned. With telemetry on, the same calls reach the events export
+as `tool_result` events whose tool is `Agent`:
+
+```promql
+sum by (session_id) (increase(claude_code_tool_result_total{project="<project>",tool="Agent"}[7d]))
+```
 
 ## Dashboards
 

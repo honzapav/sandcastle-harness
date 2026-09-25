@@ -61,6 +61,8 @@ export interface IterationReport {
   durationMs?: number;
   usage: TokenUsage;
   costUsd?: number;
+  /** Subagents the iteration spawned; undefined when its session was not captured. */
+  subagents?: number;
 }
 
 export function formatIterationLine(report: IterationReport): string {
@@ -71,6 +73,7 @@ export function formatIterationLine(report: IterationReport): string {
     `duration=${formatDuration(report.durationMs)}`,
     formatUsage(report.usage),
     formatCost(report.costUsd),
+    `subagents=${report.subagents ?? "-"}`,
   ].join(" ");
 }
 
@@ -121,6 +124,30 @@ export function issueNumberIn(text: string): number | undefined {
     if (found !== undefined) return found;
   }
   return undefined;
+}
+
+/**
+ * Subagents spawned in a captured session: its `Agent` tool calls (`Task` in
+ * older Claude Code). The subagents' own transcripts live in a separate
+ * directory, so every call counted here is the main agent's.
+ */
+export function subagentCountIn(jsonl: string): number {
+  const ids = new Set<string>();
+  for (const line of jsonl.split("\n")) {
+    if (!line.includes('"tool_use"')) continue;
+    let entry: { message?: { content?: unknown } };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const content = entry.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content as { type?: string; id?: string; name?: string }[]) {
+      if (block.type === "tool_use" && (block.name === "Agent" || block.name === "Task")) ids.add(block.id ?? String(ids.size));
+    }
+  }
+  return ids.size;
 }
 
 /** Session JSONL from the host store; a missing or unreadable file is not worth failing a run over. */

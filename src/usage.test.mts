@@ -11,6 +11,7 @@ import {
   parseLoopTotals,
   readSessionText,
   sessionDurationMs,
+  subagentCountIn,
 } from "./usage.mts";
 
 const usage: TokenUsage = {
@@ -28,17 +29,17 @@ test("durations read as time, unknown ones as a dash", () => {
   assert.equal(formatDuration(-1), "-");
 });
 
-test("the iteration line carries issue, duration, tokens and cost", () => {
-  const line = formatIterationLine({ iteration: 2, iterations: 10, issue: 14, durationMs: 1_112_000, usage, costUsd: 1.234 });
+test("the iteration line carries issue, duration, tokens, cost and subagents", () => {
+  const line = formatIterationLine({ iteration: 2, iterations: 10, issue: 14, durationMs: 1_112_000, usage, costUsd: 1.234, subagents: 3 });
   assert.equal(
     line,
-    "Iteration 2/10 phase=implement issue=#14 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23",
+    "Iteration 2/10 phase=implement issue=#14 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23 subagents=3",
   );
 });
 
 test("an unknown issue, duration and price degrade to placeholders", () => {
   const line = formatIterationLine({ iteration: 1, iterations: 1, usage: ZERO_USAGE });
-  assert.equal(line, "Iteration 1/1 phase=implement issue=- duration=- in=0 cacheWrite=0 cacheRead=0 out=0 total=0 cost=n/a");
+  assert.equal(line, "Iteration 1/1 phase=implement issue=- duration=- in=0 cacheWrite=0 cacheRead=0 out=0 total=0 cost=n/a subagents=-");
 });
 
 test("the run totals line keeps the iteration and commit counts it always had", () => {
@@ -83,6 +84,22 @@ test("the issue is the last one closed, else the last one a commit said it close
   assert.equal(issueNumberIn("nothing about issues here"), undefined);
 });
 
+test("subagents are counted from the session's Agent and Task tool calls", () => {
+  const call = (id: string, name: string) =>
+    JSON.stringify({ type: "assistant", isSidechain: false, message: { role: "assistant", content: [{ type: "tool_use", id, name, input: {} }] } });
+  const jsonl = [
+    '{"type":"user","message":{"role":"user","content":"go"}}',
+    call("toolu_1", "Agent"),
+    call("toolu_1", "Agent"),
+    call("toolu_2", "Task"),
+    call("toolu_3", "Bash"),
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"\\"name\\":\\"Agent\\""}]}}',
+    "not json",
+  ].join("\n");
+  assert.equal(subagentCountIn(jsonl), 2);
+  assert.equal(subagentCountIn(""), 0);
+});
+
 test("an unreadable session file is not an error", () => {
   assert.equal(readSessionText(undefined), undefined);
   assert.equal(readSessionText("/nonexistent/session.jsonl"), undefined);
@@ -94,7 +111,7 @@ test("status totals count only the iterations of the current loop", () => {
     "[loop 2026-09-18T08:00:00.000Z] Iteration 1/1 issue=#11 duration=1h00m00s in=1 cacheWrite=2 cacheRead=3 out=4 total=10 cost=$9.00",
     "[loop 2026-09-19T07:00:00.000Z] Run 1/24 starting (model=claude-sonnet-5, maxIterations=10, branch=b).",
     "[loop 2026-09-19T08:00:00.000Z] Iteration 1/2 issue=#14 duration=1h00m00s in=10 cacheWrite=20 cacheRead=30 out=40 total=100 cost=$1.50",
-    "[loop 2026-09-19T09:00:00.000Z] Iteration 2/2 issue=- duration=- in=1 cacheWrite=2 cacheRead=3 out=4 total=10 cost=$0.25",
+    "[loop 2026-09-19T09:00:00.000Z] Iteration 2/2 phase=implement issue=- duration=- in=1 cacheWrite=2 cacheRead=3 out=4 total=10 cost=$0.25 subagents=2",
     "[loop 2026-09-19T09:00:01.000Z] Run finished: 2 iterations, 3 commits, duration=2h00m00s in=11 cacheWrite=22 cacheRead=33 out=44 total=110 cost=$1.75",
   ].join("\n");
   assert.deepEqual(parseLoopTotals(log), {

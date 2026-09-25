@@ -27,6 +27,7 @@ import {
   issueNumberIn,
   readSessionText,
   sessionDurationMs,
+  subagentCountIn,
 } from "./usage.mts";
 
 // Supervisor: run() in a limit-survival loop. A Claude subscription usage
@@ -244,6 +245,7 @@ export async function runSupervisor(
         durationMs: (session === undefined ? undefined : sessionDurationMs(session)) ?? (only ? callMs : undefined),
         usage,
         costUsd: costOf(usage, price),
+        subagents: session === undefined ? undefined : subagentCountIn(session),
       });
       total = addUsage(total, usage);
       log(line);
@@ -293,6 +295,7 @@ export async function runSupervisor(
       });
       const reviewMs = Date.now() - startedAt;
       const usage = result.iterations.reduce((total, iteration) => addUsage(total, iteration.usage), ZERO_USAGE);
+      const sessions = result.iterations.map((iteration) => readSessionText(iteration.sessionFilePath));
       const line = formatIterationLine({
         iteration: 1,
         iterations: 1,
@@ -300,6 +303,9 @@ export async function runSupervisor(
         durationMs: reviewMs,
         usage,
         costUsd: costOf(usage, resolveModelPrice(model, config.pricing)),
+        subagents: sessions.some((session) => session === undefined)
+          ? undefined
+          : sessions.reduce((total, session) => total + subagentCountIn(session ?? ""), 0),
       });
       log(`${line} model=${model}`);
       await notify("review-finished", line);

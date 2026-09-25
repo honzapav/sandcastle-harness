@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.0
+
+- Every iteration line in `loop.log` (and the `issue-done` and
+  `review-finished` notifications) ends with `subagents=N`: the subagents the
+  iteration spawned, counted from the `Agent` tool calls in its captured
+  session, or `-` when the session was not captured. `status` reads older
+  lines without the field as before.
+- The worker prompt tells the agent to hand work that can run in parallel
+  or independently of its context to subagents, started together in one
+  message and never in the background. The gate run that decides the
+  commit, the commits, the PR and the issue close stay with the main agent.
+
 ## 0.9.1
 
 - `start` and `check` rebuild the Docker image without the layer cache when
