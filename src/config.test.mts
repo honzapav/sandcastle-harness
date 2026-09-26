@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ConfigError, applyEnvOverrides, batchBranch, normalizeConfig, resolveClaudeTokenService } from "./config.mts";
+import {
+  applyEnvOverrides,
+  batchBranch,
+  ConfigError,
+  normalizeConfig,
+  resolveClaudeTokenService,
+} from "./config.mts";
 
 const minimal = { project: "portuni", keychain: { githubToken: "sandcastle.portuni.github-pat" } };
 
@@ -9,7 +15,8 @@ test("fills defaults from a minimal config", () => {
   const c = normalizeConfig(minimal);
   assert.equal(c.image, "sandcastle:portuni");
   assert.equal(c.keychain.claudeToken, "sandcastle.claude-code.oauth-token");
-  assert.equal(c.model, "claude-sonnet-5");
+  assert.equal(c.model, "claude-opus-5-5");
+  assert.deepEqual(c.review, { model: "claude-fable-5-1", fallbackModel: "opus", when: "run" });
   assert.equal(c.maxIterations, 10);
   assert.equal(c.maxRuns, 24);
   assert.deepEqual(c.labels, {
@@ -52,7 +59,10 @@ test("keeps explicit values", () => {
 
 test("rejects missing or malformed fields", () => {
   assert.throws(() => normalizeConfig({}), ConfigError);
-  assert.throws(() => normalizeConfig({ project: "Bad Name", keychain: minimal.keychain }), /project must match/);
+  assert.throws(
+    () => normalizeConfig({ project: "Bad Name", keychain: minimal.keychain }),
+    /project must match/,
+  );
   assert.throws(() => normalizeConfig({ project: "x" }), /keychain/);
   assert.throws(() => normalizeConfig({ ...minimal, maxIterations: 0 }), /positive integer/);
   assert.throws(() => normalizeConfig({ ...minimal, sandboxSetup: ["", "ok"] }), /sandboxSetup/);
@@ -68,8 +78,14 @@ test("notify is optional and must be a non-empty string", () => {
 });
 
 test("refuses secrets in sandboxEnv", () => {
-  assert.throws(() => normalizeConfig({ ...minimal, sandboxEnv: { GH_TOKEN: "abc" } }), /looks like a secret/);
-  assert.throws(() => normalizeConfig({ ...minimal, sandboxEnv: { OPENAI_API_KEY: "abc" } }), /looks like a secret/);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, sandboxEnv: { GH_TOKEN: "abc" } }),
+    /looks like a secret/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, sandboxEnv: { OPENAI_API_KEY: "abc" } }),
+    /looks like a secret/,
+  );
 });
 
 test("environment overrides model and limits", () => {
@@ -89,16 +105,25 @@ test("maxHours is optional and must be a positive number", () => {
   assert.equal(normalizeConfig(minimal).maxHours, undefined);
   assert.equal(normalizeConfig({ ...minimal, maxHours: 8 }).maxHours, 8);
   assert.equal(normalizeConfig({ ...minimal, maxHours: 0.5 }).maxHours, 0.5);
-  assert.throws(() => normalizeConfig({ ...minimal, maxHours: 0 }), /maxHours must be a positive number/);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, maxHours: 0 }),
+    /maxHours must be a positive number/,
+  );
   assert.throws(() => normalizeConfig({ ...minimal, maxHours: "8" }), /maxHours/);
-  assert.throws(() => applyEnvOverrides(normalizeConfig(minimal), { SANDCASTLE_MAX_HOURS: "soon" }), /SANDCASTLE_MAX_HOURS/);
+  assert.throws(
+    () => applyEnvOverrides(normalizeConfig(minimal), { SANDCASTLE_MAX_HOURS: "soon" }),
+    /SANDCASTLE_MAX_HOURS/,
+  );
 });
 
 test("batch branch is dated unless pinned", () => {
   const c = normalizeConfig(minimal);
   const now = new Date(2026, 7, 30, 12);
   assert.equal(batchBranch(c, {}, now), "ralph/backlog-2026-08-30");
-  assert.equal(batchBranch(c, { SANDCASTLE_BRANCH: "ralph/backlog-2026-08-28" }, now), "ralph/backlog-2026-08-28");
+  assert.equal(
+    batchBranch(c, { SANDCASTLE_BRANCH: "ralph/backlog-2026-08-28" }, now),
+    "ralph/backlog-2026-08-28",
+  );
 });
 
 test("sandbox defaults to docker and accepts host", () => {
@@ -133,13 +158,23 @@ test("a profile selects its own Keychain service", () => {
 });
 
 test("no profile keeps the single-entry default", () => {
-  assert.equal(resolveClaudeTokenService(normalizeConfig(withProfiles)), "sandcastle.claude-code.oauth-token");
-  assert.equal(resolveClaudeTokenService(normalizeConfig(minimal)), "sandcastle.claude-code.oauth-token");
+  assert.equal(
+    resolveClaudeTokenService(normalizeConfig(withProfiles)),
+    "sandcastle.claude-code.oauth-token",
+  );
+  assert.equal(
+    resolveClaudeTokenService(normalizeConfig(minimal)),
+    "sandcastle.claude-code.oauth-token",
+  );
 });
 
 test("an unknown profile is refused, never silently defaulted", () => {
   const c = normalizeConfig(withProfiles);
-  assert.throws(() => resolveClaudeTokenService(c, "tepmo"), (e: unknown) => e instanceof ConfigError && /Configured: jrd, osobni, tempo/.test((e as Error).message));
+  assert.throws(
+    () => resolveClaudeTokenService(c, "tepmo"),
+    (e: unknown) =>
+      e instanceof ConfigError && /Configured: jrd, osobni, tempo/.test((e as Error).message),
+  );
 });
 
 test("a profile without any claudeTokens map is refused", () => {
@@ -148,7 +183,11 @@ test("a profile without any claudeTokens map is refused", () => {
 
 test("rejects a profile key that cannot be typed as an argument", () => {
   assert.throws(
-    () => normalizeConfig({ ...minimal, keychain: { githubToken: "g", claudeTokens: { "Tempo Osobni": "s" } } }),
+    () =>
+      normalizeConfig({
+        ...minimal,
+        keychain: { githubToken: "g", claudeTokens: { "Tempo Osobni": "s" } },
+      }),
     ConfigError,
   );
 });
@@ -158,13 +197,22 @@ test("pricing defaults to an empty override table", () => {
 });
 
 test("pricing keeps the given prices and the optional cache prices", () => {
-  const c = normalizeConfig({ ...minimal, pricing: { "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.25 } } });
+  const c = normalizeConfig({
+    ...minimal,
+    pricing: { "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.25 } },
+  });
   assert.deepEqual(c.pricing, { "claude-sonnet-5": { input: 2, output: 10, cacheRead: 0.25 } });
 });
 
 test("rejects a price that is not a non-negative number", () => {
-  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: "2", output: 10 } } }), ConfigError);
-  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: -1, output: 10 } } }), ConfigError);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, pricing: { m: { input: "2", output: 10 } } }),
+    ConfigError,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, pricing: { m: { input: -1, output: 10 } } }),
+    ConfigError,
+  );
   assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: 2 } } }), ConfigError);
   assert.throws(() => normalizeConfig({ ...minimal, pricing: [] }), ConfigError);
 });
@@ -178,43 +226,77 @@ test("autoCompactWindow defaults to a quarter of the window and must be a sane p
 });
 
 test("rejects unknown keys instead of ignoring them", () => {
-  assert.throws(() => normalizeConfig({ ...minimal, maxIteration: 5 }), /unknown config key: maxIteration \(known: project, /);
-  assert.throws(() => normalizeConfig({ ...minimal, foo: 1, bar: 2 }), /unknown config keys: foo, bar/);
-  assert.throws(() => normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, github: "x" } }), /unknown keychain key: keychain.github/);
-  assert.throws(() => normalizeConfig({ ...minimal, labels: { ready: "r", human: "h" } }), /unknown labels key: labels.human/);
-  assert.throws(() => normalizeConfig({ ...minimal, promptVars: { lessons: "x" } }), /unknown promptVars key: promptVars.lessons/);
-  assert.throws(() => normalizeConfig({ ...minimal, pricing: { m: { input: 1, output: 2, cached: 0.1 } } }), /unknown pricing.m key: pricing.m.cached/);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, maxIteration: 5 }),
+    /unknown config key: maxIteration \(known: project, /,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, foo: 1, bar: 2 }),
+    /unknown config keys: foo, bar/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, github: "x" } }),
+    /unknown keychain key: keychain.github/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, labels: { ready: "r", human: "h" } }),
+    /unknown labels key: labels.human/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, promptVars: { lessons: "x" } }),
+    /unknown promptVars key: promptVars.lessons/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, pricing: { m: { input: 1, output: 2, cached: 0.1 } } }),
+    /unknown pricing.m key: pricing.m.cached/,
+  );
   assert.throws(
     () => normalizeConfig({ ...withProfiles, review: { model: "m", after: "run" } }),
     /unknown review key: review.after/,
   );
   assert.throws(
-    () => normalizeConfig({ ...minimal, telemetry: { endpoint: "https://x", headerKeychainService: "s", attributes: {} } }),
+    () =>
+      normalizeConfig({
+        ...minimal,
+        telemetry: { endpoint: "https://x", headerKeychainService: "s", attributes: {} },
+      }),
     /unknown telemetry key: telemetry.attributes/,
   );
 });
 
 test("a free-form map is not checked for known keys", () => {
-  const c = normalizeConfig({ ...withProfiles, pricing: { "any-model-id": { input: 1, output: 2 } } });
+  const c = normalizeConfig({
+    ...withProfiles,
+    pricing: { "any-model-id": { input: 1, output: 2 } },
+  });
   assert.deepEqual(Object.keys(c.keychain.claudeTokens), ["osobni", "tempo", "jrd"]);
   assert.deepEqual(Object.keys(c.pricing), ["any-model-id"]);
 });
 
 test("the template config carries only known keys", () => {
-  const template = JSON.parse(readFileSync(new URL("../templates/config.json", import.meta.url), "utf8"));
+  const template = JSON.parse(
+    readFileSync(new URL("../templates/config.json", import.meta.url), "utf8"),
+  );
   assert.doesNotThrow(() => normalizeConfig(template));
 });
 
 test("sandboxSecrets default to none and keep ENV_NAME -> Keychain service", () => {
   assert.deepEqual(normalizeConfig(minimal).keychain.sandboxSecrets, {});
-  const c = normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, sandboxSecrets: { TURSO_TOKEN: "skill.turso.token" } } });
+  const c = normalizeConfig({
+    ...minimal,
+    keychain: { ...minimal.keychain, sandboxSecrets: { TURSO_TOKEN: "skill.turso.token" } },
+  });
   assert.deepEqual(c.keychain.sandboxSecrets, { TURSO_TOKEN: "skill.turso.token" });
 });
 
 test("sandboxSecrets names are environment variable names with non-empty services", () => {
-  const withSecrets = (sandboxSecrets: unknown) => normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, sandboxSecrets } });
+  const withSecrets = (sandboxSecrets: unknown) =>
+    normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, sandboxSecrets } });
   assert.throws(() => withSecrets({ "turso-token": "s" }), /must match/);
-  assert.throws(() => withSecrets({ TURSO_TOKEN: "" }), /keychain.sandboxSecrets.TURSO_TOKEN must be a non-empty string/);
+  assert.throws(
+    () => withSecrets({ TURSO_TOKEN: "" }),
+    /keychain.sandboxSecrets.TURSO_TOKEN must be a non-empty string/,
+  );
   assert.throws(() => withSecrets({ TURSO_TOKEN: 3 }), ConfigError);
   assert.throws(() => withSecrets(["TURSO_TOKEN"]), ConfigError);
   assert.throws(() => withSecrets({ GH_TOKEN: "s" }), /set by the harness itself/);
@@ -226,5 +308,23 @@ test("review.profile is refused by name: the review runs on the start profile", 
     () => normalizeConfig({ ...withProfiles, review: { profile: "osobni", model: "m" } }),
     /review\.profile is gone \(0\.7\.0\): the review runs on the account the loop was started with/,
   );
-  assert.deepEqual(normalizeConfig({ ...withProfiles, review: { model: "m" } }).review, { model: "m", when: "run" });
+  assert.deepEqual(normalizeConfig({ ...withProfiles, review: { model: "m" } }).review, {
+    model: "m",
+    when: "run",
+  });
+});
+
+test("review: false turns the review phase off; a block replaces the default", () => {
+  assert.equal(normalizeConfig({ ...minimal, review: false }).review, undefined);
+  assert.deepEqual(
+    normalizeConfig({ ...minimal, review: { model: "claude-opus-5-5", when: "issue" } }).review,
+    {
+      model: "claude-opus-5-5",
+      when: "issue",
+    },
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, review: true }),
+    /review must be an object with a model, or false/,
+  );
 });

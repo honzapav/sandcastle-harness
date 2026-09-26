@@ -8,14 +8,34 @@ import {
   CLAUDE_HOME_PATH,
   CONFIG_PATH,
   ConfigError,
-  LOOP_LOG_PATH,
-  REVIEW_ONLY_ENV,
-  loadConfig,
-  resolveClaudeTokenService,
   type HarnessConfig,
+  LOOP_LOG_PATH,
+  loadConfig,
+  REVIEW_ONLY_ENV,
+  resolveClaudeTokenService,
 } from "./config.mts";
-import { DOCKERFILE_PATH, DOCKER_CONTEXT_PATH, captureCommand, createAnonymousDockerConfig, currentDockerHost, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseClaudeCodeVersion, parseImageCreated } from "./host.mts";
-import { INSTALLED_LAUNCHER, INSTALLED_PACKAGE_JSON, SANDCASTLE_DIR, SANDCASTLE_PACKAGE_PATH, harnessInstallState, installIsStale, installedHarnessVersion } from "./install.mts";
+import {
+  captureCommand,
+  createAnonymousDockerConfig,
+  currentDockerHost,
+  DOCKER_CONTEXT_PATH,
+  DOCKERFILE_PATH,
+  dockerBuildArgs,
+  dockerBuildEnv,
+  hostPreStartFailure,
+  imageBuildReason,
+  parseClaudeCodeVersion,
+  parseImageCreated,
+} from "./host.mts";
+import {
+  harnessInstallState,
+  INSTALLED_LAUNCHER,
+  INSTALLED_PACKAGE_JSON,
+  installedHarnessVersion,
+  installIsStale,
+  SANDCASTLE_DIR,
+  SANDCASTLE_PACKAGE_PATH,
+} from "./install.mts";
 import { resolveModelPrice } from "./pricing.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
@@ -42,10 +62,17 @@ function socket(config: HarnessConfig): string {
 // otherwise today's. The host gh login is enough to list PRs.
 function describeBatchBranch(config: HarnessConfig): { branch: string; label: string } {
   const batch = resolveBatchBranch(config, () => openPullRequestHeads(config));
-  return { branch: batch.branch, label: batch.resumed ? `${batch.branch} (resumed, its PR is open)` : batch.branch };
+  return {
+    branch: batch.branch,
+    label: batch.resumed ? `${batch.branch} (resumed, its PR is open)` : batch.branch,
+  };
 }
 
-function tmux(config: HarnessConfig, args: string[], opts: { inherit?: boolean } = {}): { status: number | null; stdout: string } {
+function tmux(
+  config: HarnessConfig,
+  args: string[],
+  opts: { inherit?: boolean } = {},
+): { status: number | null; stdout: string } {
   const result = spawnSync("tmux", ["-L", socket(config), ...args], {
     encoding: "utf8",
     stdio: opts.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
@@ -58,7 +85,10 @@ function sessionAlive(config: HarnessConfig): boolean {
 }
 
 function sh(command: string, args: string[]): string {
-  return execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return execFileSync(command, args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
 }
 
 function keychainReadable(service: string): boolean {
@@ -80,7 +110,9 @@ function checkEnvFile(): void {
     .split("\n")
     .find((line) => /^[A-Z_]+=.+/.test(line));
   if (withValue) {
-    throw new StartError(`${ENV_FILE} must not carry values (found ${withValue.split("=")[0]}=...); secrets live in the Keychain.`);
+    throw new StartError(
+      `${ENV_FILE} must not carry values (found ${withValue.split("=")[0]}=...); secrets live in the Keychain.`,
+    );
   }
 }
 
@@ -91,7 +123,11 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
-  spawnSync("security", ["unlock-keychain", resolve(homedir(), "Library/Keychains/login.keychain-db")], { stdio: "inherit" });
+  spawnSync(
+    "security",
+    ["unlock-keychain", resolve(homedir(), "Library/Keychains/login.keychain-db")],
+    { stdio: "inherit" },
+  );
   for (const service of services) {
     if (!keychainReadable(service)) {
       throw new StartError(
@@ -110,17 +146,24 @@ function checkMainTree(config: HarnessConfig): boolean {
   if (!config.requireMain) return false;
   const main = config.mainBranch;
   const head = sh("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
-  if (head !== main) throw new StartError(`Main working tree must have '${main}' checked out (is on ${head}).`);
+  if (head !== main)
+    throw new StartError(`Main working tree must have '${main}' checked out (is on ${head}).`);
   if (sh("git", ["status", "--porcelain", "--untracked-files=no"]) !== "") {
-    throw new StartError("Main working tree has uncommitted changes to tracked files; commit, stash or discard them first.");
+    throw new StartError(
+      "Main working tree has uncommitted changes to tracked files; commit, stash or discard them first.",
+    );
   }
   const before = sh("git", ["rev-parse", "HEAD"]);
   spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit" });
-  const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], { stdio: "inherit" });
+  const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], {
+    stdio: "inherit",
+  });
   if (merge.status !== 0) throw new StartError(`Could not fast-forward ${main} to origin/${main}.`);
   if (sh("git", ["rev-parse", "HEAD"]) !== sh("git", ["rev-parse", `origin/${main}`])) {
     const ahead = sh("git", ["rev-list", "--count", `origin/${main}..HEAD`]);
-    throw new StartError(`HEAD is ahead of origin/${main} (${ahead} local commits). Push or drop them first.`);
+    throw new StartError(
+      `HEAD is ahead of origin/${main} (${ahead} local commits). Push or drop them first.`,
+    );
   }
   return sh("git", ["rev-parse", "HEAD"]) !== before;
 }
@@ -130,9 +173,14 @@ function checkMainTree(config: HarnessConfig): boolean {
 function checkHostGit(): void {
   // gh auth setup-git writes credential.https://github.com.helper, a plain
   // credential.helper also counts.
-  const helpers = spawnSync("git", ["config", "--global", "--get-regexp", "^credential(\\..*)?\\.helper$"], { encoding: "utf8" }).stdout ?? "";
+  const helpers =
+    spawnSync("git", ["config", "--global", "--get-regexp", "^credential(\\..*)?\\.helper$"], {
+      encoding: "utf8",
+    }).stdout ?? "";
   if (!/gh auth git-credential/.test(helpers)) {
-    throw new StartError("Host mode needs gh as the git credential helper: run `gh auth setup-git` once on this machine.");
+    throw new StartError(
+      "Host mode needs gh as the git credential helper: run `gh auth setup-git` once on this machine.",
+    );
   }
 }
 
@@ -156,7 +204,10 @@ function syncHarnessInstall(pulled: boolean): void {
   if (process.env[REEXEC_ENV]) throw new StartError(regenerate);
   console.log(`${mismatch}; running npm ci in ${SANDCASTLE_DIR}.`);
   const install = spawnSync("npm", ["ci"], { cwd: SANDCASTLE_DIR, stdio: "inherit" });
-  if (install.status !== 0) throw new StartError(`npm ci in ${SANDCASTLE_DIR} failed (${install.status}); the harness stays at v${state.installed}.`);
+  if (install.status !== 0)
+    throw new StartError(
+      `npm ci in ${SANDCASTLE_DIR} failed (${install.status}); the harness stays at v${state.installed}.`,
+    );
   const now = harnessInstallState(process.cwd(), resolve(INSTALLED_PACKAGE_JSON));
   if (now === null || now.installed === state.installed) throw new StartError(regenerate);
   handOver(INSTALLED_LAUNCHER, `Harness v${now.installed} installed`);
@@ -164,7 +215,10 @@ function syncHarnessInstall(pulled: boolean): void {
 
 function handOver(launcher: string, reason: string): never {
   console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
-  const rerun = spawnSync(launcher, process.argv.slice(2), { stdio: "inherit", env: { ...process.env, [REEXEC_ENV]: "1" } });
+  const rerun = spawnSync(launcher, process.argv.slice(2), {
+    stdio: "inherit",
+    env: { ...process.env, [REEXEC_ENV]: "1" },
+  });
   process.exit(rerun.status ?? 1);
 }
 
@@ -186,16 +240,28 @@ function checkDocker(config: HarnessConfig): void {
     throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
   }
   if (!existsSync(DOCKERFILE_PATH)) {
-    throw new StartError(`${DOCKERFILE_PATH} not found; copy templates/Dockerfile from the harness package.`);
+    throw new StartError(
+      `${DOCKERFILE_PATH} not found; copy templates/Dockerfile from the harness package.`,
+    );
   }
   const created = imageCreated(config.image);
   const imageClaudeCode = created === null ? null : claudeCodeInImage(config.image);
   const latestClaudeCode = created === null ? null : latestPublishedClaudeCode();
-  const reason = imageBuildReason({ imageCreated: created, dockerfileModified: statSync(DOCKERFILE_PATH).mtime, imageClaudeCode, latestClaudeCode });
+  const reason = imageBuildReason({
+    imageCreated: created,
+    dockerfileModified: statSync(DOCKERFILE_PATH).mtime,
+    imageClaudeCode,
+    latestClaudeCode,
+  });
   if (reason === "missing") buildImage(config, `Docker image ${config.image} is missing`);
-  else if (reason === "dockerfile-newer") buildImage(config, `${DOCKERFILE_PATH} is newer than image ${config.image}`);
+  else if (reason === "dockerfile-newer")
+    buildImage(config, `${DOCKERFILE_PATH} is newer than image ${config.image}`);
   else if (reason === "claude-code-outdated") {
-    buildImage(config, `Image ${config.image} has Claude Code ${imageClaudeCode}, the latest is ${latestClaudeCode}`, true);
+    buildImage(
+      config,
+      `Image ${config.image} has Claude Code ${imageClaudeCode}, the latest is ${latestClaudeCode}`,
+      true,
+    );
   }
 }
 
@@ -204,12 +270,19 @@ function checkDocker(config: HarnessConfig): void {
 // up a new release on its own. Both lookups are best effort: when either
 // fails, the image stays as it is.
 function claudeCodeInImage(image: string): string | null {
-  const result = spawnSync("docker", ["run", "--rm", "--entrypoint", "claude", image, "--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const result = spawnSync(
+    "docker",
+    ["run", "--rm", "--entrypoint", "claude", image, "--version"],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+  );
   return result.status === 0 ? parseClaudeCodeVersion(result.stdout ?? "") : null;
 }
 
 function latestPublishedClaudeCode(): string | null {
-  const result = spawnSync("npm", ["view", "@anthropic-ai/claude-code", "version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const result = spawnSync("npm", ["view", "@anthropic-ai/claude-code", "version"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
   return result.status === 0 ? parseClaudeCodeVersion(result.stdout ?? "") : null;
 }
 
@@ -234,9 +307,14 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
     gid: process.getgid?.(),
     noCache,
   });
-  const built = spawnSync("docker", args, { stdio: "inherit", env: dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost()) });
+  const built = spawnSync("docker", args, {
+    stdio: "inherit",
+    env: dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost()),
+  });
   if (built.status !== 0) {
-    throw new StartError(`docker build failed for ${config.image} (exit ${built.status}); the output above says why. Fix ${DOCKERFILE_PATH} and start again.`);
+    throw new StartError(
+      `docker build failed for ${config.image} (exit ${built.status}); the output above says why. Fix ${DOCKERFILE_PATH} and start again.`,
+    );
   }
   console.log(`Image ${config.image} built.`);
 }
@@ -248,8 +326,12 @@ function runHostPreStart(config: HarnessConfig): void {
   for (const command of config.hostPreStart) {
     console.log(`hostPreStart: ${command}`);
     const result = captureCommand(command);
-    if (result.error) throw new StartError(`hostPreStart command could not start: ${command} (${result.error.message})`);
-    if (result.status !== 0) throw new StartError(hostPreStartFailure(command, result.status, result.output));
+    if (result.error)
+      throw new StartError(
+        `hostPreStart command could not start: ${command} (${result.error.message})`,
+      );
+    if (result.status !== 0)
+      throw new StartError(hostPreStartFailure(command, result.status, result.output));
   }
 }
 
@@ -259,13 +341,21 @@ function runHostPreStart(config: HarnessConfig): void {
 // this process's, so exporting the tokens here would be dropped or, on a
 // server shared with another loop, replaced by that loop's tokens. PATH is
 // passed for the same reason.
-function loopCommand(config: HarnessConfig, claudeService: string, profile?: string, reviewOnly = false): string {
+function loopCommand(
+  config: HarnessConfig,
+  claudeService: string,
+  profile?: string,
+  reviewOnly = false,
+): string {
   const path = process.env.PATH ?? "";
-  if (path.includes("'")) throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
+  if (path.includes("'"))
+    throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
   // The OTLP header is a secret and travels like the tokens: read inside the
   // session, never in argv, config or the log.
   const telemetry = config.telemetry
-    ? [`export ${HEADER_ENV}="$(security find-generic-password -s '${config.telemetry.headerKeychainService}' -w)"`]
+    ? [
+        `export ${HEADER_ENV}="$(security find-generic-password -s '${config.telemetry.headerKeychainService}' -w)"`,
+      ]
     : [];
   return [
     `export PATH='${path}'`,
@@ -299,13 +389,30 @@ function start(config: HarnessConfig, profile?: string, reviewOnly = false): voi
   mkdirSync(".sandcastle/logs", { recursive: true });
 
   const session = socket(config);
-  const created = tmux(config, ["new-session", "-d", "-s", session, "-c", process.cwd(), loopCommand(config, claudeService, profile, reviewOnly)], { inherit: true });
+  const created = tmux(
+    config,
+    [
+      "new-session",
+      "-d",
+      "-s",
+      session,
+      "-c",
+      process.cwd(),
+      loopCommand(config, claudeService, profile, reviewOnly),
+    ],
+    { inherit: true },
+  );
   if (created.status !== 0) throw new StartError("tmux new-session failed.");
   spawnSync("sleep", ["2"]);
   if (!sessionAlive(config)) {
-    throw new StartError(`Loop exited right after start: the tokens could not be read inside tmux (see ${LOOP_LOG_PATH}).`);
+    throw new StartError(
+      `Loop exited right after start: the tokens could not be read inside tmux (see ${LOOP_LOG_PATH}).`,
+    );
   }
-  const where = config.sandbox === "host" ? `on the host (Claude config in ${CLAUDE_HOME_PATH})` : `in Docker image ${config.image}`;
+  const where =
+    config.sandbox === "host"
+      ? `on the host (Claude config in ${CLAUDE_HOME_PATH})`
+      : `in Docker image ${config.image}`;
   console.log(
     `Loop running in tmux session ${session} (socket ${session}), branch ${describeBatchBranch(config).label}, agent ${where}, Claude token ${profile ?? "default"} (${claudeService}). Log: ${LOOP_LOG_PATH}`,
   );
@@ -319,7 +426,9 @@ function stop(config: HarnessConfig): void {
     return;
   }
   tmux(config, ["kill-session", "-t", socket(config)]);
-  console.log(`Session ${socket(config)} stopped. The worktree and batch branch stay; the next start resumes them.`);
+  console.log(
+    `Session ${socket(config)} stopped. The worktree and batch branch stay; the next start resumes them.`,
+  );
 }
 
 function watch(config: HarnessConfig): void {
@@ -331,7 +440,9 @@ function watch(config: HarnessConfig): void {
 function status(config: HarnessConfig): void {
   const batch = describeBatchBranch(config);
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
-  console.log(`branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`);
+  console.log(
+    `branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`,
+  );
   if (existsSync(LOOP_LOG_PATH)) {
     const log = readFileSync(LOOP_LOG_PATH, "utf8");
     const totals = parseLoopTotals(log);
@@ -347,8 +458,12 @@ function status(config: HarnessConfig): void {
 
 function usage(): never {
   console.error("usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only]");
-  console.error("  --review-only: skip the implementation phase and review the current batch branch (needs a 'review' config block)");
-  console.error("  profile: a key of keychain.claudeTokens, picking which account's Claude token the loop runs on");
+  console.error(
+    "  --review-only: skip the implementation phase and review the current batch branch (needs a 'review' config block)",
+  );
+  console.error(
+    "  profile: a key of keychain.claudeTokens, picking which account's Claude token the loop runs on",
+  );
   process.exit(2);
 }
 
@@ -387,7 +502,7 @@ async function main(): Promise<void> {
       console.log(
         config.review
           ? `Review phase: on, ${config.review.model} on the start profile (${profile ?? "default"}), after every ${config.review.when}.`
-          : "Review phase: off (no 'review' in the config).",
+          : 'Review phase: off ("review": false in the config).',
       );
       console.log(
         config.telemetry
