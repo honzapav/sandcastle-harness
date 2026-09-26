@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- New config field `harnessUpdates`, default `"latest"`: `start` and `check`
+  install the newest harness release tag when it is newer than the running
+  version (`npm install --no-save`, the repo's `package.json` and lockfile
+  stay unchanged) and restart on it. The pin in `.sandcastle/package.json`
+  becomes the floor: a running version older than the pin is still
+  reinstalled from the lockfile. `"pin"` keeps the previous behaviour, the
+  loop runs exactly the pinned version. `check` says which mode is on.
+
 ## 0.12.0
 
 - The worker prompt names the stops an unattended run must not make: a

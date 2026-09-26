@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES } from "./secrets.mts";
 import type { TelemetryConfig } from "./telemetry.mts";
@@ -107,6 +108,13 @@ export interface HarnessConfig {
   /** Launcher refuses to start unless the main working tree sits on mainBranch, clean, equal to origin. */
   requireMain: boolean;
   /**
+   * How the repo's install follows harness releases. `latest`: at start the
+   * launcher installs the newest release tag when it is newer than the running
+   * copy; the pin in .sandcastle/package.json is only the floor. `pin`: the
+   * loop runs exactly the pinned version (to hold a repo still or roll back).
+   */
+  harnessUpdates: HarnessUpdates;
+  /**
    * Second phase: a review run as its own session, without the implementation
    * phase's context, on the account the loop was started with. A config
    * without the key gets DEFAULT_REVIEW; `"review": false` turns it off.
@@ -169,6 +177,7 @@ const DEFAULTS = {
   instructionsFile: "CLAUDE.md",
   mainBranch: "main",
   requireMain: true,
+  harnessUpdates: "latest" as HarnessUpdates,
 };
 
 /** The review phase a config without a `review` key gets. */
@@ -209,6 +218,7 @@ export const KNOWN_KEYS = {
     "instructionsFile",
     "mainBranch",
     "requireMain",
+    "harnessUpdates",
     "review",
     "telemetry",
     "notify",
@@ -443,6 +453,13 @@ function nonEmptyString(value: unknown, key: string, fallback?: string): string 
   return value;
 }
 
+function harnessUpdates(value: unknown): HarnessUpdates {
+  if (value === undefined) return DEFAULTS.harnessUpdates;
+  if (value !== "latest" && value !== "pin")
+    throw new ConfigError('harnessUpdates must be "latest" or "pin"');
+  return value;
+}
+
 /** Validates a parsed config object and fills defaults. */
 export function normalizeConfig(raw: unknown): HarnessConfig {
   if (!isRecord(raw)) throw new ConfigError("config must be a JSON object");
@@ -532,6 +549,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     ),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
+    harnessUpdates: harnessUpdates(raw.harnessUpdates),
     review: review(raw.review),
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),

@@ -19,7 +19,7 @@ with a limit message waits for the reset and resumes on the same branch).
 
    | File | Source |
    |---|---|
-   | `package.json` | `templates/package.json` — pins this harness by tag over `git+https` (the loop machine's git credentials must read this private repo) |
+   | `package.json` | `templates/package.json` — pins this harness by tag over `git+https` (the loop machine's git credentials must read this private repo); with `harnessUpdates: "latest"` the pin is the lowest version the loop runs, see Upgrade |
    | `config.json` | `templates/config.json` — see Config |
    | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
    | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |
@@ -112,6 +112,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `instructionsFile` | `CLAUDE.md` | The repo's agent instruction file. `CLAUDE.md` is injected by Claude Code, so the prompt says not to read it again; any other name (`AGENTS.md`) the prompt tells the agent to read once at the start of the iteration |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
+| `harnessUpdates` | `"latest"` | `"latest"`: `start` and `check` install the newest harness release when it is newer than the running one, without changing the repo's files. `"pin"`: the loop runs exactly the version pinned in `.sandcastle/package.json` (to hold a repo still or roll back) |
 | `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
@@ -506,7 +507,20 @@ via the `project` attribute and one across projects.
 
 ## Upgrade
 
-Tag a release here (`git tag v0.2.0 && git push --tags`), then in each repo
+Tag a release here (`git tag v0.2.0 && git push --tags`). With
+`harnessUpdates: "latest"` (the default) that is all: the next `start` or
+`check` in each repo lists the harness repo's release tags, installs the
+newest one into `.sandcastle/node_modules` with `npm install --no-save` when
+it is newer than the running version, and restarts on it. The repo's
+`package.json` and lockfile stay as they are; the pin in them is the floor a
+fresh `npm ci` installs, and `check` prints the running version. A running
+loop keeps its version until its next `start`. When the tags cannot be listed
+or the install fails, the loop starts on the version it has. An install
+older than 0.13.0 does not look for releases yet: bump its pin to 0.13.0 or
+later once, as below.
+
+To hold a repo on one version or roll back after a bad release, set
+`"harnessUpdates": "pin"` and pin the version you want: in the repo
 bump the tag in `.sandcastle/package.json`, regenerate the lockfile
 (`cd .sandcastle && rm -rf package-lock.json node_modules && npm install`;
 a plain `npm install` keeps the old commit sha in `package-lock.json` and
