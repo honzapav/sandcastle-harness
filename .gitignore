@@ -4,3 +4,4 @@ node_modules/
 .sandcastle/node_modules/
 .sandcastle/prompt.generated.md
 .sandcastle/claude-home/
+coverage/

@@ -25,7 +25,9 @@ jobs:
       - if: github.event_name == 'pull_request'
         run: npx biome ci --changed --since=origin/${{ github.base_ref }} --no-errors-on-unmatched
       - run: npm run typecheck
-      - run: npm test
+      # The tests, run under c8: fallow scores complexity against real
+      # coverage instead of assuming every function is untested.
+      - run: npm run coverage
       # Fails only on dead code, complexity or duplication the PR introduces.
       - if: github.event_name == 'pull_request'
-        run: npx -y fallow@3.28.0 audit --base origin/${{ github.base_ref }}
+        run: npx -y fallow@3.28.0 audit --base origin/${{ github.base_ref }} --coverage coverage/coverage-final.json
