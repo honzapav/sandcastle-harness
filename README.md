@@ -94,7 +94,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `keychain.claudeTokens` | `{}` | Profile -> Keychain service, selected by `start <profile>`. An unknown profile is refused, never defaulted |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
-| `model` | `claude-sonnet-5` | Claude model; `SANDCASTLE_MODEL` overrides |
+| `model` | `claude-opus-5-5` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
 | `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
@@ -112,7 +112,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `instructionsFile` | `CLAUDE.md` | The repo's agent instruction file. `CLAUDE.md` is injected by Claude Code, so the prompt says not to read it again; any other name (`AGENTS.md`) the prompt tells the agent to read once at the start of the iteration |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
-| `review` | unset | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`) — see Review phase |
+| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
@@ -240,9 +240,11 @@ price; `check` prints which price is in use.
 
 ### Review phase
 
-With a `review` block the loop runs in two phases, both on the profile
-`start` was given: the implementation, then the review as its own session
-with none of the implementation's context, on the model the block names.
+The loop runs in two phases, both on the profile `start` was given: the
+implementation on `model` (Opus 5.5 by default), then the review as its own
+session with none of the implementation's context. A config without a
+`review` key reviews on Fable 5.1, falling back to Opus on a usage limit,
+after every run:
 
 ```json
 "review": {
@@ -251,6 +253,10 @@ with none of the implementation's context, on the model the block names.
   "when": "run"
 }
 ```
+
+A `review` block of its own replaces this default as a whole (`model` is
+then required; `fallbackModel` applies only when the block names it).
+`"review": false` turns the review phase off and the loop implements only.
 
 Profiles exist to split limits between accounts, so a loop stays on the
 account it was started with: `start tempo` implements and reviews on the

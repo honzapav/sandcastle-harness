@@ -108,8 +108,8 @@ export interface HarnessConfig {
   requireMain: boolean;
   /**
    * Second phase: a review run as its own session, without the implementation
-   * phase's context, on the account the loop was started with. Unset: the
-   * loop implements only, as before.
+   * phase's context, on the account the loop was started with. A config
+   * without the key gets DEFAULT_REVIEW; `"review": false` turns it off.
    */
   review?: {
     /**
@@ -117,7 +117,7 @@ export interface HarnessConfig {
      * model hits a usage limit. Unset: a limit ends the review.
      */
     fallbackModel?: string;
-    /** Claude model for the review (an Opus reading a Sonnet's work, typically). */
+    /** Claude model for the review (a Fable reading an Opus's work, by default). */
     model: string;
     /** Repo-relative review prompt replacing the packaged `prompt/review.md`. */
     prompt?: string;
@@ -147,7 +147,7 @@ export class ConfigError extends Error {}
 
 const DEFAULTS = {
   sandbox: "docker" as const,
-  model: "claude-sonnet-5",
+  model: "claude-opus-5-5",
   branchPrefix: "ralph/backlog",
   maxIterations: 10,
   maxRuns: 24,
@@ -170,6 +170,13 @@ const DEFAULTS = {
   mainBranch: "main",
   requireMain: true,
 };
+
+/** The review phase a config without a `review` key gets. */
+export const DEFAULT_REVIEW = {
+  model: "claude-fable-5-1",
+  fallbackModel: "opus",
+  when: "run",
+} as const;
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -214,12 +221,18 @@ export const KNOWN_KEYS = {
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
 } as const;
 
-function rejectUnknownKeys(value: Record<string, unknown>, known: readonly string[], section: string): void {
+function rejectUnknownKeys(
+  value: Record<string, unknown>,
+  known: readonly string[],
+  section: string,
+): void {
   const unknown = Object.keys(value).filter((key) => !known.includes(key));
   if (unknown.length === 0) return;
   const where = section === "" ? "config" : section;
   const names = unknown.map((key) => (section === "" ? key : `${section}.${key}`)).join(", ");
-  throw new ConfigError(`unknown ${where} key${unknown.length > 1 ? "s" : ""}: ${names} (known: ${known.join(", ")})`);
+  throw new ConfigError(
+    `unknown ${where} key${unknown.length > 1 ? "s" : ""}: ${names} (known: ${known.join(", ")})`,
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -260,11 +273,16 @@ function percentage(value: unknown, key: string, fallback: number): number {
 
 function claudeTokens(value: unknown): Record<string, string> {
   if (value === undefined) return {};
-  if (!isRecord(value)) throw new ConfigError("keychain.claudeTokens must be an object of profile -> Keychain service name");
+  if (!isRecord(value))
+    throw new ConfigError(
+      "keychain.claudeTokens must be an object of profile -> Keychain service name",
+    );
   const out: Record<string, string> = {};
   for (const [profile, service] of Object.entries(value)) {
     if (!ID_RE.test(profile)) {
-      throw new ConfigError(`keychain.claudeTokens key '${profile}' must match /^[a-z0-9][a-z0-9-]*$/ (it is typed as a start argument)`);
+      throw new ConfigError(
+        `keychain.claudeTokens key '${profile}' must match /^[a-z0-9][a-z0-9-]*$/ (it is typed as a start argument)`,
+      );
     }
     out[profile] = nonEmptyString(service, `keychain.claudeTokens.${profile}`);
   }
@@ -275,14 +293,21 @@ const SECRET_NAME_RE = /^[A-Z_]+$/;
 
 function sandboxSecrets(value: unknown): Record<string, string> {
   if (value === undefined) return {};
-  if (!isRecord(value)) throw new ConfigError("keychain.sandboxSecrets must be an object of ENV_NAME -> Keychain service name");
+  if (!isRecord(value))
+    throw new ConfigError(
+      "keychain.sandboxSecrets must be an object of ENV_NAME -> Keychain service name",
+    );
   const out: Record<string, string> = {};
   for (const [name, service] of Object.entries(value)) {
     if (!SECRET_NAME_RE.test(name)) {
-      throw new ConfigError(`keychain.sandboxSecrets key '${name}' must match /^[A-Z_]+$/ (it is an environment variable name)`);
+      throw new ConfigError(
+        `keychain.sandboxSecrets key '${name}' must match /^[A-Z_]+$/ (it is an environment variable name)`,
+      );
     }
     if (RESERVED_SECRET_NAMES.includes(name)) {
-      throw new ConfigError(`keychain.sandboxSecrets.${name} is set by the harness itself (keychain.claudeToken, keychain.githubToken)`);
+      throw new ConfigError(
+        `keychain.sandboxSecrets.${name} is set by the harness itself (keychain.claudeToken, keychain.githubToken)`,
+      );
     }
     out[name] = nonEmptyString(service, `keychain.sandboxSecrets.${name}`);
   }
@@ -298,16 +323,24 @@ function priceNumber(value: unknown, key: string): number {
 
 function pricing(value: unknown): Record<string, ModelPrice> {
   if (value === undefined) return {};
-  if (!isRecord(value)) throw new ConfigError("pricing must be an object of model id -> { input, output, cacheWrite?, cacheRead? }");
+  if (!isRecord(value))
+    throw new ConfigError(
+      "pricing must be an object of model id -> { input, output, cacheWrite?, cacheRead? }",
+    );
   const out: Record<string, ModelPrice> = {};
   for (const [model, price] of Object.entries(value)) {
-    if (!isRecord(price)) throw new ConfigError(`pricing.${model} must be an object with input and output`);
+    if (!isRecord(price))
+      throw new ConfigError(`pricing.${model} must be an object with input and output`);
     rejectUnknownKeys(price, KNOWN_KEYS.price, `pricing.${model}`);
     out[model] = {
       input: priceNumber(price.input, `pricing.${model}.input`),
       output: priceNumber(price.output, `pricing.${model}.output`),
-      ...(price.cacheWrite === undefined ? {} : { cacheWrite: priceNumber(price.cacheWrite, `pricing.${model}.cacheWrite`) }),
-      ...(price.cacheRead === undefined ? {} : { cacheRead: priceNumber(price.cacheRead, `pricing.${model}.cacheRead`) }),
+      ...(price.cacheWrite === undefined
+        ? {}
+        : { cacheWrite: priceNumber(price.cacheWrite, `pricing.${model}.cacheWrite`) }),
+      ...(price.cacheRead === undefined
+        ? {}
+        : { cacheRead: priceNumber(price.cacheRead, `pricing.${model}.cacheRead`) }),
     };
   }
   return out;
@@ -315,13 +348,17 @@ function pricing(value: unknown): Record<string, ModelPrice> {
 
 function secretLooking(key: string, where: string): void {
   if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
-    throw new ConfigError(`${where}.${key} looks like a secret; secrets live in the Keychain, not in config.json`);
+    throw new ConfigError(
+      `${where}.${key} looks like a secret; secrets live in the Keychain, not in config.json`,
+    );
   }
 }
 
 function review(value: unknown): HarnessConfig["review"] {
-  if (value === undefined) return undefined;
-  if (!isRecord(value)) throw new ConfigError("review must be an object with a model");
+  if (value === undefined) return { ...DEFAULT_REVIEW };
+  if (value === false) return undefined;
+  if (!isRecord(value))
+    throw new ConfigError("review must be an object with a model, or false to turn the review off");
   if (value.profile !== undefined) {
     throw new ConfigError(
       "review.profile is gone (0.7.0): the review runs on the account the loop was started with. Delete review.profile from " +
@@ -331,34 +368,47 @@ function review(value: unknown): HarnessConfig["review"] {
   }
   rejectUnknownKeys(value, KNOWN_KEYS.review, "review");
   const when = value.when === undefined ? "run" : value.when;
-  if (when !== "run" && when !== "issue") throw new ConfigError('review.when must be "run" or "issue"');
+  if (when !== "run" && when !== "issue")
+    throw new ConfigError('review.when must be "run" or "issue"');
   return {
     model: nonEmptyString(value.model, "review.model"),
-    ...(value.fallbackModel === undefined ? {} : { fallbackModel: nonEmptyString(value.fallbackModel, "review.fallbackModel") }),
-    ...(value.prompt === undefined ? {} : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
+    ...(value.fallbackModel === undefined
+      ? {}
+      : { fallbackModel: nonEmptyString(value.fallbackModel, "review.fallbackModel") }),
+    ...(value.prompt === undefined
+      ? {}
+      : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
     when,
   };
 }
 
 function telemetry(value: unknown): TelemetryConfig | undefined {
   if (value === undefined) return undefined;
-  if (!isRecord(value)) throw new ConfigError("telemetry must be an object with endpoint and headerKeychainService");
+  if (!isRecord(value))
+    throw new ConfigError("telemetry must be an object with endpoint and headerKeychainService");
   const endpoint = nonEmptyString(value.endpoint, "telemetry.endpoint");
-  if (!/^https?:\/\//.test(endpoint)) throw new ConfigError("telemetry.endpoint must be an http(s) URL");
+  if (!/^https?:\/\//.test(endpoint))
+    throw new ConfigError("telemetry.endpoint must be an http(s) URL");
   const attributesRaw = value.resourceAttributes === undefined ? {} : value.resourceAttributes;
   if (!isRecord(attributesRaw) || Object.values(attributesRaw).some((v) => typeof v !== "string")) {
     throw new ConfigError("telemetry.resourceAttributes must be an object of string values");
   }
   for (const key of Object.keys(attributesRaw)) secretLooking(key, "telemetry.resourceAttributes");
   if (value.headers !== undefined || value.header !== undefined) {
-    throw new ConfigError("telemetry headers are read from the Keychain (telemetry.headerKeychainService), never from config.json");
+    throw new ConfigError(
+      "telemetry headers are read from the Keychain (telemetry.headerKeychainService), never from config.json",
+    );
   }
   rejectUnknownKeys(value, KNOWN_KEYS.telemetry, "telemetry");
   const logUserPrompts = value.logUserPrompts === undefined ? false : value.logUserPrompts;
-  if (typeof logUserPrompts !== "boolean") throw new ConfigError("telemetry.logUserPrompts must be a boolean");
+  if (typeof logUserPrompts !== "boolean")
+    throw new ConfigError("telemetry.logUserPrompts must be a boolean");
   return {
     endpoint,
-    headerKeychainService: nonEmptyString(value.headerKeychainService, "telemetry.headerKeychainService"),
+    headerKeychainService: nonEmptyString(
+      value.headerKeychainService,
+      "telemetry.headerKeychainService",
+    ),
     resourceAttributes: attributesRaw as Record<string, string>,
     logUserPrompts,
   };
@@ -373,7 +423,8 @@ function promptVars(value: unknown): HarnessConfig["promptVars"] {
     const list = stringList(value.runtimeTargets, "promptVars.runtimeTargets");
     if (list.length > 0) out.runtimeTargets = list;
   }
-  if (value.lessonsDoc !== undefined) out.lessonsDoc = nonEmptyString(value.lessonsDoc, "promptVars.lessonsDoc");
+  if (value.lessonsDoc !== undefined)
+    out.lessonsDoc = nonEmptyString(value.lessonsDoc, "promptVars.lessonsDoc");
   if (value.evidenceCommands !== undefined) {
     const list = stringList(value.evidenceCommands, "promptVars.evidenceCommands");
     if (list.length > 0) out.evidenceCommands = list;
@@ -403,10 +454,15 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   }
 
   const keychainRaw = raw.keychain;
-  if (!isRecord(keychainRaw)) throw new ConfigError("keychain must be an object with claudeToken and githubToken");
+  if (!isRecord(keychainRaw))
+    throw new ConfigError("keychain must be an object with claudeToken and githubToken");
   rejectUnknownKeys(keychainRaw, KNOWN_KEYS.keychain, "keychain");
   const keychain = {
-    claudeToken: nonEmptyString(keychainRaw.claudeToken, "keychain.claudeToken", "sandcastle.claude-code.oauth-token"),
+    claudeToken: nonEmptyString(
+      keychainRaw.claudeToken,
+      "keychain.claudeToken",
+      "sandcastle.claude-code.oauth-token",
+    ),
     claudeTokens: claudeTokens(keychainRaw.claudeTokens),
     githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
     sandboxSecrets: sandboxSecrets(keychainRaw.sandboxSecrets),
@@ -421,7 +477,11 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     humanOnly: nonEmptyString(labelsRaw.humanOnly, "labels.humanOnly", DEFAULTS.labels.humanOnly),
     blocked: nonEmptyString(labelsRaw.blocked, "labels.blocked", DEFAULTS.labels.blocked),
     agent: nonEmptyString(labelsRaw.agent, "labels.agent", DEFAULTS.labels.agent),
-    closedByAgent: nonEmptyString(labelsRaw.closedByAgent, "labels.closedByAgent", DEFAULTS.labels.closedByAgent),
+    closedByAgent: nonEmptyString(
+      labelsRaw.closedByAgent,
+      "labels.closedByAgent",
+      DEFAULTS.labels.closedByAgent,
+    ),
   };
 
   const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;
@@ -431,7 +491,8 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   for (const key of Object.keys(sandboxEnvRaw)) secretLooking(key, "sandboxEnv");
 
   const sandbox = raw.sandbox === undefined ? DEFAULTS.sandbox : raw.sandbox;
-  if (sandbox !== "docker" && sandbox !== "host") throw new ConfigError('sandbox must be "docker" or "host"');
+  if (sandbox !== "docker" && sandbox !== "host")
+    throw new ConfigError('sandbox must be "docker" or "host"');
 
   const requireMain = raw.requireMain === undefined ? DEFAULTS.requireMain : raw.requireMain;
   if (typeof requireMain !== "boolean") throw new ConfigError("requireMain must be a boolean");
@@ -446,8 +507,16 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     maxIterations: positiveInt(raw.maxIterations, "maxIterations", DEFAULTS.maxIterations),
     maxRuns: positiveInt(raw.maxRuns, "maxRuns", DEFAULTS.maxRuns),
     maxHours: positiveNumber(raw.maxHours, "maxHours"),
-    idleTimeoutSeconds: positiveInt(raw.idleTimeoutSeconds, "idleTimeoutSeconds", DEFAULTS.idleTimeoutSeconds),
-    autoCompactWindow: percentage(raw.autoCompactWindow, "autoCompactWindow", DEFAULTS.autoCompactWindow),
+    idleTimeoutSeconds: positiveInt(
+      raw.idleTimeoutSeconds,
+      "idleTimeoutSeconds",
+      DEFAULTS.idleTimeoutSeconds,
+    ),
+    autoCompactWindow: percentage(
+      raw.autoCompactWindow,
+      "autoCompactWindow",
+      DEFAULTS.autoCompactWindow,
+    ),
     sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),
     sandboxEnv: sandboxEnvRaw as Record<string, string>,
     hostPreStart: stringList(raw.hostPreStart, "hostPreStart"),
@@ -456,7 +525,11 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
     promptVars: promptVars(raw.promptVars),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
-    instructionsFile: nonEmptyString(raw.instructionsFile, "instructionsFile", DEFAULTS.instructionsFile),
+    instructionsFile: nonEmptyString(
+      raw.instructionsFile,
+      "instructionsFile",
+      DEFAULTS.instructionsFile,
+    ),
     mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
     requireMain,
     review: review(raw.review),
@@ -469,7 +542,9 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
 export function loadConfig(repoRoot: string = process.cwd()): HarnessConfig {
   const path = resolve(repoRoot, CONFIG_PATH);
   if (!existsSync(path)) {
-    throw new ConfigError(`${CONFIG_PATH} not found; run from the repo root (template: templates/config.json in the harness package)`);
+    throw new ConfigError(
+      `${CONFIG_PATH} not found; run from the repo root (template: templates/config.json in the harness package)`,
+    );
   }
   let parsed: unknown;
   try {
@@ -481,17 +556,35 @@ export function loadConfig(repoRoot: string = process.cwd()): HarnessConfig {
 }
 
 /** Run-time knobs: environment variables override config values. */
-export function applyEnvOverrides(config: HarnessConfig, env: NodeJS.ProcessEnv = process.env): HarnessConfig {
+export function applyEnvOverrides(
+  config: HarnessConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): HarnessConfig {
   const out = { ...config };
   if (env.SANDCASTLE_MODEL) out.model = env.SANDCASTLE_MODEL;
-  if (env.SANDCASTLE_MAX_ITERATIONS) out.maxIterations = positiveInt(Number(env.SANDCASTLE_MAX_ITERATIONS), "SANDCASTLE_MAX_ITERATIONS", config.maxIterations);
-  if (env.SANDCASTLE_MAX_RUNS) out.maxRuns = positiveInt(Number(env.SANDCASTLE_MAX_RUNS), "SANDCASTLE_MAX_RUNS", config.maxRuns);
-  if (env.SANDCASTLE_MAX_HOURS) out.maxHours = positiveNumber(Number(env.SANDCASTLE_MAX_HOURS), "SANDCASTLE_MAX_HOURS");
+  if (env.SANDCASTLE_MAX_ITERATIONS)
+    out.maxIterations = positiveInt(
+      Number(env.SANDCASTLE_MAX_ITERATIONS),
+      "SANDCASTLE_MAX_ITERATIONS",
+      config.maxIterations,
+    );
+  if (env.SANDCASTLE_MAX_RUNS)
+    out.maxRuns = positiveInt(
+      Number(env.SANDCASTLE_MAX_RUNS),
+      "SANDCASTLE_MAX_RUNS",
+      config.maxRuns,
+    );
+  if (env.SANDCASTLE_MAX_HOURS)
+    out.maxHours = positiveNumber(Number(env.SANDCASTLE_MAX_HOURS), "SANDCASTLE_MAX_HOURS");
   return out;
 }
 
 /** Batch branch for today unless `SANDCASTLE_BRANCH` pins one (multi-day batches). */
-export function batchBranch(config: HarnessConfig, env: NodeJS.ProcessEnv = process.env, now: Date = new Date()): string {
+export function batchBranch(
+  config: HarnessConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  now: Date = new Date(),
+): string {
   if (env.SANDCASTLE_BRANCH) return env.SANDCASTLE_BRANCH;
   const today = now.toLocaleDateString("sv-SE"); // YYYY-MM-DD
   return `${config.branchPrefix}-${today}`;
@@ -506,7 +599,9 @@ export function resolveClaudeTokenService(config: HarnessConfig, profile?: strin
   if (profile === undefined) return config.keychain.claudeToken;
   const known = Object.keys(config.keychain.claudeTokens);
   if (known.length === 0) {
-    throw new ConfigError(`No profiles configured: add keychain.claudeTokens to ${CONFIG_PATH} before starting with '${profile}'.`);
+    throw new ConfigError(
+      `No profiles configured: add keychain.claudeTokens to ${CONFIG_PATH} before starting with '${profile}'.`,
+    );
   }
   const service = config.keychain.claudeTokens[profile];
   if (service === undefined) {

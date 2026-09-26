@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0
+
+- The implementation phase runs on `claude-opus-5-5` by default (was
+  `claude-sonnet-5`).
+- The review phase is on by default: a config without a `review` key
+  reviews on `claude-fable-5-1`, falling back to `opus` on a usage limit,
+  after every run. A `review` block of its own replaces the default as a
+  whole. `"review": false` turns the review off, which is what a config
+  without the key meant before; `check` reports it.
+
 ## 0.10.0
 
 - Every iteration line in `loop.log` (and the `issue-done` and
