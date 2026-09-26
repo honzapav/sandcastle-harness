@@ -23,9 +23,12 @@ Review on two axes:
 
 Then verify the PR body. Every claim in it that names a command, a number or a test run: run that command yourself and compare. A claim whose line you cannot reproduce is a finding, not a detail.
 
+Give each issue the PR closes to its own subagent (the `Agent` tool, several calls in one message, never `run_in_background`). Brief it in full, since it does not see your context: the issue number, the PR number, the two axes, that it does not run the gate (you run it once), and that it returns findings with their evidence, not file dumps. When a subagent reports back, check its evidence before you accept a finding. The review, the issues you file and the signal stay yours.
+
 ## What you produce
 
-- **One PR review** (`gh pr review <PR> --comment --body-file <file>`) with the findings, each with a severity: `blocking` (the batch must not merge as it is), `major` (merge, fix next), `minor` (a note). Say for each finding which axis it came from and what you ran to establish it.
+- **One PR review** (`gh pr review <PR> --comment --body-file <file>`) with the findings, each with a severity: `blocking` (the batch must not merge as it is), `major` (merge, fix next), `minor` (a note). Every finding gives the file and line, why it is wrong, how to show it fails (the command, input or test that does), which axis it came from and what you ran to establish it. A problem you cannot show failing is not `blocking`.
+- **A `Could not verify` list** at the end of the review: every claim or item you could not check, and where you looked. Leave it out when there is none.
 - **One issue per blocking finding**, labelled `{{LABEL_READY}}` and linked to the PR (`Regression of #<PR>` when the batch broke something, `Scope cut of #<PR>` when it left something out, on the first line of the body). The implementation loop picks those up on its own.
 - **Non-blocking findings stay in the review**, as comments. Do not file issues for them.
 - If nothing is wrong, say that in the review in one sentence. A review that invents findings to look thorough is worse than a short one.
@@ -35,7 +38,7 @@ Then verify the PR body. Every claim in it that names a command, a number or a t
 - Read-only on the code. The only writes you make are the PR review, issue comments and new issues.
 - Never close an issue, never remove a label, never edit another agent's issue body.
 - Run the project's gate yourself once if a claim in the PR body depends on it; do not rerun it per finding.
-- Keep the review short enough to be read in full. Findings first, reasoning per finding in one or two sentences.
+- Keep the review short enough to be read in full. Findings first, why each one is wrong in one or two sentences.
 
 # Project
 

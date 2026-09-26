@@ -133,6 +133,8 @@ test("the PR body is a template with issues, evidence and what was left out", ()
   assert.match(prompt, /## Issue #<N> -- <title>/);
   assert.match(prompt, /Evidence:\n     - `<command>`: <the summary line it printed>/);
   assert.match(prompt, /Left out: <what the issue asked for and did not get, and why>/);
+  assert.match(prompt, /## Issue #<N> -- <title>\n\n     Needs from the reviewer: /);
+  assert.match(prompt, /Not verified: <what, why, and where you looked>/);
   assert.doesNotMatch(prompt, /Closes referenced issues\. A human reviews and merges\."`/);
 });
 
@@ -171,6 +173,24 @@ test("a repo can bring its own review prompt", () => {
   const root = repoWithProjectSection("x");
   writeFileSync(join(root, ".sandcastle/review.md"), "# Review\n\nour own rules\n\n<promise>REVIEW_DONE</promise>\n");
   assert.match(assembleReviewPrompt(withReview, root), /our own rules/);
+});
+
+test("the core names the stops an unattended run must not make", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"));
+  assert.match(prompt, /Never stop to report: no summary that names the next step without taking it, no offer to continue/);
+});
+
+test("review findings show how they fail and unverifiable claims are listed", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
+    review: { model: "claude-opus-5" },
+  });
+  const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"));
+  assert.match(prompt, /Give each issue the PR closes to its own subagent/);
+  assert.match(prompt, /check its evidence before you accept a finding/);
+  assert.match(prompt, /how to show it fails/);
+  assert.match(prompt, /A `Could not verify` list/);
 });
 
 test("the review prompt is written next to the implementation one", () => {
