@@ -131,11 +131,9 @@ function ensureLabel(gh: GhRead, label: string): void {
   ]);
 }
 
-export function collectBatchSummary(input: SummaryInput): BatchSummary {
-  const { gh, labels } = input;
-  ensureLabel(gh, labels.needsHuman);
-  const mergedRaw = parseJson(
-    gh([
+function mergedSince(input: SummaryInput): SummaryPr[] | undefined {
+  const raw = parseJson(
+    input.gh([
       "pr",
       "list",
       "--state",
@@ -150,15 +148,54 @@ export function collectBatchSummary(input: SummaryInput): BatchSummary {
       "number,title",
     ]),
   );
-  const merged = Array.isArray(mergedRaw)
-    ? mergedRaw
-        .filter((pr) => typeof pr?.number === "number")
-        .map((pr) => ({ number: pr.number as number, title: String(pr.title ?? "") }))
-        .sort((a, b) => a.number - b.number)
-    : undefined;
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((pr) => typeof pr?.number === "number")
+    .map((pr) => ({ number: pr.number as number, title: String(pr.title ?? "") }))
+    .sort((a, b) => a.number - b.number);
+}
 
+interface OpenPr {
+  number: number;
+  title?: unknown;
+  headRefName?: unknown;
+  headRefOid?: string;
+  labels?: unknown;
+}
+
+/** What one open PR waits on; empty when it is not the loop's business or waits on nothing. */
+function waitingReasons(input: SummaryInput, pr: OpenPr): string[] {
+  const { gh, labels } = input;
+  const names: string[] = Array.isArray(pr.labels)
+    ? pr.labels.map((label: { name?: unknown }) => String(label?.name ?? ""))
+    : [];
+  const needsHuman = names.includes(labels.needsHuman);
+  const fixRound = input.openFixRounds.get(pr.number);
+  // Only the loop's PRs: its label, its branch, or a fix round it ran.
+  const own = names.includes(labels.agent) || pr.headRefName === input.branch;
+  if (!needsHuman && !own && fixRound === undefined) return [];
+  const reasons: string[] = [];
+  if (needsHuman) {
+    const why =
+      input.handedToHuman.get(pr.number) ??
+      needsHumanReason(gh, pr.number, labels.needsHuman, input.trusted);
+    reasons.push(why ? `${labels.needsHuman}: ${why}` : labels.needsHuman);
+  }
+  const failed = failedChecks(gh, pr.number, pr.headRefOid);
+  if (failed === undefined) reasons.push("checks: unknown");
+  else if (failed.length > 0) reasons.push(`failed checks: ${failed.join(", ")}`);
+  if (fixRound !== undefined && !needsHuman) reasons.push(fixRound);
+  // The loop's PR with nothing else open waits for the merge, which is a
+  // human's step too.
+  if (reasons.length === 0) reasons.push("awaiting merge");
+  return reasons;
+}
+
+export function collectBatchSummary(input: SummaryInput): BatchSummary {
+  ensureLabel(input.gh, input.labels.needsHuman);
+  const merged = mergedSince(input);
   const openRaw = parseJson(
-    gh([
+    input.gh([
       "pr",
       "list",
       "--state",
@@ -173,29 +210,7 @@ export function collectBatchSummary(input: SummaryInput): BatchSummary {
   const waiting: WaitingPr[] = [];
   for (const pr of openRaw) {
     if (typeof pr?.number !== "number") continue;
-    const names: string[] = Array.isArray(pr.labels)
-      ? pr.labels.map((label: { name?: unknown }) => String(label?.name ?? ""))
-      : [];
-    const needsHuman = names.includes(labels.needsHuman);
-    const fixRound = input.openFixRounds.get(pr.number);
-    // Only the loop's PRs: its label, its branch, or a fix round it ran.
-    const own = names.includes(labels.agent) || pr.headRefName === input.branch;
-    if (!needsHuman && !own && fixRound === undefined) continue;
-    const reasons: string[] = [];
-    if (needsHuman) {
-      const why =
-        input.handedToHuman.get(pr.number) ??
-        needsHumanReason(gh, pr.number, labels.needsHuman, input.trusted);
-      reasons.push(why ? `${labels.needsHuman}: ${why}` : labels.needsHuman);
-    }
-    const failed = failedChecks(gh, pr.number, pr.headRefOid);
-    if (failed === undefined) reasons.push("checks: unknown");
-    else if (failed.length > 0) reasons.push(`failed checks: ${failed.join(", ")}`);
-    if (fixRound !== undefined && !needsHuman) reasons.push(fixRound);
-    // The loop's PR with nothing else open waits for the merge, which is a
-    // human's step too.
-    if (own && !needsHuman && fixRound === undefined && failed?.length === 0)
-      reasons.push("awaiting merge");
+    const reasons = waitingReasons(input, pr);
     if (reasons.length > 0)
       waiting.push({ number: pr.number, title: String(pr.title ?? ""), reasons });
   }

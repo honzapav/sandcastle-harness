@@ -214,7 +214,7 @@ const DEFAULT_REVIEW = {
 } as const;
 
 /** Upper bound of review.fixRounds: a finding two fixes did not clear needs a human. */
-export const MAX_FIX_ROUNDS = 2;
+const MAX_FIX_ROUNDS = 2;
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 

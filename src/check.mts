@@ -1,0 +1,88 @@
+import { AGENT_REPO_PATH } from "./agentrepo.mts";
+import { CONFIG_PATH, type HarnessConfig } from "./config.mts";
+import { SANDCASTLE_PACKAGE_PATH } from "./install.mts";
+import { notifyLine } from "./notify.mts";
+import { resolveModelPrice } from "./pricing.mts";
+
+// What `sandcastle-loop check` prints after the preflight passed: one line
+// per concern, each saying what is on and where it comes from.
+
+export interface CheckContext {
+  /** The start profile, undefined for the default token. */
+  profile: string | undefined;
+  /** Keychain service of the Claude token the profile selects. */
+  claudeService: string;
+  harnessVersion: string;
+  socket: string;
+}
+
+function preflightLine(config: HarnessConfig, ctx: CheckContext): string {
+  const updates =
+    config.harnessUpdates === "latest"
+      ? "follows the latest release"
+      : `pinned in ${SANDCASTLE_PACKAGE_PATH}`;
+  const sandbox =
+    config.sandbox === "host"
+      ? "host mode"
+      : `image ${config.image}, agent clone ${AGENT_REPO_PATH}`;
+  return `Preflight passed for ${config.project} (harness v${ctx.harnessVersion}, ${updates}, ${sandbox}, socket ${ctx.socket}, Claude token ${ctx.profile ?? "default"}: ${ctx.claudeService}).`;
+}
+
+function reviewLine(config: HarnessConfig, profile: string | undefined): string {
+  const review = config.review;
+  if (!review) return 'Review phase: off ("review": false in the config).';
+  const findings =
+    review.fixRounds > 0
+      ? `blocking and major findings get up to ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"} on ${config.model}, then the PR is labelled ${config.labels.needsHuman}.`
+      : "blocking findings become issues (fixRounds 0).";
+  return `Review phase: on, ${review.model} on the start profile (${profile ?? "default"}), after every ${review.when}; ${findings}`;
+}
+
+function issueTextLine(config: HarnessConfig): string {
+  const by = config.trustedAuthors
+    ? `${config.trustedAuthors.join(", ")} (trustedAuthors)`
+    : "the repo owner (resolved at start; set trustedAuthors for others)";
+  return `Issue text: the agent and the reviewer see titles, bodies and comments by ${by} and by the agent's own login; the rest is left out and counted.`;
+}
+
+function telemetryLine(config: HarnessConfig): string {
+  const telemetry = config.telemetry;
+  if (!telemetry) return "Telemetry: off (no 'telemetry' in the config).";
+  return `Telemetry: on, OTLP to ${telemetry.endpoint} (header from Keychain ${telemetry.headerKeychainService}, prompts ${telemetry.logUserPrompts ? "included" : "not included"}).`;
+}
+
+function sandboxSecretsLine(config: HarnessConfig): string {
+  const names = Object.keys(config.keychain.sandboxSecrets);
+  return names.length > 0
+    ? `Sandbox secrets: ${names.join(", ")} (from the Keychain, values never printed).`
+    : "Sandbox secrets: none (keychain.sandboxSecrets).";
+}
+
+function timeCapLine(config: HarnessConfig): string {
+  return config.maxHours === undefined
+    ? `Time cap: off (no 'maxHours' in the config; maxRuns=${config.maxRuns} caps attempts, not time).`
+    : `Time cap: maxHours=${config.maxHours}, the loop stops at the deadline instead of starting or waiting for another run.`;
+}
+
+function costLine(config: HarnessConfig): string {
+  const overrides = Object.keys(config.pricing).length;
+  const price = resolveModelPrice(config.model, config.pricing);
+  const estimate = price
+    ? `$${price.input}/$${price.output} per MTok for ${config.model}`
+    : `off, no price for ${config.model} (add it under 'pricing' in ${CONFIG_PATH})`;
+  return `Cost estimate: ${estimate}${overrides > 0 ? `, ${overrides} price override(s) from config` : ""}.`;
+}
+
+export function checkLines(config: HarnessConfig, ctx: CheckContext): string[] {
+  return [
+    preflightLine(config, ctx),
+    reviewLine(config, ctx.profile),
+    issueTextLine(config),
+    telemetryLine(config),
+    sandboxSecretsLine(config),
+    notifyLine(config),
+    timeCapLine(config),
+    `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
+    costLine(config),
+  ];
+}

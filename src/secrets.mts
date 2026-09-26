@@ -17,7 +17,7 @@ import type { HarnessConfig } from "./config.mts";
 export const SECRET_ENV_PREFIX = "SANDCASTLE_SECRET_";
 
 /** Prefix of the environment variables the launcher hands the notify secrets over in. */
-export const NOTIFY_SECRET_ENV_PREFIX = "SANDCASTLE_NOTIFY_SECRET_";
+const NOTIFY_SECRET_ENV_PREFIX = "SANDCASTLE_NOTIFY_SECRET_";
 
 /** Environment names the harness sets itself; a secret must not shadow them. */
 export const RESERVED_SECRET_NAMES = ["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"];

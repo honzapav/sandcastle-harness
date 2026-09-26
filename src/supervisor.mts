@@ -126,13 +126,79 @@ function requireToken(name: string): string {
  * differ there) makes that removal fail and run() reject, although the
  * agent's work is done and pushed.
  */
-export function isWorktreeCleanupError(message: string): boolean {
+function isWorktreeCleanupError(message: string): boolean {
   return /is not a working tree/i.test(message);
 }
 
-/** The first of `signals` in the agent's streamed text; sandcastle's own order of precedence. */
-function signalIn(text: string, signals: string | string[]): string | undefined {
-  return (Array.isArray(signals) ? signals : [signals]).find((signal) => text.includes(signal));
+/**
+ * The result of an agent run that rejected on the worktree cleanup after it
+ * ended: its streamed text, and the first of `signals` in it (sandcastle's
+ * own order of precedence). Rethrows any other error, a stream without a
+ * signal, and a run whose work `done()` does not confirm.
+ */
+function afterCleanupFailure(
+  error: unknown,
+  streamed: string,
+  signals: string | string[],
+  done: () => boolean,
+): AgentRunResult {
+  const signal = (Array.isArray(signals) ? signals : [signals]).find((s) => streamed.includes(s));
+  if (!isWorktreeCleanupError((error as Error).message) || signal === undefined || !done())
+    throw error;
+  return { stdout: streamed, completionSignal: signal, iterations: [], commits: [] };
+}
+
+/** Collects the agent's streamed text: a rejected run() returns none of it. */
+function textCollector(): {
+  onAgentStreamEvent: (event: { type: string; message?: string }) => void;
+  text: () => string;
+} {
+  let text = "";
+  return {
+    onAgentStreamEvent: (event) => {
+      if (event.type === "text") text += `${event.message}\n`;
+    },
+    text: () => text,
+  };
+}
+
+const prList = (numbers: number[]) => numbers.map((pr) => `#${pr}`).join(" ");
+
+/**
+ * Sandcastle takes the first signal of the list the output contains: a
+ * review that asks for a fix round must not end as done because it also
+ * echoed the done signal.
+ */
+function reviewSignalsFor(fixRounds: number): string | string[] {
+  return fixRounds > 0 ? [FIX_NEEDED_SIGNAL, REVIEW_DONE_SIGNAL] : REVIEW_DONE_SIGNAL;
+}
+
+/** Every PR has a review whose time `reviewedAt` gives (ISO, "" for none) at or after `since`. */
+function reviewedSince(prs: number[], reviewedAt: (pr: number) => string, since: number): boolean {
+  return (
+    prs.length > 0 &&
+    prs.every((pr) => {
+      const at = Date.parse(reviewedAt(pr));
+      return Number.isFinite(at) && at >= since;
+    })
+  );
+}
+
+/**
+ * The PRs a fix round takes: those the reviewer named, as far as it
+ * reviewed them, else every PR it reviewed. Without any list (gh failing)
+ * the reviewer's word is all there is. `ignored` are the named ones dropped.
+ */
+function resolveFixTargets(
+  named: number[],
+  reviewed: number[],
+): { targets: number[]; ignored: number[] } {
+  if (reviewed.length === 0) return { targets: named, ignored: [] };
+  const kept = named.filter((pr) => reviewed.includes(pr));
+  return {
+    targets: kept.length > 0 ? kept : reviewed,
+    ignored: named.filter((pr) => !reviewed.includes(pr)),
+  };
 }
 
 /** The slice of sandcastle's per-iteration result the supervisor reads. */
@@ -497,37 +563,27 @@ export async function runSupervisor(
   ): Promise<void> {
     // gh failing now leaves the prompt's own fallback: the batch branch's PR.
     const openNow = listOpenPullRequests(ghOutput);
-    const prs = openNow ? reviewTargets(reviewBaseline, openNow, branch) : [];
-    const batchPrs = () =>
-      (openNow ?? listOpenPullRequests(ghOutput) ?? [])
-        .filter((pr) => pr.head === branch)
-        .map((pr) => pr.number);
+    const prs = reviewTargets(reviewBaseline, openNow ?? [], branch);
+    // What the review covers: the PRs it was given, or the batch branch's.
+    const reviewed = () =>
+      prs.length > 0
+        ? prs
+        : (listOpenPullRequests(ghOutput) ?? [])
+            .filter((pr) => pr.head === branch)
+            .map((pr) => pr.number);
     const promptFile = writeReviewPrompt(config, repoRoot, trusted.logins, prs);
-    const prList = (numbers: number[]) => numbers.map((pr) => `#${pr}`).join(" ");
     const covered = prs.length > 0 ? `, PRs ${prList(prs)}` : "";
-    // Sandcastle takes the first signal of the list the output contains: a
-    // review that asks for a fix round must not end as done because it
-    // also echoed the done signal.
-    const reviewSignals =
-      review.fixRounds > 0 ? [FIX_NEEDED_SIGNAL, REVIEW_DONE_SIGNAL] : REVIEW_DONE_SIGNAL;
+    const reviewSignals = reviewSignalsFor(review.fixRounds);
 
     // A review is done when it is posted: a worktree cleanup failing after
     // that does not make it a failed review. The signal comes from the
     // agent's streamed text, since a rejected run() returns nothing.
-    function reviewPosted(since: Date): boolean {
-      const covered = prs.length > 0 ? prs : batchPrs();
-      return (
-        covered.length > 0 &&
-        covered.every((pr) => {
-          const at = Date.parse(lastTrustedReviewAt(pr));
-          return Number.isFinite(at) && at >= since.getTime();
-        })
-      );
-    }
+    const reviewPosted = (since: number): boolean =>
+      reviewedSince(reviewed(), lastTrustedReviewAt, since);
 
     async function reviewOn(model: string, name: string): Promise<AgentRunResult> {
       const startedAt = Date.now();
-      let streamed = "";
+      const streamed = textCollector();
       const agentRun = runAgent({
         name,
         cwd: agentRepo,
@@ -551,29 +607,19 @@ export async function runSupervisor(
         logging: {
           type: "file",
           path: agentLogPath(repoRoot, branch, loopStartedAt, name),
-          onAgentStreamEvent: (event) => {
-            if (event.type === "text") streamed += `${event.message}\n`;
-          },
+          onAgentStreamEvent: streamed.onAgentStreamEvent,
         },
         hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
       });
-      let result: AgentRunResult;
-      try {
-        result = await agentRun;
-      } catch (e) {
-        const message = (e as Error).message;
-        const signal = signalIn(streamed, reviewSignals);
-        if (
-          !isWorktreeCleanupError(message) ||
-          signal === undefined ||
-          !reviewPosted(new Date(startedAt))
-        )
-          throw e;
-        log(
-          `Worktree cleanup failed after the review ended (${message.slice(0, 200)}); the review is posted, so it counts.`,
+      const result = await agentRun.catch((e: Error) => {
+        const recovered = afterCleanupFailure(e, streamed.text(), reviewSignals, () =>
+          reviewPosted(startedAt),
         );
-        result = { stdout: streamed, completionSignal: signal, iterations: [], commits: [] };
-      }
+        log(
+          `Worktree cleanup failed after the review ended (${e.message.slice(0, 200)}); the review is posted, so it counts.`,
+        );
+        return recovered;
+      });
       const reviewMs = Date.now() - startedAt;
       const usage = result.iterations.reduce(
         (total, iteration) =>
@@ -608,17 +654,15 @@ export async function runSupervisor(
           : `Review after fix round ${round}/${review.fixRounds} starting (model=${review.model}, branch=${branch}${covered}).`;
       log(startMessage);
       await notify("review-started", startMessage);
+      const fallback = async (e: Error): Promise<AgentRunResult> => {
+        if (!review.fallbackModel || !isLimitError(e.message)) throw e;
+        const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
+        log(fallbackMessage);
+        await notify("review-started", fallbackMessage);
+        return reviewOn(review.fallbackModel, name);
+      };
       try {
-        try {
-          return await reviewOn(review.model, name);
-        } catch (e) {
-          const message = (e as Error).message;
-          if (!review.fallbackModel || !isLimitError(message)) throw e;
-          const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
-          log(fallbackMessage);
-          await notify("review-started", fallbackMessage);
-          return await reviewOn(review.fallbackModel, name);
-        }
+        return await reviewOn(review.model, name).catch(fallback);
       } catch (e) {
         const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
         log(message);
@@ -636,7 +680,7 @@ export async function runSupervisor(
       await notify("fix-started", startMessage);
       try {
         const startedAt = Date.now();
-        let streamed = "";
+        const streamed = textCollector();
         const agentRun = runAgent({
           name,
           cwd: agentRepo,
@@ -659,25 +703,18 @@ export async function runSupervisor(
           logging: {
             type: "file",
             path: agentLogPath(repoRoot, branch, loopStartedAt, name),
-            onAgentStreamEvent: (event) => {
-              if (event.type === "text") streamed += `${event.message}\n`;
-            },
+            onAgentStreamEvent: streamed.onAgentStreamEvent,
           },
           hooks: { sandbox: { onSandboxReady: implementSetup } },
         });
         // Like the review: a fix round that pushed and signalled is done,
         // whatever the worktree cleanup after it says.
-        const result = await agentRun.catch((e: Error): AgentRunResult => {
-          if (!isWorktreeCleanupError(e.message) || !streamed.includes(FIX_DONE_SIGNAL)) throw e;
+        const result = await agentRun.catch((e: Error) => {
+          const recovered = afterCleanupFailure(e, streamed.text(), FIX_DONE_SIGNAL, () => true);
           log(
             `Worktree cleanup failed after fix round ${round} ended (${e.message.slice(0, 200)}); the round counts.`,
           );
-          return {
-            stdout: streamed,
-            completionSignal: FIX_DONE_SIGNAL,
-            iterations: [],
-            commits: [],
-          };
+          return recovered;
         });
         const usage = result.iterations.reduce(
           (total, iteration) =>
@@ -721,41 +758,27 @@ export async function runSupervisor(
       await notify("needs-human", message);
     }
 
+    /** The PRs the review asks a fix round for; logs the numbers it did not review. */
+    function fixTargetsOf(result: AgentRunResult): number[] {
+      const { targets, ignored } = resolveFixTargets(fixTargetsIn(result.stdout), reviewed());
+      if (ignored.length > 0)
+        log(`The reviewer named PRs it did not review (${prList(ignored)}); ignored.`);
+      return targets;
+    }
+
+    const leftAfterRounds = `Blocking or major review findings left after ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"}`;
     for (let round = 0; ; round++) {
       const result = await reviewRound(round);
       // A review that asks for nothing confirms the fix rounds before it; a
       // failed one leaves them open for the batch summary.
-      if (result !== undefined && result.completionSignal !== FIX_NEEDED_SIGNAL)
-        openFixRounds.clear();
-      if (result?.completionSignal !== FIX_NEEDED_SIGNAL) return;
-      // The PRs the reviewer named, as far as it reviewed them; failing
-      // that, every PR it reviewed, and failing that too, the batch branch's
-      // PR. A number it did not review never gets a fix round or a label.
-      const reviewed = prs.length > 0 ? prs : batchPrs();
-      const named = fixTargetsIn(result.stdout);
-      // Without any list (gh failing) the reviewer's word is all there is.
-      const kept = reviewed.length > 0 ? named.filter((pr) => reviewed.includes(pr)) : named;
-      if (kept.length < named.length)
-        log(
-          `The reviewer named PRs it did not review (${prList(named.filter((pr) => !kept.includes(pr)))}); ignored.`,
-        );
-      const targets = kept.length > 0 ? kept : reviewed;
-      if (round >= review.fixRounds) {
-        await handToHuman(
-          targets,
-          `Blocking or major review findings left after ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"}`,
-        );
-        return;
-      }
-      for (const pr of targets)
-        openFixRounds.set(
-          pr,
-          `fix round ${round + 1}/${review.fixRounds} not confirmed by a review`,
-        );
-      if (!(await fixRound(round + 1, targets))) {
-        await handToHuman(targets, `Fix round ${round + 1} failed with review findings open`);
-        return;
-      }
+      if (result === undefined) return;
+      if (result.completionSignal !== FIX_NEEDED_SIGNAL) return openFixRounds.clear();
+      const targets = fixTargetsOf(result);
+      if (round >= review.fixRounds) return handToHuman(targets, leftAfterRounds);
+      const pending = `fix round ${round + 1}/${review.fixRounds} not confirmed by a review`;
+      for (const pr of targets) openFixRounds.set(pr, pending);
+      if (!(await fixRound(round + 1, targets)))
+        return handToHuman(targets, `Fix round ${round + 1} failed with review findings open`);
     }
   }
 

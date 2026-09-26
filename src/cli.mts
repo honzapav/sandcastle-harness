@@ -5,9 +5,9 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENT_REPO_PATH, hostGitEnv } from "./agentrepo.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
+import { checkLines } from "./check.mts";
 import {
   CLAUDE_HOME_PATH,
-  CONFIG_PATH,
   ConfigError,
   type HarnessConfig,
   LOOP_LOG_PATH,
@@ -43,8 +43,6 @@ import {
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
-import { notifyLine } from "./notify.mts";
-import { resolveModelPrice } from "./pricing.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
@@ -549,82 +547,43 @@ function loadConfigOrUpdate(command: string): HarnessConfig {
   }
 }
 
+function check(config: HarnessConfig, profile: string | undefined): void {
+  const claudeService = preflight(config, profile);
+  const ctx = {
+    profile,
+    claudeService,
+    harnessVersion: installedHarnessVersion(),
+    socket: socket(config),
+  };
+  for (const line of checkLines(config, ctx)) console.log(line);
+}
+
+type Command = (
+  config: HarnessConfig,
+  profile: string | undefined,
+  reviewOnly: boolean,
+) => void | Promise<void>;
+
+const COMMANDS: Record<string, Command> = {
+  start,
+  stop: (config) => stop(config),
+  watch: (config) => watch(config),
+  status: (config) => status(config),
+  check: (config, profile) => check(config, profile),
+  // Internal: the tmux command runs this in the session.
+  run: async (config) => {
+    const { runSupervisor } = await import("./supervisor.mts");
+    await runSupervisor(config);
+  },
+};
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2).filter((arg) => arg !== "--review-only");
   const reviewOnly = process.argv.includes("--review-only");
   const command = args[0];
-  if (!command) usage();
-  const profile = args[1];
-  const config = loadConfigOrUpdate(command);
-  switch (command) {
-    case "start":
-      start(config, profile, reviewOnly);
-      return;
-    case "stop":
-      stop(config);
-      return;
-    case "watch":
-      watch(config);
-      return;
-    case "status":
-      status(config);
-      return;
-    case "check": {
-      const claudeService = preflight(config, profile);
-      const overrides = Object.keys(config.pricing).length;
-      const price = resolveModelPrice(config.model, config.pricing);
-      console.log(
-        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.harnessUpdates === "latest" ? "follows the latest release" : `pinned in ${SANDCASTLE_PACKAGE_PATH}`}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}, agent clone ${AGENT_REPO_PATH}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
-      );
-      console.log(
-        config.review
-          ? `Review phase: on, ${config.review.model} on the start profile (${profile ?? "default"}), after every ${config.review.when}; ${
-              config.review.fixRounds > 0
-                ? `blocking and major findings get up to ${config.review.fixRounds} fix round${config.review.fixRounds === 1 ? "" : "s"} on ${config.model}, then the PR is labelled ${config.labels.needsHuman}.`
-                : "blocking findings become issues (fixRounds 0)."
-            }`
-          : 'Review phase: off ("review": false in the config).',
-      );
-      console.log(
-        config.trustedAuthors
-          ? `Issue text: the agent and the reviewer see bodies and comments by ${config.trustedAuthors.join(", ")} (trustedAuthors) and by the agent's own login; the rest is left out and counted.`
-          : "Issue text: the agent and the reviewer see bodies and comments by the repo owner (resolved at start; set trustedAuthors for others) and by the agent's own login; the rest is left out and counted.",
-      );
-      console.log(
-        config.telemetry
-          ? `Telemetry: on, OTLP to ${config.telemetry.endpoint} (header from Keychain ${config.telemetry.headerKeychainService}, prompts ${config.telemetry.logUserPrompts ? "included" : "not included"}).`
-          : "Telemetry: off (no 'telemetry' in the config).",
-      );
-      const secretNames = Object.keys(config.keychain.sandboxSecrets);
-      console.log(
-        secretNames.length > 0
-          ? `Sandbox secrets: ${secretNames.join(", ")} (from the Keychain, values never printed).`
-          : "Sandbox secrets: none (keychain.sandboxSecrets).",
-      );
-      console.log(notifyLine(config));
-      console.log(
-        config.maxHours === undefined
-          ? `Time cap: off (no 'maxHours' in the config; maxRuns=${config.maxRuns} caps attempts, not time).`
-          : `Time cap: maxHours=${config.maxHours}, the loop stops at the deadline instead of starting or waiting for another run.`,
-      );
-      console.log(
-        `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
-      );
-      console.log(
-        `Cost estimate: ${price ? `$${price.input}/$${price.output} per MTok for ${config.model}` : `off, no price for ${config.model} (add it under 'pricing' in ${CONFIG_PATH})`}` +
-          `${overrides > 0 ? `, ${overrides} price override(s) from config` : ""}.`,
-      );
-      return;
-    }
-    case "run": {
-      // Internal: the tmux command runs this in the session.
-      const { runSupervisor } = await import("./supervisor.mts");
-      await runSupervisor(config);
-      return;
-    }
-    default:
-      usage();
-  }
+  const run = command === undefined ? undefined : COMMANDS[command];
+  if (!run) usage();
+  await run(loadConfigOrUpdate(command), args[1], reviewOnly);
 }
 
 main().catch((e: unknown) => {
