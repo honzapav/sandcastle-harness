@@ -31,6 +31,7 @@ with a limit message waits for the reset and resumes on the same branch).
    ```
    .sandcastle/logs/
    .sandcastle/worktrees/
+   .sandcastle/agent-repo/
    .sandcastle/node_modules/
    .sandcastle/prompt.generated.md
    .sandcastle/claude-home/
@@ -486,6 +487,40 @@ the entry, and the supervisor puts the value into the agent environment
 under `<NAME>` (container env in Docker, process env in host mode). The
 values are never in `config.json`, in argv or in `loop.log`.
 
+### The agent's clone
+
+Sandcastle bind-mounts the git dir of the repo it works on into the container,
+read-write: the agent commits into it. A hook, a `core.hooksPath` or a
+`core.fsmonitor` command written there would run on the loop machine the next
+time something there calls git, with the Keychain unlocked. So in Docker mode
+the container never sees this repo's `.git`:
+
+- The agent works in a clone of its own, `.sandcastle/agent-repo/`
+  (gitignored; created on the first start, `--no-local`, so no object file is
+  shared with this repo). Its origin is this repo's origin; the agent pushes
+  there, and this repo only fetches. The batch branch and its worktree
+  (`.sandcastle/agent-repo/.sandcastle/worktrees/`) live in the clone.
+- Before every run and every `--review-only` start the supervisor rewrites the
+  clone's `.git/config` from scratch (origin, nothing else), deletes its hooks,
+  `info/attributes`, `config.worktree` and `commondir`, fetches origin and
+  points its detached HEAD at `origin/<mainBranch>`.
+- Every git call of the launcher and the supervisor on the loop machine, and
+  sandcastle's own (worktree add, fetch, commit collection), runs with
+  `core.hooksPath=/dev/null` and `core.fsmonitor=false` through
+  `GIT_CONFIG_COUNT`, so a hook the agent writes into the clone's git dir
+  during a run does not run on the host either.
+
+`check` names the clone. `status` reads the batch branch from it. Host mode is
+unchanged: no container, the agent works in a worktree of this repo and its
+git runs this repo's hooks.
+
+What the harness cannot close on its own: the clone's git dir is still
+writable from the container while the run lasts, and sandcastle runs a few
+git commands in it on the host after the container stops (the commits of the
+run). Hooks and fsmonitor are off for those; a filter driver or another
+command-carrying config key the agent wrote would still be read there. A
+read-only git mount has to come from sandcastle (see #77).
+
 ## Prompt
 
 `prompt/core.md` is shared: context (open issues as number, title and
@@ -619,6 +654,16 @@ itself: it compares the image's creation time with the mtime of
 `.sandcastle/Dockerfile` and rebuilds when the file is newer.
 
 ## Troubleshooting
+
+- **The batch branch is not in this repo after a run.** In Docker mode the
+  agent commits in `.sandcastle/agent-repo/` and pushes to origin; `git fetch
+  origin` here brings the branch. The worktrees under `.sandcastle/worktrees/`
+  and a local batch branch from releases before 0.14.0 are no longer used:
+  `rm -rf .sandcastle/worktrees && git worktree prune`.
+- **`fatal: could not read Username` or a fetch failure at run start.** The
+  supervisor fetches origin into the agent's clone before every run with the
+  loop machine's git credentials, like `start` does for `mainBranch`; a failed
+  fetch fails the run and backs off. Check `git fetch origin` in the repo.
 
 - **`git push` → 403 while `gh auth status` looks fine.** The PAT the container
   holds cannot write to this repo. Check from inside the running container,

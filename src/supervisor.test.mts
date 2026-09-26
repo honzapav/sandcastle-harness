@@ -71,6 +71,8 @@ const baseDeps = {
   sleep: async () => {},
   openPullRequestHeads: () => [] as string[],
   ghOutput: (args: string[]) => (args[0] === "api" ? "sandcastle-bot" : "honzapav"),
+  // Docker mode clones the repo; agentrepo.test.mts covers the clone itself.
+  prepareAgentRepo: (root: string) => root,
 };
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
@@ -319,6 +321,7 @@ test("host mode runs the agent without a container, with a private Claude config
   await assert.rejects(
     runSupervisor(config, root, {
       ...baseDeps,
+      prepareAgentRepo: () => assert.fail("host mode must not clone"),
       runAgent: async (options) => {
         seen = options;
         return okResult();
@@ -329,6 +332,8 @@ test("host mode runs the agent without a container, with a private Claude config
   assert.ok(seen);
   const sandbox = seen.sandbox as unknown as { tag: string; env: Record<string, string> };
   assert.equal(sandbox.tag, "none");
+  // No container, no clone: the agent works in the host repo.
+  assert.equal(seen.cwd, root);
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, join(root, ".sandcastle", "claude-home"));
   assert.equal(sandbox.env.GH_TOKEN, process.env.GH_TOKEN);
   assert.ok(existsSync(join(root, ".sandcastle", "claude-home")));
@@ -375,6 +380,34 @@ test("docker mode keeps the container sandbox and gh auth setup-git", async () =
   assert.match(commands[1], /\$HOME\/\.claude\/close-guard\.mjs/);
   assert.equal(commands[2], "npm ci");
   assert.ok(!existsSync(join(root, ".sandcastle", "claude-home")));
+});
+
+test("docker mode runs the agent in its own clone, host git hardened", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const clone = join(root, "clone");
+  const prepared: string[] = [];
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      prepareAgentRepo: (repoRoot, mainBranch) => {
+        prepared.push(`${repoRoot} ${mainBranch}`);
+        return clone;
+      },
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(prepared, [`${root} main`]);
+  assert.equal(seen?.cwd, clone);
+  const count = Number(process.env.GIT_CONFIG_COUNT);
+  const pairs = Array.from({ length: count }, (_, i) => `${process.env[`GIT_CONFIG_KEY_${i}`]}=${process.env[`GIT_CONFIG_VALUE_${i}`]}`);
+  assert.ok(pairs.includes("core.hooksPath=/dev/null"));
+  assert.ok(pairs.includes("core.fsmonitor=false"));
 });
 
 test("logs one usage line per iteration and totals the run", async () => {

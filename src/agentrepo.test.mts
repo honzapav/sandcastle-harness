@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  AGENT_REPO_PATH,
+  agentRepoConfig,
+  HOST_GIT_CONFIG,
+  hostGitEnv,
+  prepareAgentRepo,
+} from "./agentrepo.mts";
+
+// Real git in temp dirs: a bare "origin", the host repo cloned from it, and
+// the agent's clone the supervisor would hand to sandcastle. What the
+// container can do is simulated by writing into the clone's git dir.
+
+// Tests run inside the harness's own loop too, where the supervisor may have
+// put the hardening into the environment; the control cases need plain git.
+const plainEnv = (): NodeJS.ProcessEnv => {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.startsWith("GIT_CONFIG_")) delete env[key];
+  return env;
+};
+
+function git(args: string[], cwd: string, env: NodeJS.ProcessEnv = plainEnv()): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+function makeHostRepo(): { root: string; origin: string; host: string } {
+  const root = mkdtempSync(join(tmpdir(), "agentrepo-"));
+  const origin = join(root, "origin.git");
+  const host = join(root, "host");
+  git(["init", "--quiet", "--bare", "--initial-branch=main", origin], root);
+  git(["clone", "--quiet", origin, host], root);
+  writeFileSync(join(host, "README.md"), "hello\n");
+  git(["add", "README.md"], host);
+  git(
+    ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "init"],
+    host,
+  );
+  git(["push", "--quiet", "origin", "HEAD:main"], host);
+  return { root, origin, host };
+}
+
+function plantHook(gitDir: string, name: string, marker: string): void {
+  mkdirSync(join(gitDir, "hooks"), { recursive: true });
+  const hook = join(gitDir, "hooks", name);
+  writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`);
+  chmodSync(hook, 0o755);
+}
+
+function objectInodes(gitDir: string): Set<number> {
+  const inodes = new Set<number>();
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else inodes.add(statSync(path).ino);
+    }
+  };
+  walk(join(gitDir, "objects"));
+  return inodes;
+}
+
+test("the agent clone has its own git dir, origin's url and a detached HEAD at origin/main", () => {
+  const { origin, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  assert.equal(dir, join(host, AGENT_REPO_PATH));
+  assert.notEqual(git(["rev-parse", "--absolute-git-dir"], dir), join(host, ".git"));
+  assert.equal(git(["remote", "get-url", "origin"], dir), origin);
+  assert.equal(git(["rev-parse", "HEAD"], dir), git(["rev-parse", "origin/main"], host));
+  assert.throws(() => git(["symbolic-ref", "--quiet", "HEAD"], dir));
+  // No checkout in the clone's own working tree.
+  assert.ok(!existsSync(join(dir, "README.md")));
+  // Objects are copies: no object file shares an inode with the host repo's.
+  const hostInodes = objectInodes(join(host, ".git"));
+  for (const inode of objectInodes(join(dir, ".git"))) assert.ok(!hostInodes.has(inode));
+});
+
+test("a later prepare fetches what was pushed to origin in the meantime", () => {
+  const { root, origin, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  const other = join(root, "other");
+  git(["clone", "--quiet", origin, other], root);
+  git(
+    [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.com",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "next",
+    ],
+    other,
+  );
+  git(["push", "--quiet", "origin", "HEAD:main"], other);
+  prepareAgentRepo(host, "main");
+  assert.equal(git(["rev-parse", "HEAD"], dir), git(["rev-parse", "HEAD"], other));
+});
+
+test("a hook written in the agent clone does not run on the host", () => {
+  const { root, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  const gitDir = join(dir, ".git");
+  const marker = join(root, "hook-ran");
+  const fsmonitorMarker = join(root, "fsmonitor-ran");
+  // What a compromised agent can do from the container: hooks, and config
+  // that points git at them or at a command of its own.
+  plantHook(gitDir, "post-checkout", marker);
+  const fsmonitor = join(root, "fsmonitor.sh");
+  writeFileSync(fsmonitor, `#!/bin/sh\ntouch '${fsmonitorMarker}'\n`);
+  chmodSync(fsmonitor, 0o755);
+  git(["config", "core.hooksPath", join(gitDir, "hooks")], dir);
+  git(["config", "core.fsmonitor", fsmonitor], dir);
+
+  // Control: plain git on the host would run both.
+  const control = join(root, "control");
+  git(["worktree", "add", "--quiet", "-b", "control", control, "HEAD"], dir);
+  git(["status", "--porcelain"], control);
+  assert.ok(existsSync(marker), "control: the planted hook runs under plain git");
+  assert.ok(existsSync(fsmonitorMarker), "control: the planted fsmonitor runs under plain git");
+  git(["worktree", "remove", "--force", control], dir);
+  execFileSync("rm", ["-f", marker, fsmonitorMarker]);
+
+  // The host's calls (the supervisor's and sandcastle's, via process.env) run hardened.
+  const worktree = join(dir, ".sandcastle", "worktrees", "batch");
+  git(["worktree", "add", "--quiet", "-b", "batch", worktree, "HEAD"], dir, hostGitEnv(plainEnv()));
+  git(["status", "--porcelain"], worktree, hostGitEnv(plainEnv()));
+  git(["commit", "--quiet", "--allow-empty", "-m", "x"], worktree, {
+    ...hostGitEnv(plainEnv()),
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@example.com",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@example.com",
+  });
+  assert.ok(!existsSync(marker), "the planted hook ran on the host");
+  assert.ok(!existsSync(fsmonitorMarker), "the planted fsmonitor ran on the host");
+
+  // The next prepare drops what the container wrote.
+  prepareAgentRepo(host, "main");
+  assert.ok(!existsSync(join(gitDir, "hooks", "post-checkout")));
+  assert.throws(() => git(["config", "--local", "core.hooksPath"], dir));
+  assert.throws(() => git(["config", "--local", "core.fsmonitor"], dir));
+  // The host repo itself never got a hook.
+  assert.ok(!existsSync(join(host, ".git", "hooks", "post-checkout")));
+});
+
+test("prepare replaces a symlinked config instead of writing through it", () => {
+  const { root, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  const victim = join(root, "victim.txt");
+  writeFileSync(victim, "untouched\n");
+  const config = join(dir, ".git", "config");
+  execFileSync("rm", [config]);
+  symlinkSync(victim, config);
+  prepareAgentRepo(host, "main");
+  assert.equal(readFileSync(victim, "utf8"), "untouched\n");
+  assert.ok(!lstatSync(config).isSymbolicLink());
+  assert.match(readFileSync(config, "utf8"), /\[remote "origin"\]/);
+});
+
+test("agentRepoConfig carries origin and, for sha256 repos, the object format", () => {
+  const sha1 = agentRepoConfig("https://github.com/o/r.git", "sha1");
+  assert.match(sha1, /repositoryformatversion = 0/);
+  assert.match(sha1, /url = https:\/\/github.com\/o\/r.git/);
+  assert.doesNotMatch(sha1, /extensions/);
+  const sha256 = agentRepoConfig("https://github.com/o/r.git", "sha256");
+  assert.match(sha256, /repositoryformatversion = 1/);
+  assert.match(sha256, /objectformat = sha256/);
+});
+
+test("hostGitEnv appends the hardening after existing entries and is idempotent", () => {
+  const env = hostGitEnv({
+    PATH: "/bin",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "core.hooksPath",
+    GIT_CONFIG_VALUE_0: "/tmp/hooks",
+  });
+  assert.equal(env.GIT_CONFIG_KEY_0, "core.hooksPath");
+  assert.equal(env.GIT_CONFIG_VALUE_0, "/tmp/hooks");
+  assert.equal(env.GIT_CONFIG_COUNT, String(1 + HOST_GIT_CONFIG.length));
+  HOST_GIT_CONFIG.forEach(([key, value], i) => {
+    assert.equal(env[`GIT_CONFIG_KEY_${i + 1}`], key);
+    assert.equal(env[`GIT_CONFIG_VALUE_${i + 1}`], value);
+  });
+  assert.deepEqual(hostGitEnv(env), env);
+  assert.equal(hostGitEnv({}).GIT_CONFIG_COUNT, String(HOST_GIT_CONFIG.length));
+});

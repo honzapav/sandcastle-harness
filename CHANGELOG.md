@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Docker mode: the container no longer gets the host repo's `.git`.
+  Sandcastle mounts the git dir of its repo read-write, so a hook or a
+  `core.fsmonitor` the agent wrote there ran on the loop machine at the next
+  git call. The agent now works in a clone of its own,
+  `.sandcastle/agent-repo/` (`--no-local`, origin = the repo's origin,
+  config rewritten and hooks deleted before every run), and every git call
+  of the launcher, the supervisor and sandcastle on the host runs with
+  `core.hooksPath=/dev/null` and `core.fsmonitor=false`. Add
+  `.sandcastle/agent-repo/` to the repo's `.gitignore`; the old
+  `.sandcastle/worktrees/` can go (`git worktree prune`). The batch branch
+  reaches this repo through `git fetch origin`. `check` names the clone,
+  `status` reads the branch from it. Host mode is unchanged. No new config.
 - Worker, review and fix logs carry the loop start in their name:
   `.sandcastle/logs/<branch>-<YYYYMMDDTHHMMSSZ>-worker-<run>-<call>.log`.
   Run numbers restart at every loop start and sandcastle appends, so a

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AGENT_REPO_PATH, hostGitEnv } from "./agentrepo.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
 import {
   CLAUDE_HOME_PATH,
@@ -90,9 +91,12 @@ function sessionAlive(config: HarnessConfig): boolean {
   return tmux(config, ["has-session", "-t", socket(config)]).status === 0;
 }
 
+// Git on the loop machine runs without hooks and fsmonitor (agentrepo.mts);
+// the environment matters to git only.
 function sh(command: string, args: string[]): string {
   return execFileSync(command, args, {
     encoding: "utf8",
+    env: hostGitEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 }
@@ -160,9 +164,10 @@ function checkMainTree(config: HarnessConfig): boolean {
     );
   }
   const before = sh("git", ["rev-parse", "HEAD"]);
-  spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit" });
+  spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit", env: hostGitEnv() });
   const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], {
     stdio: "inherit",
+    env: hostGitEnv(),
   });
   if (merge.status !== 0) throw new StartError(`Could not fast-forward ${main} to origin/${main}.`);
   if (sh("git", ["rev-parse", "HEAD"]) !== sh("git", ["rev-parse", `origin/${main}`])) {
@@ -495,8 +500,10 @@ function watch(config: HarnessConfig): void {
 function status(config: HarnessConfig): void {
   const batch = describeBatchBranch(config);
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
+  // Docker mode commits land in the agent's clone; host mode in this repo.
+  const repo = config.sandbox !== "host" && existsSync(AGENT_REPO_PATH) ? AGENT_REPO_PATH : ".";
   console.log(
-    `branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`,
+    `branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { cwd: repo, encoding: "utf8", env: hostGitEnv() }).stdout.trim() || "not created yet"}`,
   );
   if (existsSync(LOOP_LOG_PATH)) {
     const log = readFileSync(LOOP_LOG_PATH, "utf8");
@@ -563,7 +570,7 @@ async function main(): Promise<void> {
       const overrides = Object.keys(config.pricing).length;
       const price = resolveModelPrice(config.model, config.pricing);
       console.log(
-        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.harnessUpdates === "latest" ? "follows the latest release" : `pinned in ${SANDCASTLE_PACKAGE_PATH}`}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
+        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.harnessUpdates === "latest" ? "follows the latest release" : `pinned in ${SANDCASTLE_PACKAGE_PATH}`}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}, agent clone ${AGENT_REPO_PATH}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
       );
       console.log(
         config.review

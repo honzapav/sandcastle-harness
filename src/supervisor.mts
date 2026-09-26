@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
+import { hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import { listOpenPullRequests, openPullRequestHeads, resolveBatchBranch, reviewTargets } from "./batch.mts";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
@@ -61,9 +62,9 @@ function git(args: string[], cwd?: string): string {
 
 // Progress is measured by movement of the batch branch ref, not by run()'s
 // return value.
-function branchTip(branch: string): string {
+function branchTip(branch: string, cwd: string): string {
   try {
-    return git(["rev-parse", "--verify", "--quiet", branch]);
+    return git(["rev-parse", "--verify", "--quiet", branch], cwd);
   } catch {
     return "";
   }
@@ -118,6 +119,8 @@ export interface SupervisorDeps {
   openPullRequestHeads?: () => string[];
   /** Runs `gh` on the host and returns its trimmed stdout; throws when gh fails. */
   ghOutput?: (args: string[]) => string;
+  /** Docker mode: the agent's own clone, ready for a run; returns its path. */
+  prepareAgentRepo?: (repoRoot: string, mainBranch: string) => string;
 }
 
 export async function runSupervisor(
@@ -133,7 +136,7 @@ export async function runSupervisor(
     deps.commitMessage ??
     ((sha: string) => {
       try {
-        return git(["show", "-s", "--format=%B", sha], repoRoot);
+        return git(["show", "-s", "--format=%B", sha], agentRepo);
       } catch {
         return "";
       }
@@ -143,6 +146,15 @@ export async function runSupervisor(
   const now = deps.now ?? Date.now;
   const loopStartedAt = new Date(now());
   const config = applyEnvOverrides(baseConfig);
+  // Docker mode: the agent works in a clone of its own (agentrepo.mts), never
+  // in the host repo's .git. Its git dir is writable from the container, so
+  // every git call of this process and of sandcastle's on the host (they
+  // inherit process.env) runs with hooks and fsmonitor off. Host mode has no
+  // container: the agent's git is the host's, hooks included.
+  const inContainer = config.sandbox !== "host";
+  if (inContainer) Object.assign(process.env, hostGitEnv(process.env));
+  const prepare = deps.prepareAgentRepo ?? prepareAgentRepo;
+  let agentRepo = repoRoot;
   const batch = resolveBatchBranch(config, deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)));
   const branch = batch.branch;
   if (batch.resumed) log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
@@ -168,10 +180,11 @@ export async function runSupervisor(
   // Repo-declared secrets arrive the same way, under launcher-private names.
   const sandboxSecrets = secretEnvForAgent(config);
 
-  // Git refuses to check out one branch in two worktrees. The agent gets the
-  // batch branch in its own worktree under .sandcastle/worktrees/, so the main
-  // working tree must not sit on it.
-  const checkedOut = git(["rev-parse", "--abbrev-ref", "HEAD"]);
+  // Git refuses to check out one branch in two worktrees. In host mode the
+  // agent gets the batch branch in a worktree of the host repo under
+  // .sandcastle/worktrees/, so the main working tree must not sit on it; the
+  // docker clone's own HEAD is always detached.
+  const checkedOut = inContainer ? "" : git(["rev-parse", "--abbrev-ref", "HEAD"]);
   if (checkedOut === branch) {
     log(`The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`);
     exit(1);
@@ -359,6 +372,7 @@ export async function runSupervisor(
       const startedAt = Date.now();
       const result = await runAgent({
         name,
+        cwd: agentRepo,
         sandbox: makeSandbox({
           CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
           ...telemetryEnv(config.telemetry, {
@@ -437,6 +451,7 @@ export async function runSupervisor(
         const startedAt = Date.now();
         const result = await runAgent({
           name,
+          cwd: agentRepo,
           sandbox: makeSandbox(
             telemetryEnv(config.telemetry, { project: config.project, run: runNumber, iteration: round, profile, phase: "fix", header: otlpHeader }),
           ),
@@ -546,6 +561,7 @@ export async function runSupervisor(
       log("--review-only was given but the config has no 'review' block.");
       exit(1);
     }
+    if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
     await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
     exit(0);
   }
@@ -597,9 +613,15 @@ export async function runSupervisor(
       for (const issue of closedIssues(iterationCommits.map((commit) => commitMessage(commit.sha)))) closed.add(issue);
     };
     const startedAt = Date.now();
-    const tipBefore = branchTip(branch);
+    let tipBefore = branchTip(branch, agentRepo);
 
     try {
+      // Every run starts from a clean clone: fresh config, no hooks, origin
+      // fetched. A failed fetch fails the run like any other failure.
+      if (inContainer) {
+        agentRepo = prepare(repoRoot, config.mainBranch);
+        tipBefore = branchTip(branch, agentRepo);
+      }
       // One agent call per issue: the agent ends its turn with ISSUE_DONE and
       // the next call starts a fresh context on the same branch, which is the
       // point of the signal (a context carried from issue to issue is both the
@@ -621,6 +643,7 @@ export async function runSupervisor(
         try {
           result = await runAgent({
             name,
+            cwd: agentRepo,
             signal: controller.signal,
             logging: {
               type: "file",
@@ -715,7 +738,7 @@ export async function runSupervisor(
     // a finished run is not, so an issue about rate limiting or a test that
     // prints 429 no longer parks the loop for 30 minutes.
     if (failed && isLimitError(failed.message)) {
-      limitWaits = branchTip(branch) !== tipBefore ? 1 : limitWaits + 1;
+      limitWaits = branchTip(branch, agentRepo) !== tipBefore ? 1 : limitWaits + 1;
       if (limitWaits > 6) {
         const message = "Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.";
         log(message);
@@ -734,7 +757,7 @@ export async function runSupervisor(
     }
 
     if (failed) {
-      otherFailures = branchTip(branch) !== tipBefore ? 1 : otherFailures + 1;
+      otherFailures = branchTip(branch, agentRepo) !== tipBefore ? 1 : otherFailures + 1;
       limitWaits = 0;
       if (otherFailures > FAILURE_BACKOFFS_MIN.length) {
         const message = "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
