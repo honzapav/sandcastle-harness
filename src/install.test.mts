@@ -6,7 +6,6 @@ import { test } from "node:test";
 import {
   compareVersions,
   followsLatestRelease,
-  gitRemoteUrl,
   harnessInstallState,
   harnessSource,
   INSTALLED_PACKAGE_JSON,
@@ -116,7 +115,6 @@ test("the harness source is the git dependency without its ref", () => {
     "git+ssh://git@github.com/a/b.git",
   );
   assert.equal(harnessSource(spec("^0.3.0")), null);
-  assert.equal(gitRemoteUrl("git+https://github.com/a/b.git"), "https://github.com/a/b.git");
 });
 
 test("the latest release is the highest version tag, not the last listed", () => {

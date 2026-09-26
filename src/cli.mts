@@ -30,7 +30,6 @@ import {
 import {
   compareVersions,
   followsLatestRelease,
-  gitRemoteUrl,
   HARNESS_PACKAGE,
   harnessInstallState,
   INSTALLED_LAUNCHER,
@@ -232,11 +231,15 @@ function followLatestRelease(config: HarnessConfig): void {
 }
 
 function listReleaseTags(source: string): string {
-  const listed = spawnSync("git", ["ls-remote", "--tags", "--refs", gitRemoteUrl(source), "v*"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-    timeout: 30_000,
-  });
+  const listed = spawnSync(
+    "git",
+    ["ls-remote", "--tags", "--refs", source.replace(/^git\+/, ""), "v*"],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 30_000,
+    },
+  );
   if (listed.status === 0) return listed.stdout ?? "";
   console.log("Could not list harness releases; staying on the installed version.");
   return "";

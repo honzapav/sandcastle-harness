@@ -58,11 +58,6 @@ export function harnessSource(sandcastlePackageJson: unknown): string | null {
   return spec.replace(/#.*$/, "");
 }
 
-/** The URL `git ls-remote` takes for a `git+...` source. */
-export function gitRemoteUrl(source: string): string {
-  return source.replace(/^git\+/, "");
-}
-
 /** Negative, zero or positive as `a` is older than, equal to or newer than `b` (release versions, `X.Y.Z`). */
 export function compareVersions(a: string, b: string): number {
   const pa = versionParts(a);
