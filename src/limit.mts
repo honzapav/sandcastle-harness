@@ -22,6 +22,14 @@ export function isLimitError(text: string): boolean {
   return LIMIT_PATTERNS.some((re) => re.test(text));
 }
 
+/**
+ * A monthly spend limit: a limit, but one that resets with the billing
+ * period, so the worker loop stops instead of waiting it out.
+ */
+export function isSpendLimitError(text: string): boolean {
+  return /spend(?:ing)? limit/i.test(text);
+}
+
 const AUTH_PATTERNS = [
   // Bare 401 would also match a line number in a stack trace.
   /\b(?:error|status|http)[: ]+401\b/i,

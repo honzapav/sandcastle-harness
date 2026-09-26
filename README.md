@@ -11,7 +11,9 @@ bind-mounted git worktree, works through GitHub issues labelled
 `ready-for-agent` one per iteration, commits to a batch branch
 `ralph/backlog-YYYY-MM-DD` (continued across days while its PR is open),
 pushes, opens or updates one PR per batch and never merges. The supervisor survives Claude usage limits (a run that fails
-with a limit message waits for the reset and resumes on the same branch).
+with a limit message waits for the reset and resumes on the same branch); a
+monthly spend limit, which resets only with the billing period, stops the
+loop instead.
 
 ## Set up a repo
 
@@ -281,14 +283,17 @@ the review.
 The reviewer works from `prompt/review.md` (a repo can replace it with
 `review.prompt`) with the same project section the implementation phase gets.
 It reads every PR the run produced -- the batch branch's PR plus each open
-PR that was opened or pushed to since the loop started, such as one the
-agent opened from a side branch of its own; the review-started notification
-lists their numbers -- on two axes: against the issues they close and
+PR that was opened or pushed to since the loop started (or, after the first
+review phase, since the last one), such as one the agent opened from a side
+branch of its own; the review-started notification lists their numbers --
+on two axes: against the issues they close and
 against the specs and repo standards. The issues in its context are the ones
 those PRs close and nothing else: every `Closes #N` (or `Fixes`, `Resolves`)
 in a PR body or commit message and every `## Issue #N` section of a PR body,
-so issues other batches closed do not fill the reviewer's context. It
-verifies every claim in each PR body by running the commands it names, and
+so issues other batches closed do not fill the reviewer's context. Each
+PR's earlier reviews and comments are in the context too, by trusted
+authors only, so a review after a fix round checks the fix iteration's
+answers. It verifies every claim in each PR body by running the commands it names, and
 then:
 
 - gives each closed issue to its own subagent and checks each subagent's
@@ -306,13 +311,19 @@ then:
 
 It never edits code, commits, pushes, merges or closes an issue. A review
 that fails is a missing opinion, not a failed batch: the loop logs it,
-notifies `review-failed` and goes on.
+notifies `review-failed` and goes on. A review is decided by whether it was
+posted: when sandcastle's worktree cleanup fails after the reviewer ended
+(`... is not a working tree`) and every PR under review got a review from a
+trusted author since the phase started, the review counts, with the signal
+the reviewer streamed. A fix round that streamed `FIX_DONE` counts the same
+way.
 
 Blocking and major findings and failed checks go back to the implementing
 agent in a fix round, on the same branch, instead of waiting for the next loop
 start as issues. The reviewer names the PRs that need one
 (`<fix-prs>9 12</fix-prs>`) and ends with `<promise>FIX_NEEDED</promise>`
-instead of `REVIEW_DONE`; the supervisor then runs one iteration on `model`
+instead of `REVIEW_DONE` (a PR number it did not review is ignored); the
+supervisor then runs one iteration on `model`
 with `prompt/fix.md`, whose context is the last review each PR got from a
 trusted author and the PR's checks. The fix iteration fixes the blocking and
 major findings (a PR from another head branch in a worktree of its own,
@@ -329,7 +340,8 @@ an issue labelled `labels.ready`, starting with `Regression of #<PR>` or
 `Scope cut of #<PR>`, for the next loop start.
 
 `sandcastle-loop start <profile> --review-only` runs only the review phase on
-the current batch branch's PR, for re-reviewing after a fix. Usage lines and the
+the current batch branch's PR, for re-reviewing after a fix, and ends with
+the batch summary. Usage lines and the
 OTLP resource attributes carry `phase=implement|review|fix`, so the cost of
 the phases is separable; on the Portuni sample a review costs roughly 10-20 %
 of the implementation run it reads.
@@ -383,8 +395,9 @@ labelled), `run-finished`, `review-started`, `review-finished`,
 `review-failed`, `fix-started`, `fix-finished`, `fix-failed`, `needs-human`
 (a PR whose review findings outlived the fix rounds, now labelled),
 `complete`, `run-failed`, `limit-wait`, `stopped` (any
-terminal stop that needs a human), and `batch-summary` (last, once per loop
-end, after `complete` or `stopped`). The
+terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C), and
+`batch-summary` (last, once per loop end, after `complete` or `stopped`, and
+after a `--review-only` start). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
@@ -532,7 +545,8 @@ read-only git mount has to come from sandcastle (see #77).
 ## Prompt
 
 `prompt/core.md` is shared: context (open issues as number, title and
-labels; their bodies and comments under "Issue texts"; tracking issues with
+labels; their bodies and comments under "Issue texts", each issue cut at
+20 000 characters, titles and text by trusted authors only; tracking issues with
 their bodies; recent commits), grounding (the picked issue is read from
 "Issue texts", never with `gh issue view`), subagents (work
 that can run in parallel or independently goes to `Agent` calls; commits,

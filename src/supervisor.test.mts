@@ -966,7 +966,8 @@ test("the review phase runs as its own session on the start token, with its own 
   assert.equal(seen.length, 2);
   const review = seen[1];
   assert.match(review.promptFile ?? "", /prompt\.review\.generated\.md$/);
-  assert.deepEqual(review.completionSignal, [REVIEW_DONE_SIGNAL, FIX_NEEDED_SIGNAL]);
+  // The fix signal first: sandcastle takes the first one the output contains.
+  assert.deepEqual(review.completionSignal, [FIX_NEEDED_SIGNAL, REVIEW_DONE_SIGNAL]);
   assert.equal(review.maxIterations, 1);
   const env = (review.sandbox as unknown as { env: Record<string, string> }).env;
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, process.env.CLAUDE_CODE_OAUTH_TOKEN);
@@ -1464,9 +1465,12 @@ test("--review-only reviews the batch and exits without implementing", async () 
   }
   assert.equal(seen.length, 1);
   assert.match(seen[0].promptFile ?? "", /prompt\.review\.generated\.md$/);
+  // The summary spans several lines; only each event's first one has the separator.
   assert.deepEqual(
-    eventLines(events).map((l) => l.split("|")[0]),
-    ["review-started", "review-finished"],
+    eventLines(events)
+      .filter((l) => l.includes("|"))
+      .map((l) => l.split("|")[0]),
+    ["review-started", "review-finished", "batch-summary"],
   );
 });
 
@@ -1507,4 +1511,220 @@ test("refuses to start an agent when no trusted issue author resolves", async ()
     (e: unknown) => e instanceof ExitError && e.code === 1,
   );
   assert.equal(agentRuns, 0);
+});
+
+type RunOptions = Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0];
+
+/** Feeds the agent's streamed text to the supervisor, as sandcastle does while the agent runs. */
+function stream(options: RunOptions, message: string): void {
+  const logging = options.logging as { onAgentStreamEvent?: (event: unknown) => void } | undefined;
+  logging?.onAgentStreamEvent?.({ type: "text", message, iteration: 1, timestamp: new Date() });
+}
+
+const batchPrList = (prs: { number: number; head: string; oid: string }[]) =>
+  JSON.stringify(
+    prs.map((pr) => ({ number: pr.number, headRefName: pr.head, headRefOid: pr.oid })),
+  );
+
+test("a posted review whose worktree cleanup fails counts as finished, not failed", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 0);
+  const ghOutput = (args: string[]) => {
+    const call = args.join(" ");
+    if (call.startsWith("pr list --state open"))
+      return batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]);
+    if (call.startsWith("pr view 9 --json reviews"))
+      return new Date(Date.now() + 1000).toISOString();
+    return baseDeps.ghOutput(args);
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      runAgent: async (options) => {
+        if (phaseOf(options) === "implement") return okResult();
+        stream(options, `Review posted.\n${REVIEW_DONE_SIGNAL}`);
+        throw new Error(
+          "fatal: '/r/.sandcastle/agent-repo/.sandcastle/worktrees/test-supervisor-batch' is not a working tree",
+        );
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("review-finished|")));
+  assert.ok(!lines.some((l) => l.startsWith("review-failed|")));
+});
+
+test("a cleanup failure without a posted review is still a failed review", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 0);
+  const ghOutput = (args: string[]) => {
+    const call = args.join(" ");
+    if (call.startsWith("pr list --state open"))
+      return batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]);
+    if (call.startsWith("pr view 9 --json reviews")) return "2020-01-01T00:00:00Z";
+    return baseDeps.ghOutput(args);
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      runAgent: async (options) => {
+        if (phaseOf(options) === "implement") return okResult();
+        stream(options, REVIEW_DONE_SIGNAL);
+        throw new Error("fatal: '/r/wt' is not a working tree");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.ok(eventLines(events).some((l) => l.startsWith("review-failed|")));
+});
+
+test("a fix round whose worktree cleanup fails after FIX_DONE counts", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const phases: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: () => {},
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") {
+          stream(options, FIX_DONE_SIGNAL);
+          throw new Error("fatal: '/r/wt' is not a working tree");
+        }
+        return phases.filter((p) => p === "review").length === 1 ? fixNeeded("9") : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(phases, ["implement", "review", "fix", "review"]);
+  assert.ok(!eventLines(events).some((l) => l.startsWith("fix-failed|")));
+});
+
+test("a PR number the reviewer did not review gets no fix round", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const ghOutput = (args: string[]) =>
+    args.join(" ").startsWith("pr list --state open")
+      ? batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }])
+      : baseDeps.ghOutput(args);
+  let fixPrompt = "";
+  let reviews = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      gh: () => {},
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") {
+          fixPrompt = readFileSync(options.promptFile ?? "", "utf8");
+          return fixDone();
+        }
+        reviews++;
+        return reviews === 1 ? fixNeeded("9 9999") : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.match(fixPrompt, /for pr in 9; do gh pr view/);
+});
+
+test("a later review phase does not review a side PR again that nobody touched", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "issue", events);
+  let listed = 0;
+  const ghOutput = (args: string[]) => {
+    if (!args.join(" ").startsWith("pr list --state open")) return baseDeps.ghOutput(args);
+    listed++;
+    // Start: batch PR only. From the first review phase on: PR 12 opened in
+    // run 1, its head unchanged ever since.
+    return batchPrList(
+      listed === 1
+        ? [{ number: 9, head: "test/supervisor-batch", oid: "a" }]
+        : [
+            { number: 9, head: "test/supervisor-batch", oid: "a" },
+            { number: 12, head: "side", oid: "s" },
+          ],
+    );
+  };
+  const reviewPrompts: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      runAgent: async (options) => {
+        if (phaseOf(options) !== "review") return issueDoneResult();
+        reviewPrompts.push(readFileSync(options.promptFile ?? "", "utf8"));
+        return reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.equal(reviewPrompts.length, 2);
+  assert.match(reviewPrompts[0], /for pr in 9 12; do gh pr view/);
+  assert.match(reviewPrompts[1], /for pr in 9; do gh pr view/);
+});
+
+test("a monthly spend limit stops the worker loop instead of waiting it out", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 5);
+  const sleeps: number[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      sleep: async (ms) => void sleeps.push(ms),
+      runAgent: async () => {
+        throw new Error("claude-code exited with code 1:\nYou've hit your monthly spend limit");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(sleeps, []);
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/5 testproj",
+    "run-failed 1/5 testproj",
+    "stopped 1/5 testproj",
+    "batch-summary 1/5 testproj",
+  ]);
+});
+
+test("a stop by signal sends stopped and the batch summary", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 2);
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  let stopExit: unknown;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      onStopSignal: (handler) => {
+        onStop = handler;
+      },
+      runAgent: async () => {
+        // In production exit() ends the process inside the handler.
+        await onStop?.("SIGHUP").catch((e: unknown) => {
+          stopExit = e;
+        });
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.ok(stopExit instanceof ExitError && stopExit.code === 143);
+  assert.deepEqual(eventLines(events).slice(0, 3), [
+    "run-started 1/2 testproj",
+    "stopped 1/2 testproj",
+    "batch-summary 1/2 testproj",
+  ]);
 });

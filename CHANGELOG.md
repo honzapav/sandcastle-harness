@@ -65,19 +65,34 @@
 - The review phase covers every PR the run produced, not only the batch
   branch's: open PRs are listed at supervisor start, and a review reads the
   batch PR plus every open PR that is new or whose head moved since then
-  (a PR the agent opened from a side branch). The reviewer posts one review
-  per PR; `review-started` names the PRs. `--review-only` reads the batch PR.
+  (a PR the agent opened from a side branch); after each review phase the
+  baseline moves on, so a later phase does not review an untouched PR
+  again. The reviewer posts one review per PR; `review-started` names the
+  PRs. `--review-only` reads the batch PR. A `<fix-prs>` number the reviewer
+  did not review gets no fix round and no label; the fix signal wins over
+  an echoed done signal. The review context carries each PR's earlier
+  reviews and comments by trusted authors (and the PR body only when a
+  trusted author wrote the PR).
 - A monthly spend limit ("You've hit your monthly spend limit") counts as a
-  limit error: the review falls back to `review.fallbackModel` as it does on
-  a usage limit, and the worker loop waits instead of walking the failure
-  backoff.
+  limit error in the review: it falls back to `review.fallbackModel` as it
+  does on a usage limit. The worker loop stops on it (`stopped`, then the
+  batch summary): it resets with the billing period, not in minutes.
+- A review or fix round whose work is done no longer reads as failed when
+  sandcastle's worktree cleanup fails afterwards (`... is not a working
+  tree`, #82): the review counts when every PR under review got a trusted
+  review since the phase started, the fix round when it streamed
+  `FIX_DONE`. The reviewer and the fix iteration are told to remove only
+  their own `/tmp/pr-<PR>` worktree and never run `git worktree prune`.
+- `sandcastle-loop stop`, Ctrl-C and SIGTERM send `stopped` and the batch
+  summary; so does the end of a `--review-only` start.
 - Issue text from trusted authors only. The worker prompt carries the open
   `ready-for-agent` issues' bodies and comments itself, under "Issue texts",
   instead of sending the agent to `gh issue view <N> --comments`; tracking
   issue bodies and the review phase's closed issues go through the same
   filter. Only text by the new optional config field `trustedAuthors`
   (default: the repo owner, resolved at start) and by the agent's own login
-  is shown; the rest is counted ("3 comments by other users not shown").
+  is shown, titles included; the rest is counted ("3 comments by other
+  users not shown"). Each issue's text is cut at 20 000 characters.
   `check` says who is trusted; the supervisor logs the resolved list and
   stops when none resolves.
 

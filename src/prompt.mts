@@ -148,10 +148,11 @@ function reviewPrWords(prs: number[]): string {
  * Shell filter over PR bodies and commit messages: the issue numbers they
  * close, one per line, ascending. A closing keyword (`Closes #7`, `fixed #7`)
  * or a PR body section heading of the batch template (`## Issue #7`) counts;
- * a mention (`Regression of #7`, `see #7`) does not.
+ * a mention (`Regression of #7`, `see #7`) does not, and neither does a
+ * keyword inside a word (`prefix #7`, `unfixed #7`).
  */
 export const CLOSED_ISSUE_REFS_FILTER =
-  "grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?|## issue):? +#[0-9]+' | grep -oE '[0-9]+' | sort -un";
+  "grep -oiE '(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?|## issue):? +#[0-9]+' | grep -oE '[0-9]+' | sort -un";
 
 /**
  * Shell words for the issues the PRs under review close, read from each PR's
@@ -222,6 +223,8 @@ function findingsRoute(config: HarnessConfig): { FINDINGS_ROUTE: string; REVIEW_
       "Otherwise output:",
       "",
       REVIEW_DONE_SIGNAL,
+      "",
+      "Output exactly one of the two signals, once, and never quote the other one.",
     ].join("\n"),
   };
 }
