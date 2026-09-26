@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { claudeCode } from "@ai-hero/sandcastle";
 import type { TokenUsage } from "./pricing.mts";
@@ -15,6 +17,7 @@ import {
   sessionDurationMs,
   sessionUsageIn,
   subagentCountIn,
+  subagentUsageOf,
   withSessionUsage,
   ZERO_USAGE,
 } from "./usage.mts";
@@ -258,4 +261,40 @@ test("withSessionUsage replaces the last-message parser and adds the result tota
   ]);
   assert.equal(agent.name, "claude-code");
   assert.ok(agent.sessionStorage);
+});
+
+test("subagentUsageOf sums the subagent transcripts sandcastle copied next to the session", () => {
+  const root = mkdtempSync(join(tmpdir(), "usage-sub-"));
+  const session = join(root, "abc.jsonl");
+  writeFileSync(session, "");
+  const sub = join(root, "abc", "subagents");
+  mkdirSync(sub, { recursive: true });
+  const line = (id: string, out: number) =>
+    JSON.stringify({
+      type: "assistant",
+      isSidechain: true,
+      message: {
+        id,
+        usage: {
+          input_tokens: 1,
+          cache_creation_input_tokens: 2,
+          cache_read_input_tokens: 3,
+          output_tokens: out,
+        },
+      },
+    });
+  writeFileSync(
+    join(sub, "agent-a.jsonl"),
+    `${line("m1", 10)}\n${line("m1", 10)}\n${line("m2", 5)}\n`,
+  );
+  writeFileSync(join(sub, "agent-b.jsonl"), `${line("m3", 7)}\n`);
+  writeFileSync(join(sub, "agent-b.meta.json"), "{}");
+  assert.deepEqual(subagentUsageOf(session), {
+    inputTokens: 3,
+    cacheCreationInputTokens: 6,
+    cacheReadInputTokens: 9,
+    outputTokens: 22,
+  });
+  assert.equal(subagentUsageOf(join(root, "none.jsonl")), undefined);
+  assert.equal(subagentUsageOf(undefined), undefined);
 });

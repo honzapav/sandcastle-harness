@@ -26,7 +26,8 @@
   only the last assistant message, so a 30-minute review logged ~700
   output tokens and $0.14. Usage lines, run totals, notifications and
   `status` now sum every assistant message of the captured session (each
-  message once, subagent sidechains left out) and fall back to the totals
+  message once) plus its subagents' transcripts (priced at the iteration's
+  model) and fall back to the totals
   of the stream's `result` event when no session was captured. Costs in
   `loop.log` jump accordingly from this release on; older lines keep their
   last-message numbers. No new config.

@@ -56,6 +56,7 @@ import {
   readSessionText,
   sessionDurationMs,
   subagentCountIn,
+  subagentUsageOf,
   withSessionUsage,
   ZERO_USAGE,
 } from "./usage.mts";
@@ -387,7 +388,10 @@ export async function runSupervisor(
     for (const [index, iteration] of result.iterations.entries()) {
       const session = readSessionText(iteration.sessionFilePath);
       const only = result.iterations.length === 1;
-      const usage = addUsage(ZERO_USAGE, iteration.usage);
+      const usage = addUsage(
+        addUsage(ZERO_USAGE, iteration.usage),
+        subagentUsageOf(iteration.sessionFilePath),
+      );
       const line = formatIterationLine({
         iteration: index + 1,
         iterations: result.iterations.length,
@@ -572,7 +576,8 @@ export async function runSupervisor(
       }
       const reviewMs = Date.now() - startedAt;
       const usage = result.iterations.reduce(
-        (total, iteration) => addUsage(total, iteration.usage),
+        (total, iteration) =>
+          addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
         ZERO_USAGE,
       );
       const sessions = result.iterations.map((iteration) =>
@@ -675,7 +680,8 @@ export async function runSupervisor(
           };
         });
         const usage = result.iterations.reduce(
-          (total, iteration) => addUsage(total, iteration.usage),
+          (total, iteration) =>
+            addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
           ZERO_USAGE,
         );
         const line = formatIterationLine({

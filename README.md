@@ -232,7 +232,9 @@ own clock, both read from the captured session; an iteration whose session was n
 logs `issue=-` and `duration=-` but still counts its tokens. `subagents` is
 the number of subagents the iteration spawned (its `Agent` tool calls in the
 captured session), `-` when the session was not captured; the tokens and cost
-on the line are the main agent's and do not include the subagents'. `closing` on
+on the line include the subagents' (their transcripts, which sandcastle copies
+next to the session), priced at the iteration's model, so a subagent on a
+cheaper model is overstated. `closing` on
 the run line lists the issues the run's iterations closed: the ones whose
 `gh issue close` the supervisor saw in the stream, plus, for an iteration
 it did not, the issues named by closing keywords (`Closes #N`, `fixes #N`)

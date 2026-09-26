@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AgentProvider } from "@ai-hero/sandcastle";
 import { estimateCostUsd, type ModelPrice, type TokenUsage } from "./pricing.mts";
 
@@ -188,10 +189,14 @@ function toTokenUsage(raw: RawUsage | undefined): TokenUsage | undefined {
  * messages. sandcastle's own parser reads only the last one, which turned a
  * 30-minute review into ~700 output tokens. Claude Code writes one line per
  * content block, each repeating its message's usage, so a message counts
- * once (its last line). Sidechain lines are subagent traffic and stay out,
- * like the subagents' own transcripts.
+ * once (its last line). Sidechain lines are subagent traffic and stay out
+ * of a main session; a subagent's own transcript is all sidechain, so it is
+ * read with `sidechain: true` (subagentUsageOf).
  */
-export function sessionUsageIn(jsonl: string): TokenUsage | undefined {
+export function sessionUsageIn(
+  jsonl: string,
+  options: { sidechain?: boolean } = {},
+): TokenUsage | undefined {
   const byMessage = new Map<string, TokenUsage>();
   for (const line of jsonl.split("\n")) {
     if (!line.startsWith("{") || !line.includes('"assistant"')) continue;
@@ -207,7 +212,7 @@ export function sessionUsageIn(jsonl: string): TokenUsage | undefined {
     } catch {
       continue;
     }
-    if (entry.type !== "assistant" || entry.isSidechain === true) continue;
+    if (entry.type !== "assistant" || (entry.isSidechain === true && !options.sidechain)) continue;
     const usage = toTokenUsage(entry.message?.usage);
     if (!usage) continue;
     byMessage.set(
@@ -246,6 +251,30 @@ export function withSessionUsage<A extends AgentProvider>(agent: A): A {
     },
     parseSessionUsage: sessionUsageIn,
   };
+}
+
+/**
+ * Tokens of the subagents a captured session ran. sandcastle copies their
+ * transcripts next to the session, `<session id>/subagents/agent-*.jsonl`;
+ * undefined when there are none. They are priced at the iteration's model,
+ * which overstates the cost of a subagent on a cheaper one.
+ */
+export function subagentUsageOf(sessionFilePath: string | undefined): TokenUsage | undefined {
+  if (!sessionFilePath?.endsWith(".jsonl")) return undefined;
+  const dir = join(sessionFilePath.slice(0, -".jsonl".length), "subagents");
+  let files: string[];
+  try {
+    files = readdirSync(dir).filter((name) => name.startsWith("agent-") && name.endsWith(".jsonl"));
+  } catch {
+    return undefined;
+  }
+  let total: TokenUsage | undefined;
+  for (const file of files) {
+    const text = readSessionText(join(dir, file));
+    const usage = text === undefined ? undefined : sessionUsageIn(text, { sidechain: true });
+    if (usage) total = addUsage(total ?? ZERO_USAGE, usage);
+  }
+  return total;
 }
 
 /** Session JSONL from the host store; a missing or unreadable file is not worth failing a run over. */
