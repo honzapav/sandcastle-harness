@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
 
 - Docker mode: the container reaches the outside only through an allowlist
   proxy, on by default. It holds the Claude and GitHub tokens, and so does
