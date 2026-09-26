@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
+import { resolveTrustedAuthors } from "./authors.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
 import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, applyEnvOverrides, type HarnessConfig } from "./config.mts";
@@ -99,6 +100,8 @@ export interface SupervisorDeps {
   now?: () => number;
   /** Head branches of open PRs (batch branch resume); production asks gh. */
   openPullRequestHeads?: () => string[];
+  /** Runs `gh` on the host and returns its trimmed stdout; throws when gh fails. */
+  ghOutput?: (args: string[]) => string;
 }
 
 export async function runSupervisor(
@@ -119,6 +122,8 @@ export async function runSupervisor(
         return "";
       }
     });
+  const ghOutput =
+    deps.ghOutput ?? ((args: string[]) => execFileSync("gh", args, { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
   const now = deps.now ?? Date.now;
   const config = applyEnvOverrides(baseConfig);
   const batch = resolveBatchBranch(config, deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)));
@@ -154,11 +159,31 @@ export async function runSupervisor(
     exit(1);
   }
 
-  const promptFile = writePrompt(config, repoRoot);
+  // Issue text by anyone else never reaches a prompt: the repo may be
+  // public, and a comment the agent reads is an instruction to it.
+  const lookup = (args: string[]): string | undefined => {
+    try {
+      return ghOutput(args) || undefined;
+    } catch (e) {
+      log(`gh ${args.join(" ")} failed: ${(e as Error).message}`);
+      return undefined;
+    }
+  };
+  const trusted = resolveTrustedAuthors(config.trustedAuthors, {
+    owner: () => lookup(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
+    self: () => lookup(["api", "user", "--jq", ".login"]),
+  });
+  if (trusted.logins.length === 0) {
+    log("No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.");
+    exit(1);
+  }
+  log(trusted.description);
+
+  const promptFile = writePrompt(config, repoRoot, trusted.logins);
   // The review phase reads the batch as its own session, without the
   // implementation phase's context, on the same account: the loop's limits
   // are the account's limits, whichever phase spends them.
-  const reviewPromptFile = config.review ? writeReviewPrompt(config, repoRoot) : undefined;
+  const reviewPromptFile = config.review ? writeReviewPrompt(config, repoRoot, trusted.logins) : undefined;
   const reviewOnly = process.env[REVIEW_ONLY_ENV] === "1";
 
   // The tokens travel as agent environment, never via files. Docker: container

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { trustedJqDef } from "./authors.mts";
 import { GENERATED_PROMPT_PATH, GENERATED_REVIEW_PROMPT_PATH, type HarnessConfig } from "./config.mts";
 
 const CORE_PATH = fileURLToPath(new URL("../prompt/core.md", import.meta.url));
@@ -62,8 +63,14 @@ function instructionsNote(file: string): string {
   return `Read \`${file}\` once, at the start of the iteration: it is the repo's instruction file (dev loop, conventions, security rules, gotchas) and nothing puts it in your context for you.`;
 }
 
-function placeholderValues(config: HarnessConfig, project: string, optional: Record<string, string | undefined>): Record<string, string> {
+function placeholderValues(
+  config: HarnessConfig,
+  project: string,
+  optional: Record<string, string | undefined>,
+  trusted: string[],
+): Record<string, string> {
   return {
+    TRUSTED_JQ: trustedJqDef(trusted),
     INSTRUCTIONS_NOTE: instructionsNote(config.instructionsFile),
     LABEL_READY: config.labels.ready,
     LABEL_TRACKING: config.labels.tracking,
@@ -94,11 +101,13 @@ function render(core: string, values: Record<string, string>, signals: string[])
  * Prompt = shared core + the repo's project section. Placeholders in the core
  * are filled here; `{{SCOPE}}` is left for sandcastle's promptArgs so the
  * shell expressions in the core stay verbatim for sandcastle to expand.
+ * `trusted` are the logins whose issue text the expressions let through
+ * (resolveTrustedAuthors); an empty list shows no issue text at all.
  */
-export function assemblePrompt(config: HarnessConfig, repoRoot: string): string {
+export function assemblePrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(CORE_PATH, "utf8"), optional);
-  const values = placeholderValues(config, projectSection(config, repoRoot), optional);
+  const values = placeholderValues(config, projectSection(config, repoRoot), optional, trusted);
   return render(core, values, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
 }
 
@@ -108,27 +117,27 @@ export function assemblePrompt(config: HarnessConfig, repoRoot: string): string 
  * gets: the reviewer reads the batch against the repo's standards, so it
  * needs them in the same words.
  */
-export function assembleReviewPrompt(config: HarnessConfig, repoRoot: string): string {
+export function assembleReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
   const path = config.review?.prompt ? resolve(repoRoot, config.review.prompt) : REVIEW_PATH;
   if (!existsSync(path)) throw new Error(`review prompt ${config.review?.prompt} not found`);
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(path, "utf8"), optional);
-  const values = placeholderValues(config, projectSection(config, repoRoot), optional);
+  const values = placeholderValues(config, projectSection(config, repoRoot), optional, trusted);
   return render(core, values, [REVIEW_DONE_SIGNAL]);
 }
 
 /** Writes the assembled prompt to `.sandcastle/prompt.generated.md`; returns its absolute path. */
-export function writePrompt(config: HarnessConfig, repoRoot: string): string {
+export function writePrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
   const path = resolve(repoRoot, GENERATED_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, assemblePrompt(config, repoRoot));
+  writeFileSync(path, assemblePrompt(config, repoRoot, trusted));
   return path;
 }
 
 /** Writes the review prompt next to it; returns its absolute path. */
-export function writeReviewPrompt(config: HarnessConfig, repoRoot: string): string {
+export function writeReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
   const path = resolve(repoRoot, GENERATED_REVIEW_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, assembleReviewPrompt(config, repoRoot));
+  writeFileSync(path, assembleReviewPrompt(config, repoRoot, trusted));
   return path;
 }

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { isLogin } from "./authors.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES } from "./secrets.mts";
@@ -83,6 +84,12 @@ export interface HarnessConfig {
   pricing: Record<string, ModelPrice>;
   /** Commit message prefix; also the completion marker's grep key. */
   commitPrefix: string;
+  /**
+   * GitHub logins whose issue bodies and comments the prompts show the agent
+   * and the reviewer; the agent's own login is always added. Unset: the repo
+   * owner, resolved at start.
+   */
+  trustedAuthors?: string[];
   /**
    * Values for the optional sentences of the prompt core. A value that is
    * absent removes its sentence from the prompt, so no project carries a rule
@@ -213,6 +220,7 @@ export const KNOWN_KEYS = {
     "labels",
     "pricing",
     "commitPrefix",
+    "trustedAuthors",
     "promptVars",
     "promptProject",
     "instructionsFile",
@@ -424,6 +432,16 @@ function telemetry(value: unknown): TelemetryConfig | undefined {
   };
 }
 
+function trustedAuthors(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  const list = stringList(value, "trustedAuthors");
+  if (list.length === 0)
+    throw new ConfigError("trustedAuthors must name at least one GitHub login; leave it out for the repo owner");
+  const invalid = list.filter((login) => !isLogin(login));
+  if (invalid.length > 0) throw new ConfigError(`trustedAuthors: not a GitHub login: ${invalid.join(", ")}`);
+  return list;
+}
+
 function promptVars(value: unknown): HarnessConfig["promptVars"] {
   if (value === undefined) return {};
   if (!isRecord(value)) throw new ConfigError("promptVars must be an object");
@@ -540,6 +558,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     labels,
     pricing: pricing(raw.pricing),
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
+    trustedAuthors: trustedAuthors(raw.trustedAuthors),
     promptVars: promptVars(raw.promptVars),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     instructionsFile: nonEmptyString(

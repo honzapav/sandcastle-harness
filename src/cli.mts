@@ -571,6 +571,11 @@ async function main(): Promise<void> {
           : 'Review phase: off ("review": false in the config).',
       );
       console.log(
+        config.trustedAuthors
+          ? `Issue text: the agent and the reviewer see bodies and comments by ${config.trustedAuthors.join(", ")} (trustedAuthors) and by the agent's own login; the rest is left out and counted.`
+          : "Issue text: the agent and the reviewer see bodies and comments by the repo owner (resolved at start; set trustedAuthors for others) and by the agent's own login; the rest is left out and counted.",
+      );
+      console.log(
         config.telemetry
           ? `Telemetry: on, OTLP to ${config.telemetry.endpoint} (header from Keychain ${config.telemetry.headerKeychainService}, prompts ${config.telemetry.logUserPrompts ? "included" : "not included"}).`
           : "Telemetry: off (no 'telemetry' in the config).",

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Issue text from trusted authors only. The worker prompt carries the open
+  `ready-for-agent` issues' bodies and comments itself, under "Issue texts",
+  instead of sending the agent to `gh issue view <N> --comments`; tracking
+  issue bodies and the review phase's closed issues go through the same
+  filter. Only text by the new optional config field `trustedAuthors`
+  (default: the repo owner, resolved at start) and by the agent's own login
+  is shown; the rest is counted ("3 comments by other users not shown").
+  `check` says who is trusted; the supervisor logs the resolved list and
+  stops when none resolves.
+
 ## 0.13.1
 
 - `start` and `check` update the harness before giving up on a config they

@@ -107,6 +107,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
+| `trustedAuthors` | repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset: the repo owner, resolved with `gh` at start (an organisation owner writes no comments, so an org repo sets this). Other authors' text is left out and counted — see Prompt |
 | `promptVars` | `{}` | Values for the optional sentences of the prompt core: `runtimeTargets` (array), `lessonsDoc` (path), `evidenceCommands` (array). An unset one removes its sentence — see Prompt |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `instructionsFile` | `CLAUDE.md` | The repo's agent instruction file. `CLAUDE.md` is injected by Claude Code, so the prompt says not to read it again; any other name (`AGENTS.md`) the prompt tells the agent to read once at the start of the iteration |
@@ -427,8 +428,9 @@ values are never in `config.json`, in argv or in `loop.log`.
 ## Prompt
 
 `prompt/core.md` is shared: context (open issues as number, title and
-labels; tracking issues with their bodies; recent commits), grounding (the
-picked issue is read with `gh issue view <N> --comments`), subagents (work
+labels; their bodies and comments under "Issue texts"; tracking issues with
+their bodies; recent commits), grounding (the picked issue is read from
+"Issue texts", never with `gh issue view`), subagents (work
 that can run in parallel or independently goes to `Agent` calls; commits,
 PR and issue close stay with the main agent), issue selection, workflow,
 rules, done. The repo's
@@ -437,6 +439,19 @@ repo: the gate command, test locations, what counts as documentation, repo
 rules (UI language, security boundaries, what only a human can verify). The
 assembled prompt is written to `.sandcastle/prompt.generated.md` at each
 supervisor start; do not edit it.
+
+Issue text reaches the agent only from trusted authors. A public repo lets
+anyone comment on a `ready-for-agent` issue, and a comment the agent reads is
+an instruction to it. At start the supervisor resolves `trustedAuthors` (or
+the repo owner) plus the login of the agent's GitHub token, logs the list in
+`loop.log`, and bakes it into the `jq` filters of the prompts' shell
+expressions: issue bodies, comments and tracking issue bodies by anyone else
+are replaced by a note (`(3 comments by other users not shown.)`), and the
+review phase's context of closed issues gets the same filter
+(`commentsNotShown`). The prompts tell both agents never to read issue text
+through `gh issue view` or the API. When no login resolves (no
+`trustedAuthors`, `gh repo view` failing), the supervisor stops instead of
+running an agent that sees no issue text.
 
 The core also carries what "done" means: an issue's numbered items are its
 done-list (a partial leaves the issue open with a comment naming the item),

@@ -84,6 +84,17 @@ test("notify is optional and must be a non-empty string", () => {
   assert.throws(() => normalizeConfig({ ...minimal, notify: 42 }), /notify/);
 });
 
+test("trustedAuthors is optional and holds GitHub logins", () => {
+  assert.equal(normalizeConfig(minimal).trustedAuthors, undefined);
+  assert.deepEqual(normalizeConfig({ ...minimal, trustedAuthors: ["honzapav", "renovate[bot]"] }).trustedAuthors, [
+    "honzapav",
+    "renovate[bot]",
+  ]);
+  assert.throws(() => normalizeConfig({ ...minimal, trustedAuthors: [] }), /at least one GitHub login/);
+  assert.throws(() => normalizeConfig({ ...minimal, trustedAuthors: "honzapav" }), /trustedAuthors must be an array/);
+  assert.throws(() => normalizeConfig({ ...minimal, trustedAuthors: ["a'b"] }), /not a GitHub login: a'b/);
+});
+
 test("refuses secrets in sandboxEnv", () => {
   assert.throws(
     () => normalizeConfig({ ...minimal, sandboxEnv: { GH_TOKEN: "abc" } }),

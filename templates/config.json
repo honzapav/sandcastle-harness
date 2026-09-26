@@ -31,6 +31,7 @@
   },
   "pricing": {},
   "commitPrefix": "RALPH",
+  "trustedAuthors": ["honzapav"],
   "promptVars": {},
   "promptProject": ".sandcastle/prompt.project.md",
   "instructionsFile": "CLAUDE.md",

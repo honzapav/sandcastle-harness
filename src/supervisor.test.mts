@@ -70,6 +70,7 @@ const baseDeps = {
   },
   sleep: async () => {},
   openPullRequestHeads: () => [] as string[],
+  ghOutput: (args: string[]) => (args[0] === "api" ? "sandcastle-bot" : "honzapav"),
 };
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
@@ -1036,4 +1037,43 @@ test("--review-only reviews the batch and exits without implementing", async () 
     eventLines(events).map((l) => l.split("|")[0]),
     ["review-started", "review-finished"],
   );
+});
+
+test("the prompts filter issue text to the repo owner and the agent's own login", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  let agentRuns = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        agentRuns++;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(agentRuns, 1);
+  const prompt = readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8");
+  assert.match(prompt, /any\(\["honzapav","sandcastle-bot"\]\[\]; \. == \$l\)/);
+});
+
+test("refuses to start an agent when no trusted issue author resolves", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  let agentRuns = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput: () => {
+        throw new Error("gh: not logged in");
+      },
+      runAgent: async () => {
+        agentRuns++;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.equal(agentRuns, 0);
 });
