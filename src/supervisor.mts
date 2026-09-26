@@ -26,6 +26,12 @@ import {
   type HarnessConfig,
   REVIEW_ONLY_ENV,
 } from "./config.mts";
+import {
+  createEgressRuntime,
+  type EgressRuntime,
+  effectiveAllowlist,
+  egressProxyEnv,
+} from "./egress.mts";
 import { closedIssues } from "./issues.mts";
 import { isAuthError, isLimitError, isSpendLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
@@ -235,6 +241,8 @@ export interface SupervisorDeps {
   prepareAgentRepo?: (repoRoot: string, mainBranch: string) => string;
   /** Registers the handler for a stop by signal (tmux kill-session, Ctrl-C); production uses process signals. */
   onStopSignal?: (handler: (signal: string) => Promise<void>) => void;
+  /** Docker mode with egress on: the allowlist proxy; production starts it with docker. */
+  egress?: EgressRuntime;
 }
 
 export async function runSupervisor(
@@ -242,7 +250,7 @@ export async function runSupervisor(
   repoRoot: string = process.cwd(),
   deps: SupervisorDeps = {},
 ): Promise<never> {
-  const runAgent = deps.runAgent ?? run;
+  const baseRunAgent = deps.runAgent ?? run;
   const exit: (code: number) => never = deps.exit ?? process.exit;
   const wait = deps.sleep ?? ((ms: number) => sleep(ms));
   const gh = deps.gh ?? ((args: string[]) => void execFileSync("gh", args, { stdio: "ignore" }));
@@ -389,10 +397,39 @@ export async function runSupervisor(
     mkdirSync(claudeHome, { recursive: true });
     writeSettings(claudeHome, config.autoCompactWindow);
   }
+  // Docker mode: the container's only way out is the allowlist proxy
+  // (egress.mts), up before every agent run; what it refused is summed into
+  // this log after the run.
+  const egress =
+    inContainer && config.egress.enabled
+      ? (deps.egress ??
+        createEgressRuntime({
+          project: config.project,
+          image: config.image,
+          repoRoot,
+          allow: effectiveAllowlist(config.egress, config.telemetry?.endpoint),
+        }))
+      : undefined;
+  if (egress && !deps.egress) process.on("exit", () => egress.stop());
+  const runAgent: typeof baseRunAgent = async (options) => {
+    if (!egress) return baseRunAgent(options);
+    egress.ensure();
+    const offset = egress.mark();
+    try {
+      return await baseRunAgent(options);
+    } finally {
+      const refused = egress.refusalsSince(offset);
+      if (refused) log(refused);
+    }
+  };
   const makeSandbox = (extraEnv: Record<string, string>) =>
     config.sandbox === "host"
       ? noSandbox({ env: { ...agentEnv, ...extraEnv, CLAUDE_CONFIG_DIR: claudeHome } })
-      : docker({ imageName: config.image, env: { ...agentEnv, ...extraEnv } });
+      : docker({
+          imageName: config.image,
+          env: { ...agentEnv, ...(egress ? egressProxyEnv() : {}), ...extraEnv },
+          ...(egress ? { network: egress.network } : {}),
+        });
   // gh auth setup-git wires GH_TOKEN into git inside the container (branch
   // push, PR). On the host git already uses gh as its credential helper
   // (checked at start); rewriting the global config there is not ours to do.

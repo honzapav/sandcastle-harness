@@ -1,5 +1,6 @@
 import { AGENT_REPO_PATH } from "./agentrepo.mts";
 import { CONFIG_PATH, type HarnessConfig } from "./config.mts";
+import { EGRESS_LOG_PATH, effectiveAllowlist } from "./egress.mts";
 import { SANDCASTLE_PACKAGE_PATH } from "./install.mts";
 import { notifyLine } from "./notify.mts";
 import { resolveModelPrice } from "./pricing.mts";
@@ -51,6 +52,12 @@ function telemetryLine(config: HarnessConfig): string {
   return `Telemetry: on, OTLP to ${telemetry.endpoint} (header from Keychain ${telemetry.headerKeychainService}, prompts ${telemetry.logUserPrompts ? "included" : "not included"}).`;
 }
 
+function egressLine(config: HarnessConfig): string {
+  if (config.sandbox === "host") return "Egress: not fenced (host mode has no container).";
+  if (!config.egress.enabled) return 'Egress: open ("egress": {"enabled": false} in the config).';
+  return `Egress: allowlist proxy, the container reaches only ${effectiveAllowlist(config.egress, config.telemetry?.endpoint).join(", ")}; refusals in ${EGRESS_LOG_PATH}.`;
+}
+
 function sandboxSecretsLine(config: HarnessConfig): string {
   const names = Object.keys(config.keychain.sandboxSecrets);
   return names.length > 0
@@ -79,6 +86,7 @@ export function checkLines(config: HarnessConfig, ctx: CheckContext): string[] {
     reviewLine(config, ctx.profile),
     issueTextLine(config),
     telemetryLine(config),
+    egressLine(config),
     sandboxSecretsLine(config),
     notifyLine(config),
     timeCapLine(config),

@@ -21,6 +21,7 @@
   "autoCompactWindow": 25,
   "sandboxSetup": ["npm ci"],
   "sandboxEnv": {},
+  "egress": { "enabled": true, "allow": [] },
   "hostPreStart": [],
   "labels": {
     "ready": "ready-for-agent",

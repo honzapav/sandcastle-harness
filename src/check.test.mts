@@ -30,9 +30,10 @@ test("check says what is on and where it comes from, one line per concern", () =
   );
   assert.match(lines[2], /by honzapav \(trustedAuthors\)/);
   assert.equal(lines[3], "Telemetry: off (no 'telemetry' in the config).");
-  assert.match(lines[4], /^Sandbox secrets: TURSO_TOKEN /);
-  assert.equal(lines[5], "Notify: off (no 'notify' in the config).");
-  assert.match(lines[6], /^Time cap: maxHours=8/);
+  assert.match(lines[4], /^Egress: allowlist proxy, the container reaches only .*github\.com/);
+  assert.match(lines[5], /^Sandbox secrets: TURSO_TOKEN /);
+  assert.equal(lines[6], "Notify: off (no 'notify' in the config).");
+  assert.match(lines[7], /^Time cap: maxHours=8/);
   assert.ok(lines.some((line) => line.startsWith("Cost estimate: ")));
 });
 
@@ -54,7 +55,8 @@ test("check names what is off", () => {
   );
   assert.equal(lines[1], 'Review phase: off ("review": false in the config).');
   assert.match(lines[2], /by the repo owner \(resolved at start/);
-  assert.equal(lines[4], "Sandbox secrets: none (keychain.sandboxSecrets).");
-  assert.match(lines[6], /^Time cap: off/);
+  assert.equal(lines[4], "Egress: not fenced (host mode has no container).");
+  assert.equal(lines[5], "Sandbox secrets: none (keychain.sandboxSecrets).");
+  assert.match(lines[7], /^Time cap: off/);
   assert.match(lines.at(-1) ?? "", /^Cost estimate: off, no price for unpriced-model/);
 });

@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "test": "node --test src/*.test.mts",
-    "coverage": "c8 --reporter=json --reports-dir=coverage --extension=.mts --include='src/**' --exclude='src/**/*.test.mts' node --test src/*.test.mts",
+    "coverage": "c8 --reporter=json --reports-dir=coverage --extension=.mts --extension=.mjs --include='src/**' --exclude='src/**/*.test.mts' node --test src/*.test.mts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

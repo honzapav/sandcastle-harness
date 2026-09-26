@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Docker mode: the container reaches the outside only through an allowlist
+  proxy, on by default. It holds the Claude and GitHub tokens, and so does
+  every dependency `npm ci` or the gate runs. The container now sits on an
+  internal network, `sandcastle-egress-<project>`, and gets `HTTPS_PROXY` and
+  friends pointing at `sandcastle-egress-proxy-<project>`, a proxy container
+  run from the project's own image that forwards only to GitHub, the Claude
+  API and sign-in hosts, npm, crates.io and the telemetry endpoint. Refusals
+  are a `403`, a line in `.sandcastle/logs/egress.log` and a per-run
+  `Egress refused: ...` line in `loop.log`. New optional config
+  `egress: { enabled, allow }`: a project whose setup or tests call other
+  hosts (a database, PyPI) lists them under `egress.allow` before the next
+  start, or its gate fails on the network. `check` prints the effective
+  allowlist. Host mode is unchanged.
 - Docker mode: the container no longer gets the host repo's `.git`.
   Sandcastle mounts the git dir of its repo read-write, so a hook or a
   `core.fsmonitor` the agent wrote there ran on the loop machine at the next

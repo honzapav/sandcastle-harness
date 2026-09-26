@@ -1,0 +1,231 @@
+import { execFileSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Docker mode: the agent container has no route out except an allowlist
+// proxy. It holds the Claude and GitHub tokens, and so does every dependency
+// `npm ci` or the gate runs; on Docker's default bridge any of them could
+// send the tokens anywhere. The agent container sits on an internal network
+// (`docker network create --internal`, no gateway, no outside DNS); the
+// proxy container (egress-proxy.mjs, run from the project's own image) is on
+// that network and on the default bridge, and forwards only to allowed
+// hosts. A refusal is a 403 for the agent and a JSON line in
+// .sandcastle/logs/egress.log for the human; the supervisor sums the new
+// ones into loop.log after every agent run.
+
+export interface EgressConfig {
+  /** Docker mode only; host mode has no container to fence. Default true. */
+  enabled: boolean;
+  /** Hosts the project adds to DEFAULT_EGRESS_ALLOW: `host`, `*.domain` or `.domain`. */
+  allow: string[];
+}
+
+/** What every loop needs: GitHub (git, gh, PRs), Claude Code, npm and crates.io. */
+export const DEFAULT_EGRESS_ALLOW: readonly string[] = [
+  "github.com",
+  "api.github.com",
+  "codeload.github.com",
+  "uploads.github.com",
+  "*.githubusercontent.com",
+  // Claude Code: the API, and OAuth token refresh for claude.ai accounts.
+  "api.anthropic.com",
+  "claude.ai",
+  "platform.claude.com",
+  "registry.npmjs.org",
+  "crates.io",
+  "index.crates.io",
+  "static.crates.io",
+];
+
+const EGRESS_PORT = 3128;
+/** Name the agent container resolves the proxy by, on the internal network. */
+const EGRESS_ALIAS = "egress-proxy";
+export const EGRESS_LOG_PATH = ".sandcastle/logs/egress.log";
+
+const HOST_RE =
+  /^(?:\*\.|\.)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
+
+/** A host entry of `egress.allow`: a hostname, optionally `*.` or `.` for its subdomains. */
+export function isEgressHost(value: string): boolean {
+  return HOST_RE.test(value) && value.length <= 253;
+}
+
+/** The allowlist the proxy enforces: defaults, the telemetry endpoint's host, the project's own. */
+export function effectiveAllowlist(egress: EgressConfig, telemetryEndpoint?: string): string[] {
+  const extra: string[] = [];
+  if (telemetryEndpoint) {
+    try {
+      extra.push(new URL(telemetryEndpoint).hostname);
+    } catch {
+      // config.mts already refused a non-URL endpoint.
+    }
+  }
+  return [
+    ...new Set([...DEFAULT_EGRESS_ALLOW, ...extra, ...egress.allow].map((h) => h.toLowerCase())),
+  ];
+}
+
+/** The proxy variables of the agent container; every client the loop uses reads one of them. */
+export function egressProxyEnv(): Record<string, string> {
+  const url = `http://${EGRESS_ALIAS}:${EGRESS_PORT}`;
+  return {
+    HTTPS_PROXY: url,
+    HTTP_PROXY: url,
+    https_proxy: url,
+    http_proxy: url,
+    NO_PROXY: "localhost,127.0.0.1",
+    no_proxy: "localhost,127.0.0.1",
+    // Node's own fetch ignores the proxy variables without it.
+    NODE_USE_ENV_PROXY: "1",
+  };
+}
+
+function dockerName(project: string): string {
+  return project.replace(/[^a-zA-Z0-9_.-]/g, "-");
+}
+
+function egressNetworkName(project: string): string {
+  return `sandcastle-egress-${dockerName(project)}`;
+}
+
+function egressContainerName(project: string): string {
+  return `sandcastle-egress-proxy-${dockerName(project)}`;
+}
+
+const PROXY_SCRIPT_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "egress-proxy.mjs");
+
+/** Runs docker; returns trimmed stdout, throws when docker exits non-zero. */
+export type DockerExec = (args: string[]) => string;
+
+const defaultDocker: DockerExec = (args) =>
+  execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+export interface EgressRuntime {
+  /** Network the agent container joins. */
+  network: string;
+  /**
+   * Starts the network and the proxy unless they are up; throws when docker
+   * fails. The first call of a process replaces a proxy left from an earlier
+   * start, which may carry an older allowlist.
+   */
+  ensure(): void;
+  /** Removes the proxy container; never throws. */
+  stop(): void;
+  /** Byte offset of the refusal log now, for refusalsSince. */
+  mark(): number;
+  /** One line naming the hosts refused since `offset`, with counts; undefined when none. */
+  refusalsSince(offset: number): string | undefined;
+}
+
+export interface EgressOptions {
+  project: string;
+  image: string;
+  repoRoot: string;
+  allow: string[];
+  docker?: DockerExec;
+  /** Blocks for `ms`; the proxy start is polled synchronously. */
+  pause?: (ms: number) => void;
+}
+
+const pauseSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+export function createEgressRuntime(options: EgressOptions): EgressRuntime {
+  const docker = options.docker ?? defaultDocker;
+  const pause = options.pause ?? pauseSync;
+  const network = egressNetworkName(options.project);
+  const container = egressContainerName(options.project);
+  const logPath = resolve(options.repoRoot, EGRESS_LOG_PATH);
+  const attempt = (args: string[]): string | undefined => {
+    try {
+      return docker(args);
+    } catch {
+      return undefined;
+    }
+  };
+
+  let started = false;
+  return {
+    network,
+    ensure() {
+      if (attempt(["network", "inspect", network]) === undefined)
+        docker(["network", "create", "--internal", network]);
+      if (started && attempt(["inspect", "--format", "{{.State.Running}}", container]) === "true")
+        return;
+      attempt(["rm", "-f", container]);
+      mkdirSync(dirname(logPath), { recursive: true });
+      docker([
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        container,
+        "--network",
+        "bridge",
+        "-v",
+        `${PROXY_SCRIPT_PATH}:/egress/egress-proxy.mjs:ro`,
+        "-v",
+        `${dirname(logPath)}:/egress/logs`,
+        "-e",
+        `EGRESS_ALLOW=${options.allow.join(",")}`,
+        "-e",
+        `EGRESS_PORT=${EGRESS_PORT}`,
+        "-e",
+        "EGRESS_LOG=/egress/logs/egress.log",
+        "--entrypoint",
+        "node",
+        options.image,
+        "/egress/egress-proxy.mjs",
+      ]);
+      docker(["network", "connect", "--alias", EGRESS_ALIAS, network, container]);
+      for (let i = 0; i < 50; i++) {
+        if ((attempt(["logs", container]) ?? "").includes("egress proxy on")) {
+          started = true;
+          return;
+        }
+        pause(100);
+      }
+      throw new Error(`egress proxy ${container} did not start; see docker logs ${container}`);
+    },
+    stop() {
+      attempt(["rm", "-f", container]);
+    },
+    mark() {
+      return existsSync(logPath) ? statSync(logPath).size : 0;
+    },
+    refusalsSince(offset) {
+      if (!existsSync(logPath)) return undefined;
+      const size = statSync(logPath).size;
+      if (size <= offset) return undefined;
+      const buffer = Buffer.alloc(size - offset);
+      const fd = openSync(logPath, "r");
+      try {
+        readSync(fd, buffer, 0, buffer.length, offset);
+      } finally {
+        closeSync(fd);
+      }
+      return summarizeRefusals(buffer.toString("utf8"));
+    },
+  };
+}
+
+/** `egress refused: example.com (3), evil.test (1); add hosts under egress.allow` or undefined. */
+export function summarizeRefusals(text: string): string | undefined {
+  const counts = new Map<string, number>();
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line) as { host?: unknown; port?: unknown };
+      const key = `${String(entry.host)}:${String(entry.port)}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    } catch {
+      // A torn line from a concurrent write counts as nothing.
+    }
+  }
+  if (counts.size === 0) return undefined;
+  const list = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([host, n]) => `${host} (${n})`)
+    .join(", ");
+  return `Egress refused: ${list}. A host the project needs goes under egress.allow in .sandcastle/config.json; log ${EGRESS_LOG_PATH}.`;
+}

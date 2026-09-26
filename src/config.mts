@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isLogin } from "./authors.mts";
+import { type EgressConfig, isEgressHost } from "./egress.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
@@ -163,6 +164,12 @@ export interface HarnessConfig {
    * in SANDCASTLE_EVENT/MESSAGE/PROJECT/BRANCH/RUN. Unset: no notifications.
    */
   notify?: string;
+  /**
+   * Docker mode: the agent container reaches the outside only through an
+   * allowlist proxy (egress.mts). `enabled` defaults to true; `allow` adds
+   * hosts to the defaults.
+   */
+  egress: EgressConfig;
 }
 
 export const CONFIG_PATH = ".sandcastle/config.json";
@@ -252,6 +259,7 @@ export const KNOWN_KEYS = {
     "review",
     "telemetry",
     "notify",
+    "egress",
   ],
   keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets", "notifySecrets"],
   labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent", "needsHuman"],
@@ -259,6 +267,7 @@ export const KNOWN_KEYS = {
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
   review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
+  egress: ["enabled", "allow"],
 } as const;
 
 function rejectUnknownKeys(
@@ -469,6 +478,21 @@ function telemetry(value: unknown): TelemetryConfig | undefined {
   };
 }
 
+function egress(value: unknown): EgressConfig {
+  if (value === undefined) return { enabled: true, allow: [] };
+  if (!isRecord(value)) throw new ConfigError("egress must be an object with enabled and/or allow");
+  rejectUnknownKeys(value, KNOWN_KEYS.egress, "egress");
+  const enabled = value.enabled === undefined ? true : value.enabled;
+  if (typeof enabled !== "boolean") throw new ConfigError("egress.enabled must be a boolean");
+  const allow = stringList(value.allow, "egress.allow");
+  const invalid = allow.filter((host) => !isEgressHost(host));
+  if (invalid.length > 0)
+    throw new ConfigError(
+      `egress.allow: not a host name (host, *.domain or .domain; no scheme, port or path): ${invalid.join(", ")}`,
+    );
+  return { enabled, allow };
+}
+
 function trustedAuthors(value: unknown): string[] | undefined {
   if (value === undefined) return undefined;
   const list = stringList(value, "trustedAuthors");
@@ -618,6 +642,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     review: review(raw.review),
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
+    egress: egress(raw.egress),
   };
 }
 

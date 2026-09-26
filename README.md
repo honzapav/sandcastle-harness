@@ -122,6 +122,7 @@ loop instead.
 | `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
+| `egress` | `{ "enabled": true, "allow": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `enabled: false` turns the fence off — see Network egress |
 
 Unknown keys are refused at start (`unknown config key: ...`, with the known
 keys listed), so a typo cannot silently leave a default in force. This holds
@@ -554,6 +555,55 @@ git commands in it on the host after the container stops (the commits of the
 run). Hooks and fsmonitor are off for those; a filter driver or another
 command-carrying config key the agent wrote would still be read there. A
 read-only git mount has to come from sandcastle (see #77).
+
+### Network egress
+
+In Docker mode the agent container reaches the outside only through an
+allowlist proxy. The container sits on an internal Docker network,
+`sandcastle-egress-<project>`, with no route out and no outside DNS. The proxy
+container `sandcastle-egress-proxy-<project>` runs from the project's own image,
+sits on that network and on Docker's default bridge, and forwards only to
+allowed hosts. The agent gets `HTTPS_PROXY`, `HTTP_PROXY` (both cases),
+`NO_PROXY=localhost,127.0.0.1` and `NODE_USE_ENV_PROXY=1`, so git, gh, curl,
+npm, cargo, Claude Code and Node's `fetch` go through it. The supervisor
+starts the proxy before every agent run when it is not up (on its first run it
+replaces a proxy left from an earlier start, so a changed allowlist applies)
+and removes it when the loop exits.
+
+Allowed by default:
+
+- GitHub: `github.com`, `api.github.com`, `codeload.github.com`,
+  `uploads.github.com`, `*.githubusercontent.com`
+- Claude Code: `api.anthropic.com`, `claude.ai`, `platform.claude.com`
+- npm: `registry.npmjs.org`
+- crates.io: `crates.io`, `index.crates.io`, `static.crates.io`
+- the host of `telemetry.endpoint`, when telemetry is set
+
+A project whose setup or tests need more hosts adds them to the defaults:
+
+```json
+"egress": { "allow": ["*.supabase.co", "pypi.org", "files.pythonhosted.org"] }
+```
+
+An entry is a host name; `*.example.com` or `.example.com` allows its
+subdomains, not `example.com` itself. No scheme, port or path.
+
+A refused connection gets `403` and one JSON line (time, host, port, method)
+in `.sandcastle/logs/egress.log`. After every agent run the supervisor writes
+the hosts refused during that run, with counts, to `loop.log`
+(`Egress refused: example.com:443 (3). ...`). A red gate with such a line
+next to it usually means a missing `egress.allow` entry.
+
+`"egress": { "enabled": false }` turns the fence off: the container is back on
+Docker's default bridge with full outbound access. Host mode has no container
+and no fence. `check` prints which one applies and the effective allowlist.
+
+Only HTTP(S) through the proxy leaves the container: a client that ignores the
+proxy variables, SSH remotes (`git@github.com:`) and any other protocol fail.
+Claude Code's optional hosts (claude.ai MCP connectors through
+`mcp-proxy.anthropic.com`, the Datadog telemetry intake, `downloads.claude.ai`
+for the native auto-updater) are refused and show up in `egress.log`; add them
+to `egress.allow` if a project needs them.
 
 ## Prompt
 

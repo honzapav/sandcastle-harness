@@ -84,6 +84,14 @@ const baseDeps = {
   ghOutput: (args: string[]) => (args[0] === "api" ? "sandcastle-bot" : "honzapav"),
   // Docker mode clones the repo; agentrepo.test.mts covers the clone itself.
   prepareAgentRepo: (root: string) => root,
+  // Docker mode fences the container behind a proxy; egress.test.mts covers it.
+  egress: {
+    network: "sandcastle-egress-test",
+    ensure: () => {},
+    stop: () => {},
+    mark: () => 0,
+    refusalsSince: () => undefined,
+  },
 };
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
@@ -1727,4 +1735,75 @@ test("a stop by signal sends stopped and the batch summary", async () => {
     "stopped 1/2 testproj",
     "batch-summary 1/2 testproj",
   ]);
+});
+
+test("docker mode starts the egress proxy before every agent run and logs what it refused", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 2);
+  const order: string[] = [];
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  const lines: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: string) => lines.push(line);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        egress: {
+          network: "sandcastle-egress-testproj",
+          ensure: () => order.push("ensure"),
+          stop: () => {},
+          mark: () => 7,
+          refusalsSince: (offset) => `Egress refused: example.com:443 (1) since ${offset}.`,
+        },
+        runAgent: async (options) => {
+          order.push("run");
+          seen = options;
+          return order.length > 2 ? okResult() : incompleteResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  assert.deepEqual(order, ["ensure", "run", "ensure", "run"]);
+  assert.equal(
+    lines.filter((line) => line.includes("Egress refused: example.com:443 (1) since 7.")).length,
+    2,
+  );
+  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  assert.equal(sandbox.env.HTTPS_PROXY, "http://egress-proxy:3128");
+  assert.equal(sandbox.env.NODE_USE_ENV_PROXY, "1");
+});
+
+test("egress off leaves the container on Docker's default network, without a proxy", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    egress: { enabled: false },
+  });
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      egress: {
+        network: "unused",
+        ensure: () => assert.fail("egress is off"),
+        stop: () => {},
+        mark: () => 0,
+        refusalsSince: () => undefined,
+      },
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  assert.equal(sandbox.env.HTTPS_PROXY, undefined);
 });
