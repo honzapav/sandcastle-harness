@@ -11,14 +11,11 @@
     },
     "githubToken": "sandcastle.harness.github-pat"
   },
-  "model": "claude-opus-5",
   "branchPrefix": "ralph/backlog",
   "maxIterations": 10,
   "maxRuns": 24,
   "idleTimeoutSeconds": 1200,
-  "sandboxSetup": [
-    "npm ci"
-  ],
+  "sandboxSetup": ["npm ci"],
   "sandboxEnv": {},
   "hostPreStart": [],
   "labels": {
