@@ -6,7 +6,23 @@ import { spawn } from "node:child_process";
 // A failing or hanging notify must never delay or fail the loop, so send()
 // always resolves and a failure is warned about at most once per run.
 
-export type NotifyEvent = "run-started" | "issue-done" | "issue-blocked" | "review-started" | "review-finished" | "review-failed" | "fix-started" | "fix-finished" | "fix-failed" | "needs-human" | "run-finished" | "complete" | "run-failed" | "limit-wait" | "stopped" | "batch-summary";
+export type NotifyEvent =
+  | "run-started"
+  | "issue-done"
+  | "issue-blocked"
+  | "review-started"
+  | "review-finished"
+  | "review-failed"
+  | "fix-started"
+  | "fix-finished"
+  | "fix-failed"
+  | "needs-human"
+  | "run-finished"
+  | "complete"
+  | "run-failed"
+  | "limit-wait"
+  | "stopped"
+  | "batch-summary";
 
 export interface NotifyContext {
   project: string;
@@ -25,7 +41,11 @@ export interface Notifier {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
-export function createNotifier(command: string | undefined, ctx: NotifyContext, options: NotifierOptions = {}): Notifier {
+export function createNotifier(
+  command: string | undefined,
+  ctx: NotifyContext,
+  options: NotifierOptions = {},
+): Notifier {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const warn = options.warn ?? (() => {});
   let warnedRun = "";
@@ -33,7 +53,9 @@ export function createNotifier(command: string | undefined, ctx: NotifyContext, 
   function warnOncePerRun(run: string, detail: string): void {
     if (run === warnedRun) return;
     warnedRun = run;
-    warn(`notify command failed (${detail}); the loop continues, further failures this run stay quiet.`);
+    warn(
+      `notify command failed (${detail}); the loop continues, further failures this run stay quiet.`,
+    );
   }
 
   return {

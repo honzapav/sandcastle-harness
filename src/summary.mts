@@ -58,8 +58,15 @@ function searchTime(date: Date): string {
  * \`needs-human\`, ...`), newest first, from trusted authors only: the text
  * ends up on a phone, and anyone can comment on a public repo's PR.
  */
-function needsHumanReason(gh: GhRead, pr: number, label: string, trusted: string[]): string | undefined {
-  const parsed = parseJson(gh(["pr", "view", String(pr), "--json", "comments"])) as { comments?: unknown } | undefined;
+function needsHumanReason(
+  gh: GhRead,
+  pr: number,
+  label: string,
+  trusted: string[],
+): string | undefined {
+  const parsed = parseJson(gh(["pr", "view", String(pr), "--json", "comments"])) as
+    | { comments?: unknown }
+    | undefined;
   if (!Array.isArray(parsed?.comments)) return undefined;
   const marker = `; labelled \`${label}\``;
   for (const comment of [...parsed.comments].reverse()) {
@@ -76,7 +83,9 @@ function needsHumanReason(gh: GhRead, pr: number, label: string, trusted: string
 function redRequiredChecks(gh: GhRead, pr: number): string[] {
   const parsed = parseJson(gh(["pr", "checks", String(pr), "--required", "--json", "name,bucket"]));
   if (!Array.isArray(parsed)) return [];
-  return parsed.filter((check) => check?.bucket === "fail").map((check) => String(check?.name ?? "?"));
+  return parsed
+    .filter((check) => check?.bucket === "fail")
+    .map((check) => String(check?.name ?? "?"));
 }
 
 /**
@@ -84,9 +93,19 @@ function redRequiredChecks(gh: GhRead, pr: number): string[] {
  * exist before the harness first needed it. gh failing leaves it alone.
  */
 function ensureLabel(gh: GhRead, label: string): void {
-  const existing = parseJson(gh(["label", "list", "--search", label, "--limit", "100", "--json", "name"]));
+  const existing = parseJson(
+    gh(["label", "list", "--search", label, "--limit", "100", "--json", "name"]),
+  );
   if (!Array.isArray(existing) || existing.some((entry) => entry?.name === label)) return;
-  gh(["label", "create", label, "--color", "D93F0B", "--description", "Waits for a human: review findings the agent's fix rounds did not clear, or a question."]);
+  gh([
+    "label",
+    "create",
+    label,
+    "--color",
+    "D93F0B",
+    "--description",
+    "Waits for a human: review findings the agent's fix rounds did not clear, or a question.",
+  ]);
 }
 
 export function collectBatchSummary(input: SummaryInput): BatchSummary {
@@ -115,25 +134,47 @@ export function collectBatchSummary(input: SummaryInput): BatchSummary {
         .sort((a, b) => a.number - b.number)
     : undefined;
 
-  const openRaw = parseJson(gh(["pr", "list", "--state", "open", "--limit", "100", "--json", "number,title,headRefName,labels"]));
+  const openRaw = parseJson(
+    gh([
+      "pr",
+      "list",
+      "--state",
+      "open",
+      "--limit",
+      "100",
+      "--json",
+      "number,title,headRefName,labels",
+    ]),
+  );
   if (!Array.isArray(openRaw)) return { merged, waiting: undefined };
   const waiting: WaitingPr[] = [];
   for (const pr of openRaw) {
     if (typeof pr?.number !== "number") continue;
-    const names: string[] = Array.isArray(pr.labels) ? pr.labels.map((label: { name?: unknown }) => String(label?.name ?? "")) : [];
+    const names: string[] = Array.isArray(pr.labels)
+      ? pr.labels.map((label: { name?: unknown }) => String(label?.name ?? ""))
+      : [];
     const needsHuman = names.includes(labels.needsHuman);
     const fixRound = input.openFixRounds.get(pr.number);
     // Only the loop's PRs: its label, its branch, or a fix round it ran.
-    if (!needsHuman && !names.includes(labels.agent) && pr.headRefName !== input.branch && fixRound === undefined) continue;
+    if (
+      !needsHuman &&
+      !names.includes(labels.agent) &&
+      pr.headRefName !== input.branch &&
+      fixRound === undefined
+    )
+      continue;
     const reasons: string[] = [];
     if (needsHuman) {
-      const why = input.handedToHuman.get(pr.number) ?? needsHumanReason(gh, pr.number, labels.needsHuman, input.trusted);
+      const why =
+        input.handedToHuman.get(pr.number) ??
+        needsHumanReason(gh, pr.number, labels.needsHuman, input.trusted);
       reasons.push(why ? `${labels.needsHuman}: ${why}` : labels.needsHuman);
     }
     const red = redRequiredChecks(gh, pr.number);
     if (red.length > 0) reasons.push(`red required checks: ${red.join(", ")}`);
     if (fixRound !== undefined && !needsHuman) reasons.push(fixRound);
-    if (reasons.length > 0) waiting.push({ number: pr.number, title: String(pr.title ?? ""), reasons });
+    if (reasons.length > 0)
+      waiting.push({ number: pr.number, title: String(pr.title ?? ""), reasons });
   }
   waiting.sort((a, b) => a.number - b.number);
   return { merged, waiting };
@@ -152,7 +193,8 @@ export function formatBatchSummary(branch: string, outcome: string, summary: Bat
   else if (summary.waiting.length === 0) lines.push("Waiting for you: nothing.");
   else {
     lines.push(`Waiting for you (${summary.waiting.length}):`);
-    for (const pr of summary.waiting) lines.push(`- #${pr.number} ${pr.title}: ${pr.reasons.join("; ")}`);
+    for (const pr of summary.waiting)
+      lines.push(`- #${pr.number} ${pr.title}: ${pr.reasons.join("; ")}`);
   }
   return lines.join("\n");
 }

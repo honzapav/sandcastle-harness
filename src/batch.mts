@@ -18,7 +18,20 @@ export interface BatchBranchChoice {
 export function openPullRequestHeads(config: HarnessConfig, cwd: string = process.cwd()): string[] {
   const result = spawnSync(
     "gh",
-    ["pr", "list", "--state", "open", "--base", config.mainBranch, "--limit", "100", "--json", "headRefName", "--jq", ".[].headRefName"],
+    [
+      "pr",
+      "list",
+      "--state",
+      "open",
+      "--base",
+      config.mainBranch,
+      "--limit",
+      "100",
+      "--json",
+      "headRefName",
+      "--jq",
+      ".[].headRefName",
+    ],
     { encoding: "utf8", cwd, stdio: ["ignore", "pipe", "ignore"] },
   );
   if (result.status !== 0) return [];
@@ -36,7 +49,9 @@ export function resolveBatchBranch(
 ): BatchBranchChoice {
   const dated = batchBranch(config, env, now);
   if (env.SANDCASTLE_BRANCH) return { branch: dated, resumed: false };
-  const pattern = new RegExp(`^${config.branchPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{4}-\\d{2}-\\d{2}$`);
+  const pattern = new RegExp(
+    `^${config.branchPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{4}-\\d{2}-\\d{2}$`,
+  );
   let heads: string[];
   try {
     heads = openHeads();
@@ -64,17 +79,37 @@ export interface OpenPullRequest {
 }
 
 /** Open PRs into any base, from `gh pr list`; undefined when gh fails or prints no JSON array. */
-export function listOpenPullRequests(ghOutput: (args: string[]) => string): OpenPullRequest[] | undefined {
+export function listOpenPullRequests(
+  ghOutput: (args: string[]) => string,
+): OpenPullRequest[] | undefined {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(ghOutput(["pr", "list", "--state", "open", "--limit", "100", "--json", "number,headRefName,headRefOid"]));
+    parsed = JSON.parse(
+      ghOutput([
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "100",
+        "--json",
+        "number,headRefName,headRefOid",
+      ]),
+    );
   } catch {
     return undefined;
   }
   if (!Array.isArray(parsed)) return undefined;
   return parsed
-    .filter((pr): pr is { number: number; headRefName: string; headRefOid: string } => typeof pr?.number === "number" && typeof pr?.headRefName === "string")
-    .map((pr) => ({ number: pr.number, head: pr.headRefName, headOid: String(pr.headRefOid ?? "") }));
+    .filter(
+      (pr): pr is { number: number; headRefName: string; headRefOid: string } =>
+        typeof pr?.number === "number" && typeof pr?.headRefName === "string",
+    )
+    .map((pr) => ({
+      number: pr.number,
+      head: pr.headRefName,
+      headOid: String(pr.headRefOid ?? ""),
+    }));
 }
 
 /**
@@ -82,10 +117,17 @@ export function listOpenPullRequests(ghOutput: (args: string[]) => string): Open
  * open PR that was not open at `before`, or whose head commit changed since.
  * Without a snapshot (gh failed at start) only the batch branch's PR is in.
  */
-export function reviewTargets(before: OpenPullRequest[] | undefined, now: OpenPullRequest[], batchBranch: string): number[] {
+export function reviewTargets(
+  before: OpenPullRequest[] | undefined,
+  now: OpenPullRequest[],
+  batchBranch: string,
+): number[] {
   const earlier = new Map((before ?? []).map((pr) => [pr.number, pr.headOid]));
   return now
-    .filter((pr) => pr.head === batchBranch || (before !== undefined && earlier.get(pr.number) !== pr.headOid))
+    .filter(
+      (pr) =>
+        pr.head === batchBranch || (before !== undefined && earlier.get(pr.number) !== pr.headOid),
+    )
     .map((pr) => pr.number)
     .sort((a, b) => a - b);
 }

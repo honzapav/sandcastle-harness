@@ -34,12 +34,23 @@ export interface TrustedAuthors {
  * agent's own login so it reads back what it wrote. Empty when neither
  * source yields a login: the caller must not start an agent that way.
  */
-export function resolveTrustedAuthors(configured: string[] | undefined, lookup: AuthorLookup): TrustedAuthors {
-  const base = configured ?? [lookup.owner()].filter((login): login is string => login !== undefined);
+export function resolveTrustedAuthors(
+  configured: string[] | undefined,
+  lookup: AuthorLookup,
+): TrustedAuthors {
+  const base =
+    configured ?? [lookup.owner()].filter((login): login is string => login !== undefined);
   const self = lookup.self();
-  const logins = [...new Set([...base, ...(self === undefined ? [] : [self])].map((login) => login.toLowerCase()))].filter(isLogin);
+  const logins = [
+    ...new Set(
+      [...base, ...(self === undefined ? [] : [self])].map((login) => login.toLowerCase()),
+    ),
+  ].filter(isLogin);
   const source = configured === undefined ? "the repo owner" : "trustedAuthors";
-  const selfNote = self === undefined ? "the agent's own login could not be resolved" : `the agent is ${self.toLowerCase()}`;
+  const selfNote =
+    self === undefined
+      ? "the agent's own login could not be resolved"
+      : `the agent is ${self.toLowerCase()}`;
   return {
     logins,
     description: `Issue text shown to the agent: by ${logins.length > 0 ? logins.join(", ") : "nobody"} (${source}; ${selfNote}).`,

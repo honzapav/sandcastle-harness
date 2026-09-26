@@ -7,7 +7,10 @@ const lookup = (owner?: string, self?: string) => ({ owner: () => owner, self: (
 test("without trustedAuthors the repo owner is trusted, plus the agent's own login", () => {
   const trusted = resolveTrustedAuthors(undefined, lookup("HonzaPav", "sandcastle-bot"));
   assert.deepEqual(trusted.logins, ["honzapav", "sandcastle-bot"]);
-  assert.match(trusted.description, /by honzapav, sandcastle-bot \(the repo owner; the agent is sandcastle-bot\)/);
+  assert.match(
+    trusted.description,
+    /by honzapav, sandcastle-bot \(the repo owner; the agent is sandcastle-bot\)/,
+  );
 });
 
 test("configured logins replace the owner; the agent's login is still added once", () => {
@@ -31,8 +34,10 @@ test("nothing resolvable leaves the list empty for the caller to refuse", () => 
 });
 
 test("logins are GitHub's shape, so they cannot leave the shell's quotes", () => {
-  for (const login of ["honzapav", "a-b-1", "renovate[bot]", "app/github-actions"]) assert.ok(isLogin(login), login);
-  for (const login of ["", "-a", "a-", "a'b", 'a"b', "a b", "a;b"]) assert.equal(isLogin(login), false, login);
+  for (const login of ["honzapav", "a-b-1", "renovate[bot]", "app/github-actions"])
+    assert.ok(isLogin(login), login);
+  for (const login of ["", "-a", "a-", "a'b", 'a"b', "a b", "a;b"])
+    assert.equal(isLogin(login), false, login);
   assert.throws(() => trustedJqDef(["x'y"]), /not a GitHub login/);
 });
 

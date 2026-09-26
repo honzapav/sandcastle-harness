@@ -7,30 +7,45 @@ import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
-import { listOpenPullRequests, openPullRequestHeads, resolveBatchBranch, reviewTargets } from "./batch.mts";
-import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
-import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, applyEnvOverrides, type HarnessConfig } from "./config.mts";
+import {
+  listOpenPullRequests,
+  openPullRequestHeads,
+  resolveBatchBranch,
+  reviewTargets,
+} from "./batch.mts";
+import {
+  type IterationOutcome,
+  IterationWatcher,
+  isStuck,
+  nextStuckState,
+  type StuckState,
+} from "./bounds.mts";
+import {
+  applyEnvOverrides,
+  CLAUDE_HOME_PATH,
+  type HarnessConfig,
+  REVIEW_ONLY_ENV,
+} from "./config.mts";
 import { closedIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
+import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import {
   COMPLETE_SIGNAL,
   FIX_DONE_SIGNAL,
   FIX_NEEDED_SIGNAL,
+  fixTargetsIn,
   ISSUE_DONE_SIGNAL,
   REVIEW_DONE_SIGNAL,
-  fixTargetsIn,
   writeFixPrompt,
   writePrompt,
   writeReviewPrompt,
 } from "./prompt.mts";
-import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import { secretEnvForAgent } from "./secrets.mts";
-import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
+import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
 import {
-  ZERO_USAGE,
   addUsage,
   costOf,
   formatCost,
@@ -42,6 +57,7 @@ import {
   sessionDurationMs,
   subagentCountIn,
   withSessionUsage,
+  ZERO_USAGE,
 } from "./usage.mts";
 
 // Supervisor: run() in a limit-survival loop. A Claude subscription usage
@@ -76,15 +92,29 @@ function branchTip(branch: string, cwd: string): string {
 // loop start and sandcastle appends to the file, so the loop start is part of
 // the name: a restart on the same branch opens new files instead of mixing
 // its sessions into the previous start's.
-export function agentLogPath(repoRoot: string, branch: string, loopStartedAt: Date, name: string): string {
-  const stamp = loopStartedAt.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-  return resolve(repoRoot, ".sandcastle/logs", `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${stamp}-${name}.log`);
+export function agentLogPath(
+  repoRoot: string,
+  branch: string,
+  loopStartedAt: Date,
+  name: string,
+): string {
+  const stamp = loopStartedAt
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d+Z$/, "Z");
+  return resolve(
+    repoRoot,
+    ".sandcastle/logs",
+    `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${stamp}-${name}.log`,
+  );
 }
 
 function requireToken(name: string): string {
   const value = process.env[name];
   if (!value) {
-    throw new Error(`${name} is not set; the launcher reads it from the Keychain inside the tmux command`);
+    throw new Error(
+      `${name} is not set; the launcher reads it from the Keychain inside the tmux command`,
+    );
   }
   return value;
 }
@@ -142,7 +172,13 @@ export async function runSupervisor(
       }
     });
   const ghOutput =
-    deps.ghOutput ?? ((args: string[]) => execFileSync("gh", args, { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
+    deps.ghOutput ??
+    ((args: string[]) =>
+      execFileSync("gh", args, {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim());
   const now = deps.now ?? Date.now;
   const loopStartedAt = new Date(now());
   const config = applyEnvOverrides(baseConfig);
@@ -155,10 +191,18 @@ export async function runSupervisor(
   if (inContainer) Object.assign(process.env, hostGitEnv(process.env));
   const prepare = deps.prepareAgentRepo ?? prepareAgentRepo;
   let agentRepo = repoRoot;
-  const batch = resolveBatchBranch(config, deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)));
+  const batch = resolveBatchBranch(
+    config,
+    deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)),
+  );
   const branch = batch.branch;
-  if (batch.resumed) log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
-  const notifier = createNotifier(config.notify, { project: config.project, branch }, { warn: log });
+  if (batch.resumed)
+    log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
+  const notifier = createNotifier(
+    config.notify,
+    { project: config.project, branch },
+    { warn: log },
+  );
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
   // stretched by limit waits and backoffs cannot run for days unnoticed.
   const deadline = config.maxHours === undefined ? Infinity : now() + config.maxHours * 3_600_000;
@@ -186,7 +230,9 @@ export async function runSupervisor(
   // docker clone's own HEAD is always detached.
   const checkedOut = inContainer ? "" : git(["rev-parse", "--abbrev-ref", "HEAD"]);
   if (checkedOut === branch) {
-    log(`The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`);
+    log(
+      `The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`,
+    );
     exit(1);
   }
 
@@ -205,7 +251,9 @@ export async function runSupervisor(
     self: () => lookup(["api", "user", "--jq", ".login"]),
   });
   if (trusted.logins.length === 0) {
-    log("No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.");
+    log(
+      "No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
+    );
     exit(1);
   }
   log(trusted.description);
@@ -214,7 +262,9 @@ export async function runSupervisor(
   // The review phase reads the batch as its own session, without the
   // implementation phase's context, on the same account: the loop's limits
   // are the account's limits, whichever phase spends them.
-  const reviewPromptFile = config.review ? writeReviewPrompt(config, repoRoot, trusted.logins) : undefined;
+  const reviewPromptFile = config.review
+    ? writeReviewPrompt(config, repoRoot, trusted.logins)
+    : undefined;
   const reviewOnly = process.env[REVIEW_ONLY_ENV] === "1";
   // Open PRs at start: a review covers the batch PR plus every PR opened or
   // pushed to after this point (reviewTargets). A review-only start has no
@@ -236,7 +286,9 @@ export async function runSupervisor(
   const otlpHeader = process.env[HEADER_ENV];
   const profile = process.env[PROFILE_ENV] ?? "default";
   if (config.telemetry && !otlpHeader) {
-    log(`telemetry is configured but ${HEADER_ENV} is empty; the agent runs without it. Check the Keychain entry ${config.telemetry.headerKeychainService}.`);
+    log(
+      `telemetry is configured but ${HEADER_ENV} is empty; the agent runs without it. Check the Keychain entry ${config.telemetry.headerKeychainService}.`,
+    );
   }
 
   const claudeHome = resolve(repoRoot, CLAUDE_HOME_PATH);
@@ -255,12 +307,20 @@ export async function runSupervisor(
   // push, PR). On the host git already uses gh as its credential helper
   // (checked at start); rewriting the global config there is not ours to do.
   const setupCommands =
-    config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }, { command: provisionSettingsCommand(config.autoCompactWindow) }];
+    config.sandbox === "host"
+      ? []
+      : [
+          { command: "gh auth setup-git" },
+          { command: provisionSettingsCommand(config.autoCompactWindow) },
+        ];
   // An agent that edits code (an issue iteration, a fix round) also gets the
   // repo's setup. Sandcastle's default hook timeout is 60 s; a cold `npm ci`
   // or a first cargo fetch exceeds it and would burn the whole iteration, so
   // setup commands get 10 minutes each.
-  const implementSetup = [...setupCommands, ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 }))];
+  const implementSetup = [
+    ...setupCommands,
+    ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
+  ];
 
   // Labelling a stuck issue is bookkeeping: it must never take the loop down.
   function markBlocked(state: StuckState): boolean {
@@ -286,7 +346,9 @@ export async function runSupervisor(
     try {
       gh(["issue", "edit", String(outcome.issue), "--add-label", config.labels.closedByAgent]);
     } catch (e) {
-      log(`Could not label issue #${outcome.issue} as ${config.labels.closedByAgent}: ${(e as Error).message}`);
+      log(
+        `Could not label issue #${outcome.issue} as ${config.labels.closedByAgent}: ${(e as Error).message}`,
+      );
     }
   }
 
@@ -306,8 +368,12 @@ export async function runSupervisor(
       const line = formatIterationLine({
         iteration: index + 1,
         iterations: result.iterations.length,
-        issue: (session === undefined ? undefined : issueNumberIn(session)) ?? (only ? issueNumberIn(result.stdout) : undefined),
-        durationMs: (session === undefined ? undefined : sessionDurationMs(session)) ?? (only ? callMs : undefined),
+        issue:
+          (session === undefined ? undefined : issueNumberIn(session)) ??
+          (only ? issueNumberIn(result.stdout) : undefined),
+        durationMs:
+          (session === undefined ? undefined : sessionDurationMs(session)) ??
+          (only ? callMs : undefined),
         usage,
         costUsd: costOf(usage, price),
         subagents: session === undefined ? undefined : subagentCountIn(session),
@@ -329,17 +395,39 @@ export async function runSupervisor(
       try {
         gh(["pr", "edit", String(pr), "--add-label", label]);
       } catch {
-        gh(["label", "create", label, "--color", "D93F0B", "--description", "The agent's review fix rounds did not clear this PR; a human takes it from here."]);
+        gh([
+          "label",
+          "create",
+          label,
+          "--color",
+          "D93F0B",
+          "--description",
+          "The agent's review fix rounds did not clear this PR; a human takes it from here.",
+        ]);
         gh(["pr", "edit", String(pr), "--add-label", label]);
       }
-      const findings = lookup(["pr", "view", String(pr), "--json", "reviews", "--jq", `${trustedJqDef(trusted.logins)} [.reviews[] | select(trusted) | .body] | last // ""`]);
+      const findings = lookup([
+        "pr",
+        "view",
+        String(pr),
+        "--json",
+        "reviews",
+        "--jq",
+        `${trustedJqDef(trusted.logins)} [.reviews[] | select(trusted) | .body] | last // ""`,
+      ]);
       const quoted = findings
         ? `Open findings, from the last review:\n\n${findings
             .split("\n")
             .map((line) => `> ${line}`)
             .join("\n")}`
         : "Open findings: see the last review on this PR.";
-      gh(["pr", "comment", String(pr), "--body", `${reason}; labelled \`${label}\`, the loop leaves this PR to a human.\n\n${quoted}`]);
+      gh([
+        "pr",
+        "comment",
+        String(pr),
+        "--body",
+        `${reason}; labelled \`${label}\`, the loop leaves this PR to a human.\n\n${quoted}`,
+      ]);
       return true;
     } catch (e) {
       log(`Could not label PR #${pr} as ${label}: ${(e as Error).message}`);
@@ -366,7 +454,8 @@ export async function runSupervisor(
     const promptFile = writeReviewPrompt(config, repoRoot, trusted.logins, prs);
     const prList = (numbers: number[]) => numbers.map((pr) => `#${pr}`).join(" ");
     const covered = prs.length > 0 ? `, PRs ${prList(prs)}` : "";
-    const reviewSignals = review.fixRounds > 0 ? [REVIEW_DONE_SIGNAL, FIX_NEEDED_SIGNAL] : REVIEW_DONE_SIGNAL;
+    const reviewSignals =
+      review.fixRounds > 0 ? [REVIEW_DONE_SIGNAL, FIX_NEEDED_SIGNAL] : REVIEW_DONE_SIGNAL;
 
     async function reviewOn(model: string, name: string): Promise<AgentRunResult> {
       const startedAt = Date.now();
@@ -394,8 +483,13 @@ export async function runSupervisor(
         hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
       });
       const reviewMs = Date.now() - startedAt;
-      const usage = result.iterations.reduce((total, iteration) => addUsage(total, iteration.usage), ZERO_USAGE);
-      const sessions = result.iterations.map((iteration) => readSessionText(iteration.sessionFilePath));
+      const usage = result.iterations.reduce(
+        (total, iteration) => addUsage(total, iteration.usage),
+        ZERO_USAGE,
+      );
+      const sessions = result.iterations.map((iteration) =>
+        readSessionText(iteration.sessionFilePath),
+      );
       const line = formatIterationLine({
         iteration: 1,
         iterations: 1,
@@ -453,7 +547,14 @@ export async function runSupervisor(
           name,
           cwd: agentRepo,
           sandbox: makeSandbox(
-            telemetryEnv(config.telemetry, { project: config.project, run: runNumber, iteration: round, profile, phase: "fix", header: otlpHeader }),
+            telemetryEnv(config.telemetry, {
+              project: config.project,
+              run: runNumber,
+              iteration: round,
+              profile,
+              phase: "fix",
+              header: otlpHeader,
+            }),
           ),
           agent: withSessionUsage(claudeCode(config.model)),
           promptFile: fixPromptFile,
@@ -464,7 +565,10 @@ export async function runSupervisor(
           logging: { type: "file", path: agentLogPath(repoRoot, branch, loopStartedAt, name) },
           hooks: { sandbox: { onSandboxReady: implementSetup } },
         });
-        const usage = result.iterations.reduce((total, iteration) => addUsage(total, iteration.usage), ZERO_USAGE);
+        const usage = result.iterations.reduce(
+          (total, iteration) => addUsage(total, iteration.usage),
+          ZERO_USAGE,
+        );
         const line = formatIterationLine({
           iteration: round,
           iterations: review.fixRounds,
@@ -475,7 +579,11 @@ export async function runSupervisor(
         });
         // Without the signal the round still counts: the next review says
         // what is left.
-        log(result.completionSignal === FIX_DONE_SIGNAL ? line : `${line} (ended without ${FIX_DONE_SIGNAL})`);
+        log(
+          result.completionSignal === FIX_DONE_SIGNAL
+            ? line
+            : `${line} (ended without ${FIX_DONE_SIGNAL})`,
+        );
         await notify("fix-finished", line);
         return true;
       } catch (e) {
@@ -502,7 +610,8 @@ export async function runSupervisor(
       const result = await reviewRound(round);
       // A review that asks for nothing confirms the fix rounds before it; a
       // failed one leaves them open for the batch summary.
-      if (result !== undefined && result.completionSignal !== FIX_NEEDED_SIGNAL) openFixRounds.clear();
+      if (result !== undefined && result.completionSignal !== FIX_NEEDED_SIGNAL)
+        openFixRounds.clear();
       if (result?.completionSignal !== FIX_NEEDED_SIGNAL) return;
       // The PRs the reviewer named; failing that, every PR it reviewed, and
       // failing that too, the batch branch's PR.
@@ -512,12 +621,21 @@ export async function runSupervisor(
           ? named
           : prs.length > 0
             ? prs
-            : (listOpenPullRequests(ghOutput) ?? []).filter((pr) => pr.head === branch).map((pr) => pr.number);
+            : (listOpenPullRequests(ghOutput) ?? [])
+                .filter((pr) => pr.head === branch)
+                .map((pr) => pr.number);
       if (round >= review.fixRounds) {
-        await handToHuman(targets, `Blocking or major review findings left after ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"}`);
+        await handToHuman(
+          targets,
+          `Blocking or major review findings left after ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"}`,
+        );
         return;
       }
-      for (const pr of targets) openFixRounds.set(pr, `fix round ${round + 1}/${review.fixRounds} not confirmed by a review`);
+      for (const pr of targets)
+        openFixRounds.set(
+          pr,
+          `fix round ${round + 1}/${review.fixRounds} not confirmed by a review`,
+        );
       if (!(await fixRound(round + 1, targets))) {
         await handToHuman(targets, `Fix round ${round + 1} failed with review findings open`);
         return;
@@ -577,7 +695,8 @@ export async function runSupervisor(
     // notify() runs the user's command from config and never throws; awaiting
     // it caps the added latency at the notify timeout and guarantees terminal
     // events go out before exit().
-    const notify = (event: Parameters<typeof notifier.send>[0], message: string) => notifier.send(event, message, runId);
+    const notify = (event: Parameters<typeof notifier.send>[0], message: string) =>
+      notifier.send(event, message, runId);
 
     const startMessage = `Run ${runId} starting (model=${config.model}, maxIterations=${config.maxIterations}, branch=${branch}${config.maxHours === undefined ? "" : `, deadline=${new Date(deadline).toISOString()}`}).`;
     log(startMessage);
@@ -610,7 +729,8 @@ export async function runSupervisor(
         closed.add(outcome.issue);
         return;
       }
-      for (const issue of closedIssues(iterationCommits.map((commit) => commitMessage(commit.sha)))) closed.add(issue);
+      for (const issue of closedIssues(iterationCommits.map((commit) => commitMessage(commit.sha))))
+        closed.add(issue);
     };
     const startedAt = Date.now();
     let tipBefore = branchTip(branch, agentRepo);
@@ -650,12 +770,20 @@ export async function runSupervisor(
               path: agentLogPath(repoRoot, branch, loopStartedAt, name),
               onAgentStreamEvent: (event) => {
                 if (!watcher.see(event)) return;
-                log(`Issue #${watcher.outcome.issue ?? "?"} is closed and the agent started new work; ending the iteration.`);
+                log(
+                  `Issue #${watcher.outcome.issue ?? "?"} is closed and the agent started new work; ending the iteration.`,
+                );
                 controller.abort(new Error("sandcastle-loop: issue closed"));
               },
             },
             sandbox: makeSandbox(
-              telemetryEnv(config.telemetry, { project: config.project, run: runNumber, iteration: call, profile, header: otlpHeader }),
+              telemetryEnv(config.telemetry, {
+                project: config.project,
+                run: runNumber,
+                iteration: call,
+                profile,
+                header: otlpHeader,
+              }),
             ),
             // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
             agent: withSessionUsage(claudeCode(config.model)),
@@ -675,7 +803,9 @@ export async function runSupervisor(
           // reports nothing for an aborted run, hence no usage line.
           iterations += 1;
           budget -= 1;
-          log(`Iteration aborted after the issue was closed (${iterationId}); no usage reported for it.`);
+          log(
+            `Iteration aborted after the issue was closed (${iterationId}); no usage reported for it.`,
+          );
           noteClosed(watcher.outcome, []);
           labelClosed(watcher.outcome);
           await trackStuck(watcher.outcome, iterationId);
@@ -686,7 +816,10 @@ export async function runSupervisor(
         // A call that somehow reports no iteration still costs one, otherwise
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);
-        runUsage = addUsage(runUsage, await reportIterations(result, Date.now() - callStartedAt, notify));
+        runUsage = addUsage(
+          runUsage,
+          await reportIterations(result, Date.now() - callStartedAt, notify),
+        );
         noteClosed(watcher.outcome, result.commits);
         labelClosed(watcher.outcome);
         await trackStuck(watcher.outcome, iterationId);
@@ -695,7 +828,9 @@ export async function runSupervisor(
           break;
         }
         if (result.completionSignal === ISSUE_DONE_SIGNAL) {
-          log(`Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`);
+          log(
+            `Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`,
+          );
           if (config.review?.when === "issue") await runReviewPhase(runNumber, notify);
           continue;
         }
@@ -703,7 +838,14 @@ export async function runSupervisor(
         // issue. The next run starts a new sandbox and syncs the branch.
         break;
       }
-      const finishMessage = formatRunTotals(iterations, commits, Date.now() - startedAt, runUsage, costOf(runUsage, price), [...closed].sort((a, b) => a - b));
+      const finishMessage = formatRunTotals(
+        iterations,
+        commits,
+        Date.now() - startedAt,
+        runUsage,
+        costOf(runUsage, price),
+        [...closed].sort((a, b) => a - b),
+      );
       log(finishMessage);
       await notify("run-finished", finishMessage);
       if (config.review?.when === "run") await runReviewPhase(runNumber, notify);
@@ -740,7 +882,8 @@ export async function runSupervisor(
     if (failed && isLimitError(failed.message)) {
       limitWaits = branchTip(branch, agentRepo) !== tipBefore ? 1 : limitWaits + 1;
       if (limitWaits > 6) {
-        const message = "Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.";
+        const message =
+          "Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.";
         log(message);
         await notify("stopped", message);
         await sendBatchSummary("stopped after seven limit waits without a commit", runId);
@@ -760,7 +903,8 @@ export async function runSupervisor(
       otherFailures = branchTip(branch, agentRepo) !== tipBefore ? 1 : otherFailures + 1;
       limitWaits = 0;
       if (otherFailures > FAILURE_BACKOFFS_MIN.length) {
-        const message = "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
+        const message =
+          "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
         log(message);
         await notify("stopped", message);
         await sendBatchSummary("stopped after six failures without branch movement", runId);
@@ -768,7 +912,9 @@ export async function runSupervisor(
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
       if (await deadlineReached(backoffMin * 60_000)) exit(1);
-      log(`Non-limit failure ${otherFailures}/${FAILURE_BACKOFFS_MIN.length}, pausing ${backoffMin} minutes.`);
+      log(
+        `Non-limit failure ${otherFailures}/${FAILURE_BACKOFFS_MIN.length}, pausing ${backoffMin} minutes.`,
+      );
       await wait(backoffMin * 60_000);
       continue;
     }
@@ -781,6 +927,9 @@ export async function runSupervisor(
   const exhaustedMessage = `${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`;
   log(exhaustedMessage);
   await notifier.send("stopped", exhaustedMessage, `${config.maxRuns}/${config.maxRuns}`);
-  await sendBatchSummary(`stopped, ${config.maxRuns} runs exhausted`, `${config.maxRuns}/${config.maxRuns}`);
+  await sendBatchSummary(
+    `stopped, ${config.maxRuns} runs exhausted`,
+    `${config.maxRuns}/${config.maxRuns}`,
+  );
   exit(1);
 }

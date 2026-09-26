@@ -50,7 +50,10 @@ export function resourceAttributes(config: TelemetryConfig, ctx: TelemetryContex
  * could not be read: a loop that cannot authenticate to the collector runs
  * without telemetry rather than not at all.
  */
-export function telemetryEnv(config: TelemetryConfig | undefined, ctx: TelemetryContext): Record<string, string> {
+export function telemetryEnv(
+  config: TelemetryConfig | undefined,
+  ctx: TelemetryContext,
+): Record<string, string> {
   if (!config || !ctx.header) return {};
   return {
     CLAUDE_CODE_ENABLE_TELEMETRY: "1",

@@ -24,7 +24,12 @@ export function addUsage(a: TokenUsage, b: Partial<TokenUsage> | undefined): Tok
 }
 
 export function totalTokens(usage: TokenUsage): number {
-  return usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens + usage.outputTokens;
+  return (
+    usage.inputTokens +
+    usage.cacheCreationInputTokens +
+    usage.cacheReadInputTokens +
+    usage.outputTokens
+  );
 }
 
 /** `45s`, `18m32s`, `1h02m03s`; `-` when the duration is unknown. */
@@ -86,7 +91,8 @@ export function formatRunTotals(
   costUsd: number | undefined,
   closedIssues: number[] = [],
 ): string {
-  const closing = closedIssues.length > 0 ? ` closing ${closedIssues.map((n) => `#${n}`).join(", ")}` : "";
+  const closing =
+    closedIssues.length > 0 ? ` closing ${closedIssues.map((n) => `#${n}`).join(", ")}` : "";
   return `Run finished: ${iterations} iterations, ${commits} commits${closing}, duration=${formatDuration(durationMs)} ${formatUsage(usage)} ${formatCost(costUsd)}`;
 }
 
@@ -145,7 +151,8 @@ export function subagentCountIn(jsonl: string): number {
     const content = entry.message?.content;
     if (!Array.isArray(content)) continue;
     for (const block of content as { type?: string; id?: string; name?: string }[]) {
-      if (block.type === "tool_use" && (block.name === "Agent" || block.name === "Task")) ids.add(block.id ?? String(ids.size));
+      if (block.type === "tool_use" && (block.name === "Agent" || block.name === "Task"))
+        ids.add(block.id ?? String(ids.size));
     }
   }
   return ids.size;
@@ -188,7 +195,13 @@ export function sessionUsageIn(jsonl: string): TokenUsage | undefined {
   const byMessage = new Map<string, TokenUsage>();
   for (const line of jsonl.split("\n")) {
     if (!line.startsWith("{") || !line.includes('"assistant"')) continue;
-    let entry: { type?: string; isSidechain?: boolean; requestId?: string; uuid?: string; message?: { id?: string; usage?: RawUsage } };
+    let entry: {
+      type?: string;
+      isSidechain?: boolean;
+      requestId?: string;
+      uuid?: string;
+      message?: { id?: string; usage?: RawUsage };
+    };
     try {
       entry = JSON.parse(line);
     } catch {
@@ -197,7 +210,10 @@ export function sessionUsageIn(jsonl: string): TokenUsage | undefined {
     if (entry.type !== "assistant" || entry.isSidechain === true) continue;
     const usage = toTokenUsage(entry.message?.usage);
     if (!usage) continue;
-    byMessage.set(entry.message?.id ?? entry.requestId ?? entry.uuid ?? String(byMessage.size), usage);
+    byMessage.set(
+      entry.message?.id ?? entry.requestId ?? entry.uuid ?? String(byMessage.size),
+      usage,
+    );
   }
   if (byMessage.size === 0) return undefined;
   let total = ZERO_USAGE;

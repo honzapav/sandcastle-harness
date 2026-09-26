@@ -4,8 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL, FIX_DONE_SIGNAL, FIX_NEEDED_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL } from "./prompt.mts";
-import { type AgentRunResult, agentLogPath, runSupervisor, type SupervisorDeps } from "./supervisor.mts";
+import {
+  COMPLETE_SIGNAL,
+  FIX_DONE_SIGNAL,
+  FIX_NEEDED_SIGNAL,
+  ISSUE_DONE_SIGNAL,
+  REVIEW_DONE_SIGNAL,
+} from "./prompt.mts";
+import {
+  type AgentRunResult,
+  agentLogPath,
+  runSupervisor,
+  type SupervisorDeps,
+} from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
@@ -256,7 +267,12 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
     }),
     (e: unknown) => e instanceof ExitError && e.code === 1,
   );
-  assert.deepEqual(eventLines(events), ["run-started 1/5", "run-failed 1/5", "stopped 1/5", "batch-summary 1/5"]);
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/5",
+    "run-failed 1/5",
+    "stopped 1/5",
+    "batch-summary 1/5",
+  ]);
   assert.deepEqual(sleeps, [], "the 30-minute fallback wait would end past the 1-hour deadline");
 });
 
@@ -405,7 +421,10 @@ test("docker mode runs the agent in its own clone, host git hardened", async () 
   assert.deepEqual(prepared, [`${root} main`]);
   assert.equal(seen?.cwd, clone);
   const count = Number(process.env.GIT_CONFIG_COUNT);
-  const pairs = Array.from({ length: count }, (_, i) => `${process.env[`GIT_CONFIG_KEY_${i}`]}=${process.env[`GIT_CONFIG_VALUE_${i}`]}`);
+  const pairs = Array.from(
+    { length: count },
+    (_, i) => `${process.env[`GIT_CONFIG_KEY_${i}`]}=${process.env[`GIT_CONFIG_VALUE_${i}`]}`,
+  );
   assert.ok(pairs.includes("core.hooksPath=/dev/null"));
   assert.ok(pairs.includes("core.fsmonitor=false"));
 });
@@ -474,7 +493,11 @@ test("logs one usage line per iteration and totals the run", async () => {
   assert.ok(
     finished?.includes("in=2000 cacheWrite=2000 cacheRead=3000 out=4000 total=11000 cost=$0.05"),
   );
-  assert.ok(lines.find((l) => l.startsWith("complete|"))?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"));
+  assert.ok(
+    lines
+      .find((l) => l.startsWith("complete|"))
+      ?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"),
+  );
 });
 
 test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends the loop", async () => {
@@ -532,7 +555,14 @@ test("a run ends when maxIterations issues are done, and the next run starts", a
   assert.equal(calls, 4);
   assert.deepEqual(
     eventLines(events).filter((l) => !l.startsWith("issue-done")),
-    ["run-started 1/2", "run-finished 1/2", "run-started 2/2", "run-finished 2/2", "stopped 2/2", "batch-summary 2/2"],
+    [
+      "run-started 1/2",
+      "run-finished 1/2",
+      "run-started 2/2",
+      "run-finished 2/2",
+      "stopped 2/2",
+      "batch-summary 2/2",
+    ],
   );
 });
 
@@ -560,7 +590,12 @@ test("both signals are handed to the agent run", async () => {
 
 test("agent log names carry the loop start, so a restart on the same branch opens new files", async () => {
   assert.equal(
-    agentLogPath("/repo", "ralph/backlog-2026-09-26", new Date("2026-09-26T08:15:30.123Z"), "worker-1-1"),
+    agentLogPath(
+      "/repo",
+      "ralph/backlog-2026-09-26",
+      new Date("2026-09-26T08:15:30.123Z"),
+      "worker-1-1",
+    ),
     "/repo/.sandcastle/logs/ralph-backlog-2026-09-26-20260926T081530Z-worker-1-1.log",
   );
   const root = makeRepoRoot();
@@ -960,7 +995,11 @@ test("the review covers the batch PR and the side-branch PRs the agent opened or
         listed += 1;
         const open = [
           { number: 3, headRefName: "feature/human", headRefOid: "h1" },
-          { number: 4, headRefName: "feature/agent-pushed", headRefOid: listed === 1 ? "p1" : "p2" },
+          {
+            number: 4,
+            headRefName: "feature/agent-pushed",
+            headRefOid: listed === 1 ? "p1" : "p2",
+          },
         ];
         if (listed > 1) {
           open.push({ number: 9, headRefName: branch, headRefOid: "b1" });
@@ -980,7 +1019,9 @@ test("the review covers the batch PR and the side-branch PRs the agent opened or
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.match(reviewPrompt, /for pr in 4 9 12; do gh pr view/);
-  assert.ok(eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("PRs #4 #9 #12")));
+  assert.ok(
+    eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("PRs #4 #9 #12")),
+  );
 });
 
 test("a failed review is a missing opinion, not a failed run", async () => {
@@ -1133,10 +1174,24 @@ const fixNeeded = (prs: string): AgentRunResult => ({
   iterations: [{}],
   commits: [],
 });
-const reviewDone = (): AgentRunResult => ({ stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] });
-const fixDone = (): AgentRunResult => ({ stdout: "", completionSignal: FIX_DONE_SIGNAL, iterations: [{}], commits: [] });
+const reviewDone = (): AgentRunResult => ({
+  stdout: "",
+  completionSignal: REVIEW_DONE_SIGNAL,
+  iterations: [{}],
+  commits: [],
+});
+const fixDone = (): AgentRunResult => ({
+  stdout: "",
+  completionSignal: FIX_DONE_SIGNAL,
+  iterations: [{}],
+  commits: [],
+});
 const phaseOf = (options: { promptFile?: string }) =>
-  options.promptFile?.includes("review") ? "review" : options.promptFile?.includes("fix") ? "fix" : "implement";
+  options.promptFile?.includes("review")
+    ? "review"
+    : options.promptFile?.includes("fix")
+      ? "fix"
+      : "implement";
 
 test("blocking or major findings start a fix round on the same branch, then a new review", async () => {
   const root = makeRepoRoot();
@@ -1157,7 +1212,9 @@ test("blocking or major findings start a fix round on the same branch, then a ne
           fixPrompt = readFileSync(options.promptFile ?? "", "utf8");
           return fixDone();
         }
-        return seen.filter((o) => phaseOf(o) === "review").length === 1 ? fixNeeded("9") : reviewDone();
+        return seen.filter((o) => phaseOf(o) === "review").length === 1
+          ? fixNeeded("9")
+          : reviewDone();
       },
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
@@ -1168,7 +1225,10 @@ test("blocking or major findings start a fix round on the same branch, then a ne
   assert.equal(fix.completionSignal, FIX_DONE_SIGNAL);
   assert.equal(fix.maxIterations, 1);
   assert.deepEqual(fix.branchStrategy, seen[0].branchStrategy);
-  assert.match(fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command, /--model 'claude-opus-5-5'/);
+  assert.match(
+    fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command,
+    /--model 'claude-opus-5-5'/,
+  );
   assert.match(fixPrompt, /for pr in 9; do gh pr view/);
   assert.match(fixPrompt, /fix round 1 of 2/);
   // The batch summary spans several lines; only each event's first one has the separator.
@@ -1201,7 +1261,9 @@ test("findings left after the last fix round label the PR needs-human with the o
       ...baseDeps,
       gh: (args) => void ghCalls.push(args),
       ghOutput: (args) =>
-        args[0] === "pr" && args[1] === "view" ? "blocking: src/a.ts:3 still wrong\nminor: naming" : baseDeps.ghOutput(args),
+        args[0] === "pr" && args[1] === "view"
+          ? "blocking: src/a.ts:3 still wrong\nminor: naming"
+          : baseDeps.ghOutput(args),
       runAgent: async (options) => {
         const phase = phaseOf(options);
         phases.push(phase);
@@ -1224,7 +1286,11 @@ test("findings left after the last fix round label the PR needs-human with the o
   assert.ok(comment);
   assert.match(comment[4], /after 2 fix rounds; labelled `needs-human`/);
   assert.match(comment[4], /> blocking: src\/a\.ts:3 still wrong\n> minor: naming/);
-  assert.ok(eventLines(events).some((l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 labelled needs-human")));
+  assert.ok(
+    eventLines(events).some(
+      (l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 labelled needs-human"),
+    ),
+  );
 });
 
 test("a repo without the needs-human label gets it created", async () => {
@@ -1239,7 +1305,8 @@ test("a repo without the needs-human label gets it created", async () => {
       gh: (args) => {
         ghCalls.push(args);
         if (args[0] === "label") labelExists = true;
-        if (args[1] === "edit" && !labelExists) throw new Error("could not add label: 'needs-human' not found");
+        if (args[1] === "edit" && !labelExists)
+          throw new Error("could not add label: 'needs-human' not found");
       },
       runAgent: async (options) => {
         const phase = phaseOf(options);
@@ -1258,7 +1325,11 @@ test("a repo without the needs-human label gets it created", async () => {
       ["pr", "comment", "9"],
     ],
   );
-  assert.ok(eventLines(events).some((l) => l.startsWith("needs-human|") && l.includes("after 1 fix round;")));
+  assert.ok(
+    eventLines(events).some(
+      (l) => l.startsWith("needs-human|") && l.includes("after 1 fix round;"),
+    ),
+  );
 });
 
 test("a failed fix round hands the PR to a human instead of reviewing again", async () => {
@@ -1284,7 +1355,9 @@ test("a failed fix round hands the PR to a human instead of reviewing again", as
   assert.deepEqual(phases, ["implement", "review", "fix"]);
   const lines = eventLines(events);
   assert.ok(lines.some((l) => l.startsWith("fix-failed|Fix round 1 failed: container died")));
-  assert.ok(lines.some((l) => l.startsWith("needs-human|Fix round 1 failed with review findings open")));
+  assert.ok(
+    lines.some((l) => l.startsWith("needs-human|Fix round 1 failed with review findings open")),
+  );
   assert.ok(ghCalls.some((c) => c.join(" ") === "pr edit 9 --add-label needs-human"));
 });
 
@@ -1295,14 +1368,24 @@ test("the loop ends with one batch summary: what merged, what waits and on what"
   let reviews = 0;
   const ghOutput = (args: string[]): string => {
     const call = args.join(" ");
-    if (call.startsWith("pr list --state merged")) return JSON.stringify([{ number: 5, title: "fix(x): earlier batch" }]);
+    if (call.startsWith("pr list --state merged"))
+      return JSON.stringify([{ number: 5, title: "fix(x): earlier batch" }]);
     if (call.startsWith("pr list --state open"))
       return JSON.stringify([
-        { number: 9, title: "feat(y): this batch", headRefName: "test/supervisor-batch", headRefOid: "a", labels: [{ name: "agent" }] },
+        {
+          number: 9,
+          title: "feat(y): this batch",
+          headRefName: "test/supervisor-batch",
+          headRefOid: "a",
+          labels: [{ name: "agent" }],
+        },
         { number: 12, title: "docs: by a human", headRefName: "docs", headRefOid: "b", labels: [] },
       ]);
     if (call.startsWith("label list")) return JSON.stringify([{ name: "needs-human" }]);
-    if (call.startsWith("pr checks 9")) throw Object.assign(new Error("exit 1"), { stdout: JSON.stringify([{ name: "test", bucket: "fail" }]) });
+    if (call.startsWith("pr checks 9"))
+      throw Object.assign(new Error("exit 1"), {
+        stdout: JSON.stringify([{ name: "test", bucket: "fail" }]),
+      });
     return baseDeps.ghOutput(args);
   };
   await assert.rejects(

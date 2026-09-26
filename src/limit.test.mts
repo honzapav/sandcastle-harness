@@ -17,7 +17,11 @@ test("recognizes the limit wordings", () => {
 });
 
 test("ignores ordinary failures", () => {
-  for (const text of ["TypeError: x is undefined", "gate failed: 3 tests red", "Permission denied (403)"]) {
+  for (const text of [
+    "TypeError: x is undefined",
+    "gate failed: 3 tests red",
+    "Permission denied (403)",
+  ]) {
     assert.equal(isLimitError(text), false, text);
   }
 });

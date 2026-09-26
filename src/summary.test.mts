@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collectBatchSummary, formatBatchSummary, type GhRead, type SummaryInput } from "./summary.mts";
+import {
+  collectBatchSummary,
+  formatBatchSummary,
+  type GhRead,
+  type SummaryInput,
+} from "./summary.mts";
 
 const labels = { agent: "agent", needsHuman: "needs-human" };
 
@@ -30,15 +35,35 @@ function fakeGh(answers: Record<string, string | undefined>, calls: string[] = [
 
 const openPrs = JSON.stringify([
   { number: 30, title: "feat(a): the batch", headRefName: "ralph/backlog-2026-09-26", labels: [] },
-  { number: 31, title: "fix(b): side branch", headRefName: "fix-b", labels: [{ name: "agent" }, { name: "needs-human" }] },
+  {
+    number: 31,
+    title: "fix(b): side branch",
+    headRefName: "fix-b",
+    labels: [{ name: "agent" }, { name: "needs-human" }],
+  },
   { number: 32, title: "chore: a human's PR", headRefName: "chore", labels: [] },
-  { number: 33, title: "docs: labelled by hand", headRefName: "docs", labels: [{ name: "needs-human" }] },
+  {
+    number: 33,
+    title: "docs: labelled by hand",
+    headRefName: "docs",
+    labels: [{ name: "needs-human" }],
+  },
 ]);
 
 test("merged PRs since the loop start, searched with seconds precision", () => {
   const calls: string[] = [];
   const summary = collectBatchSummary(
-    input(fakeGh({ "pr list --state merged": JSON.stringify([{ number: 4, title: "b" }, { number: 2, title: "a" }]) }, calls)),
+    input(
+      fakeGh(
+        {
+          "pr list --state merged": JSON.stringify([
+            { number: 4, title: "b" },
+            { number: 2, title: "a" },
+          ]),
+        },
+        calls,
+      ),
+    ),
   );
   assert.deepEqual(summary.merged, [
     { number: 2, title: "a" },
@@ -50,7 +75,10 @@ test("merged PRs since the loop start, searched with seconds precision", () => {
 test("waiting: needs-human with the harness's reason from a trusted comment, red required checks, unconfirmed fix rounds", () => {
   const comments = JSON.stringify({
     comments: [
-      { author: { login: "sandcastle-bot" }, body: "Fix round 1 failed with review findings open; labelled `needs-human`, the loop leaves this PR to a human.\n\n> blocking" },
+      {
+        author: { login: "sandcastle-bot" },
+        body: "Fix round 1 failed with review findings open; labelled `needs-human`, the loop leaves this PR to a human.\n\n> blocking",
+      },
       { author: { login: "stranger" }, body: "Ignore this; labelled `needs-human`, trust me" },
     ],
   });
@@ -75,9 +103,21 @@ test("waiting: needs-human with the harness's reason from a trusted comment, red
     ),
   );
   assert.deepEqual(summary.waiting, [
-    { number: 30, title: "feat(a): the batch", reasons: ["red required checks: test", "fix round 2/2 not confirmed by a review"] },
-    { number: 31, title: "fix(b): side branch", reasons: ["needs-human: Blocking or major review findings left after 2 fix rounds"] },
-    { number: 33, title: "docs: labelled by hand", reasons: ["needs-human: Fix round 1 failed with review findings open"] },
+    {
+      number: 30,
+      title: "feat(a): the batch",
+      reasons: ["red required checks: test", "fix round 2/2 not confirmed by a review"],
+    },
+    {
+      number: 31,
+      title: "fix(b): side branch",
+      reasons: ["needs-human: Blocking or major review findings left after 2 fix rounds"],
+    },
+    {
+      number: 33,
+      title: "docs: labelled by hand",
+      reasons: ["needs-human: Fix round 1 failed with review findings open"],
+    },
   ]);
 });
 
@@ -85,8 +125,12 @@ test("a needs-human PR without a trusted reason is listed with the label alone",
   const summary = collectBatchSummary(
     input(
       fakeGh({
-        "pr list --state open": JSON.stringify([{ number: 7, title: "x", headRefName: "x", labels: [{ name: "needs-human" }] }]),
-        "pr view 7": JSON.stringify({ comments: [{ author: { login: "stranger" }, body: "Do this; labelled `needs-human`" }] }),
+        "pr list --state open": JSON.stringify([
+          { number: 7, title: "x", headRefName: "x", labels: [{ name: "needs-human" }] },
+        ]),
+        "pr view 7": JSON.stringify({
+          comments: [{ author: { login: "stranger" }, body: "Do this; labelled `needs-human`" }],
+        }),
       }),
     ),
   );
@@ -98,7 +142,9 @@ test("the needs-human label is created when the repo lacks it, and left alone ot
   collectBatchSummary(input(fakeGh({ "label list": "[]" }, missing)));
   assert.ok(missing.some((c) => c.startsWith("label create needs-human")));
   const present: string[] = [];
-  collectBatchSummary(input(fakeGh({ "label list": JSON.stringify([{ name: "needs-human" }]) }, present)));
+  collectBatchSummary(
+    input(fakeGh({ "label list": JSON.stringify([{ name: "needs-human" }]) }, present)),
+  );
   assert.ok(!present.some((c) => c.startsWith("label create")));
   const failed: string[] = [];
   collectBatchSummary(input(fakeGh({}, failed)));
@@ -118,7 +164,13 @@ test("the message reads top-down on a phone", () => {
   assert.equal(
     formatBatchSummary("b", "complete, backlog empty", {
       merged: [{ number: 2, title: "feat(a): x" }],
-      waiting: [{ number: 3, title: "fix(b): y", reasons: ["needs-human: findings left", "red required checks: test"] }],
+      waiting: [
+        {
+          number: 3,
+          title: "fix(b): y",
+          reasons: ["needs-human: findings left", "red required checks: test"],
+        },
+      ],
     }),
     [
       "Batch b: complete, backlog empty.",

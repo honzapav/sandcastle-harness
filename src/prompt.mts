@@ -2,7 +2,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { trustedJqDef } from "./authors.mts";
-import { GENERATED_FIX_PROMPT_PATH, GENERATED_PROMPT_PATH, GENERATED_REVIEW_PROMPT_PATH, type HarnessConfig } from "./config.mts";
+import {
+  GENERATED_FIX_PROMPT_PATH,
+  GENERATED_PROMPT_PATH,
+  GENERATED_REVIEW_PROMPT_PATH,
+  type HarnessConfig,
+} from "./config.mts";
 
 const CORE_PATH = fileURLToPath(new URL("../prompt/core.md", import.meta.url));
 const REVIEW_PATH = fileURLToPath(new URL("../prompt/review.md", import.meta.url));
@@ -66,7 +71,9 @@ function dropUnsetLines(core: string, optional: Record<string, string | undefine
 function projectSection(config: HarnessConfig, repoRoot: string): string {
   const projectPath = resolve(repoRoot, config.promptProject);
   if (!existsSync(projectPath)) {
-    throw new Error(`${config.promptProject} not found; copy templates/prompt.project.md from the harness package and fill it in`);
+    throw new Error(
+      `${config.promptProject} not found; copy templates/prompt.project.md from the harness package and fill it in`,
+    );
   }
   return readFileSync(projectPath, "utf8").trim();
 }
@@ -75,7 +82,8 @@ function projectSection(config: HarnessConfig, repoRoot: string): string {
 export const CLAUDE_INSTRUCTIONS_FILE = "CLAUDE.md";
 
 function instructionsNote(file: string): string {
-  if (file === CLAUDE_INSTRUCTIONS_FILE) return `\`${file}\` is already in your context; do not read it again.`;
+  if (file === CLAUDE_INSTRUCTIONS_FILE)
+    return `\`${file}\` is already in your context; do not read it again.`;
   return `Read \`${file}\` once, at the start of the iteration: it is the repo's instruction file (dev loop, conventions, security rules, gotchas) and nothing puts it in your context for you.`;
 }
 
@@ -98,7 +106,9 @@ function placeholderValues(
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
     PROJECT_SECTION: project,
-    ...(Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined)) as Record<string, string>),
+    ...(Object.fromEntries(
+      Object.entries(optional).filter(([, value]) => value !== undefined),
+    ) as Record<string, string>),
   };
 }
 
@@ -140,7 +150,8 @@ function reviewPrWords(prs: number[]): string {
  * or a PR body section heading of the batch template (`## Issue #7`) counts;
  * a mention (`Regression of #7`, `see #7`) does not.
  */
-export const CLOSED_ISSUE_REFS_FILTER = "grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?|## issue):? +#[0-9]+' | grep -oE '[0-9]+' | sort -un";
+export const CLOSED_ISSUE_REFS_FILTER =
+  "grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?|## issue):? +#[0-9]+' | grep -oE '[0-9]+' | sort -un";
 
 /**
  * Shell words for the issues the PRs under review close, read from each PR's
@@ -159,7 +170,12 @@ function reviewIssueWords(prs: number[]): string {
  * (reviewTargets); `{{REVIEW_PRS}}` expands to them, `{{REVIEW_ISSUES}}` to
  * the issues they close.
  */
-export function assembleReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[] = []): string {
+export function assembleReviewPrompt(
+  config: HarnessConfig,
+  repoRoot: string,
+  trusted: string[],
+  prs: number[] = [],
+): string {
   const path = config.review?.prompt ? resolve(repoRoot, config.review.prompt) : REVIEW_PATH;
   if (!existsSync(path)) throw new Error(`review prompt ${config.review?.prompt} not found`);
   const optional = optionalValues(config);
@@ -216,7 +232,13 @@ function findingsRoute(config: HarnessConfig): { FINDINGS_ROUTE: string; REVIEW_
  * (without a list, the batch branch's PR), in round `round` of the
  * configured fix rounds.
  */
-export function assembleFixPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[], round: number): string {
+export function assembleFixPrompt(
+  config: HarnessConfig,
+  repoRoot: string,
+  trusted: string[],
+  prs: number[],
+  round: number,
+): string {
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(FIX_PATH, "utf8"), optional);
   const values = {
@@ -237,7 +259,12 @@ export function writePrompt(config: HarnessConfig, repoRoot: string, trusted: st
 }
 
 /** Writes the review prompt next to it; returns its absolute path. */
-export function writeReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[] = []): string {
+export function writeReviewPrompt(
+  config: HarnessConfig,
+  repoRoot: string,
+  trusted: string[],
+  prs: number[] = [],
+): string {
   const path = resolve(repoRoot, GENERATED_REVIEW_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, assembleReviewPrompt(config, repoRoot, trusted, prs));
@@ -245,7 +272,13 @@ export function writeReviewPrompt(config: HarnessConfig, repoRoot: string, trust
 }
 
 /** Writes the fix prompt next to them; returns its absolute path. */
-export function writeFixPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[], round: number): string {
+export function writeFixPrompt(
+  config: HarnessConfig,
+  repoRoot: string,
+  trusted: string[],
+  prs: number[],
+  round: number,
+): string {
   const path = resolve(repoRoot, GENERATED_FIX_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, assembleFixPrompt(config, repoRoot, trusted, prs, round));

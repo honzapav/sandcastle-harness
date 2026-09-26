@@ -4,7 +4,6 @@ import { test } from "node:test";
 import { claudeCode } from "@ai-hero/sandcastle";
 import type { TokenUsage } from "./pricing.mts";
 import {
-  ZERO_USAGE,
   addUsage,
   formatDuration,
   formatIterationLine,
@@ -17,6 +16,7 @@ import {
   sessionUsageIn,
   subagentCountIn,
   withSessionUsage,
+  ZERO_USAGE,
 } from "./usage.mts";
 
 const usage: TokenUsage = {
@@ -35,7 +35,15 @@ test("durations read as time, unknown ones as a dash", () => {
 });
 
 test("the iteration line carries issue, duration, tokens, cost and subagents", () => {
-  const line = formatIterationLine({ iteration: 2, iterations: 10, issue: 14, durationMs: 1_112_000, usage, costUsd: 1.234, subagents: 3 });
+  const line = formatIterationLine({
+    iteration: 2,
+    iterations: 10,
+    issue: 14,
+    durationMs: 1_112_000,
+    usage,
+    costUsd: 1.234,
+    subagents: 3,
+  });
   assert.equal(
     line,
     "Iteration 2/10 phase=implement issue=#14 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23 subagents=3",
@@ -44,7 +52,10 @@ test("the iteration line carries issue, duration, tokens, cost and subagents", (
 
 test("an unknown issue, duration and price degrade to placeholders", () => {
   const line = formatIterationLine({ iteration: 1, iterations: 1, usage: ZERO_USAGE });
-  assert.equal(line, "Iteration 1/1 phase=implement issue=- duration=- in=0 cacheWrite=0 cacheRead=0 out=0 total=0 cost=n/a subagents=-");
+  assert.equal(
+    line,
+    "Iteration 1/1 phase=implement issue=- duration=- in=0 cacheWrite=0 cacheRead=0 out=0 total=0 cost=n/a subagents=-",
+  );
 });
 
 test("the run totals line keeps the iteration and commit counts it always had", () => {
@@ -91,7 +102,11 @@ test("the issue is the last one closed, else the last one a commit said it close
 
 test("subagents are counted from the session's Agent and Task tool calls", () => {
   const call = (id: string, name: string) =>
-    JSON.stringify({ type: "assistant", isSidechain: false, message: { role: "assistant", content: [{ type: "tool_use", id, name, input: {} }] } });
+    JSON.stringify({
+      type: "assistant",
+      isSidechain: false,
+      message: { role: "assistant", content: [{ type: "tool_use", id, name, input: {} }] },
+    });
   const jsonl = [
     '{"type":"user","message":{"role":"user","content":"go"}}',
     call("toolu_1", "Agent"),
@@ -121,21 +136,30 @@ test("status totals count only the iterations of the current loop", () => {
   ].join("\n");
   assert.deepEqual(parseLoopTotals(log), {
     iterations: 2,
-    usage: { inputTokens: 11, cacheCreationInputTokens: 22, cacheReadInputTokens: 33, outputTokens: 44 },
+    usage: {
+      inputTokens: 11,
+      cacheCreationInputTokens: 22,
+      cacheReadInputTokens: 33,
+      outputTokens: 44,
+    },
     costUsd: 1.75,
   });
 });
 
 test("a log without iteration lines totals nothing", () => {
-  assert.deepEqual(parseLoopTotals("[loop x] Run 1/24 starting (model=m, maxIterations=10, branch=b)."), {
-    iterations: 0,
-    usage: ZERO_USAGE,
-    costUsd: undefined,
-  });
+  assert.deepEqual(
+    parseLoopTotals("[loop x] Run 1/24 starting (model=m, maxIterations=10, branch=b)."),
+    {
+      iterations: 0,
+      usage: ZERO_USAGE,
+      costUsd: undefined,
+    },
+  );
 });
 
 test("unpriced iterations still count their tokens", () => {
-  const log = "[loop x] Iteration 1/1 issue=- duration=- in=5 cacheWrite=0 cacheRead=0 out=1 total=6 cost=n/a";
+  const log =
+    "[loop x] Iteration 1/1 issue=- duration=- in=5 cacheWrite=0 cacheRead=0 out=1 total=6 cost=n/a";
   const totals = parseLoopTotals(log);
   assert.equal(totals.iterations, 1);
   assert.equal(totals.usage.inputTokens, 5);
@@ -143,15 +167,22 @@ test("unpriced iterations still count their tokens", () => {
 });
 
 test("a review iteration says so, and older lines without a phase still count", () => {
-  assert.match(formatIterationLine({ iteration: 1, iterations: 1, phase: "review", usage: ZERO_USAGE }), /phase=review/);
-  const old = "[loop x] Iteration 1/1 issue=- duration=- in=5 cacheWrite=0 cacheRead=0 out=1 total=6 cost=$0.10";
+  assert.match(
+    formatIterationLine({ iteration: 1, iterations: 1, phase: "review", usage: ZERO_USAGE }),
+    /phase=review/,
+  );
+  const old =
+    "[loop x] Iteration 1/1 issue=- duration=- in=5 cacheWrite=0 cacheRead=0 out=1 total=6 cost=$0.10";
   assert.equal(parseLoopTotals(old).iterations, 1);
 });
 
 // Captured multi-turn transcript (8 messages over 14 assistant lines, text
 // and tool input redacted). The last message alone is in=2 cacheWrite=1712
 // cacheRead=27265 out=211, which is what sandcastle's parser reported.
-const multiTurn = readFileSync(new URL("./fixtures/session-multi-turn.jsonl", import.meta.url), "utf8");
+const multiTurn = readFileSync(
+  new URL("./fixtures/session-multi-turn.jsonl", import.meta.url),
+  "utf8",
+);
 
 test("sessionUsageIn sums every message of a captured session, each once", () => {
   assert.deepEqual(sessionUsageIn(multiTurn), {
@@ -169,10 +200,20 @@ test("sessionUsageIn leaves sidechain (subagent) lines out", () => {
       isSidechain,
       message: {
         id,
-        usage: { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: out },
+        usage: {
+          input_tokens: 1,
+          cache_creation_input_tokens: 2,
+          cache_read_input_tokens: 3,
+          output_tokens: out,
+        },
       },
     });
-  const jsonl = [line("msg_a", 10, false), line("msg_b", 500, true), line("msg_c", 20, false), "not json"].join("\n");
+  const jsonl = [
+    line("msg_a", 10, false),
+    line("msg_b", 500, true),
+    line("msg_c", 20, false),
+    "not json",
+  ].join("\n");
   assert.deepEqual(sessionUsageIn(jsonl), {
     inputTokens: 2,
     cacheCreationInputTokens: 4,
@@ -189,7 +230,12 @@ const resultLine = JSON.stringify({
   type: "result",
   subtype: "success",
   result: "done",
-  usage: { input_tokens: 16, cache_creation_input_tokens: 17_284, cache_read_input_tokens: 170_675, output_tokens: 1513 },
+  usage: {
+    input_tokens: 16,
+    cache_creation_input_tokens: 17_284,
+    cache_read_input_tokens: 170_675,
+    output_tokens: 1513,
+  },
 });
 
 test("resultUsageIn reads the session totals of a stream-json result event", () => {

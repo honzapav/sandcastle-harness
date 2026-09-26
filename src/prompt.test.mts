@@ -48,7 +48,10 @@ test("fills labels, prefix, main branch and the project section", () => {
   assert.match(prompt, /--label agent-ready --limit 100 --json number,title,labels /);
   // Issue texts come filtered through the harness, never from gh issue view.
   assert.doesNotMatch(prompt, /gh issue view <N> --comments/);
-  assert.match(prompt, /## Issue texts\n\n!`gh issue list --state open --label agent-ready [^\n]*--jq 'def trusted: /);
+  assert.match(
+    prompt,
+    /## Issue texts\n\n!`gh issue list --state open --label agent-ready [^\n]*--jq 'def trusted: /,
+  );
   // Tracking issues are few and carry the rules, so their bodies stay.
   assert.match(prompt, /--label batch --limit 10 --json number,author,body --jq 'def trusted: /);
   assert.match(prompt, /--label batch --limit 10/);
@@ -185,12 +188,18 @@ test("with fixRounds 0 the reviewer files one issue per blocking finding, as bef
   });
   const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"), TRUSTED);
   assert.match(prompt, /One issue per blocking finding\*\*, labelled `ready-for-agent`/);
-  assert.match(prompt, /every blocking finding has its issue, output:\n\n<promise>REVIEW_DONE<\/promise>/);
+  assert.match(
+    prompt,
+    /every blocking finding has its issue, output:\n\n<promise>REVIEW_DONE<\/promise>/,
+  );
   assert.ok(!prompt.includes(FIX_NEEDED_SIGNAL));
 });
 
 test("fixTargetsIn reads the PRs of the last fix-prs line", () => {
-  assert.deepEqual(fixTargetsIn("review posted\n<fix-prs>12 9 12</fix-prs>\n<promise>FIX_NEEDED</promise>"), [9, 12]);
+  assert.deepEqual(
+    fixTargetsIn("review posted\n<fix-prs>12 9 12</fix-prs>\n<promise>FIX_NEEDED</promise>"),
+    [9, 12],
+  );
   assert.deepEqual(fixTargetsIn("<fix-prs>1</fix-prs> then <fix-prs>#4, #3</fix-prs>"), [3, 4]);
   assert.deepEqual(fixTargetsIn("<promise>FIX_NEEDED</promise>"), []);
 });
@@ -204,7 +213,10 @@ test("the fix prompt names the PRs, the round and the label that ends the rounds
   });
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assembleFixPrompt(withReview, root, TRUSTED, [9, 12], 1);
-  assert.match(prompt, /!`for pr in 9 12; do gh pr view "\$pr" --json [^`]*reviews --jq 'def trusted: [^']*"sandcastle-bot"/);
+  assert.match(
+    prompt,
+    /!`for pr in 9 12; do gh pr view "\$pr" --json [^`]*reviews --jq 'def trusted: [^']*"sandcastle-bot"/,
+  );
   assert.match(prompt, /!`for pr in 9 12; do echo "PR #\$pr"; gh pr checks/);
   assert.match(prompt, /fix round 1 of 2/);
   assert.match(prompt, /gets the label `needs-human`/);
@@ -214,11 +226,19 @@ test("the fix prompt names the PRs, the round and the label that ends the rounds
   assert.ok(prompt.includes(FIX_DONE_SIGNAL));
   assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
   // Without a list: the batch branch's PR.
-  assert.match(assembleFixPrompt(withReview, root, TRUSTED, [], 2), /for pr in \$\(gh pr list --head/);
-  assert.equal(writeFixPrompt(withReview, root, TRUSTED, [9], 1), join(root, ".sandcastle/prompt.fix.generated.md"));
+  assert.match(
+    assembleFixPrompt(withReview, root, TRUSTED, [], 2),
+    /for pr in \$\(gh pr list --head/,
+  );
+  assert.equal(
+    writeFixPrompt(withReview, root, TRUSTED, [9], 1),
+    join(root, ".sandcastle/prompt.fix.generated.md"),
+  );
 });
 
-test("the fix prompt shows only reviews by trusted authors", { skip: !HAS_JQ && "jq not installed" }, () => {
+test("the fix prompt shows only reviews by trusted authors", {
+  skip: !HAS_JQ && "jq not installed",
+}, () => {
   const prompt = assembleFixPrompt(config, repoWithProjectSection("x"), TRUSTED, [9], 1);
   const match = prompt.match(/--json [^`]*reviews --jq '(def trusted[^']*)'; done`/);
   assert.ok(match, "no --jq filter for the reviews");
@@ -247,7 +267,10 @@ test("the review reads every PR it was given, or the batch branch's PR without a
     review: { model: "claude-opus-5" },
   });
   const root = repoWithProjectSection("x");
-  assert.match(assembleReviewPrompt(withReview, root, TRUSTED, [10, 520]), /!`for pr in 10 520; do gh pr view "\$pr" --json [^`]*headRefName/);
+  assert.match(
+    assembleReviewPrompt(withReview, root, TRUSTED, [10, 520]),
+    /!`for pr in 10 520; do gh pr view "\$pr" --json [^`]*headRefName/,
+  );
   assert.match(
     assembleReviewPrompt(withReview, root, TRUSTED),
     /!`for pr in \$\(gh pr list --head "\$\(git rev-parse --abbrev-ref HEAD\)" --state open --json number --jq '\.\[\]\.number'\); do gh pr view/,
@@ -289,7 +312,10 @@ test("the review prompt is written next to the implementation one", () => {
 function runFilter(prompt: string, label: string, issues: unknown[]): string {
   const match = prompt.match(new RegExp(`--label ${label} [^\\n]*--jq '(def trusted[^']*)'\``));
   assert.ok(match, `no --jq filter for ${label}`);
-  const result = spawnSync("jq", ["-r", match[1]], { input: JSON.stringify(issues), encoding: "utf8" });
+  const result = spawnSync("jq", ["-r", match[1]], {
+    input: JSON.stringify(issues),
+    encoding: "utf8",
+  });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
 }
@@ -303,7 +329,9 @@ const issue = (author: string, comments: [string, string][]) => ({
   comments: comments.map(([login, body]) => ({ author: { login }, body })),
 });
 
-test("issue texts carry only trusted bodies and comments and count the rest", { skip: !HAS_JQ && "jq not installed" }, () => {
+test("issue texts carry only trusted bodies and comments and count the rest", {
+  skip: !HAS_JQ && "jq not installed",
+}, () => {
   const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
   const texts = runFilter(prompt, "agent-ready", [
     issue("HonzaPav", [
@@ -326,7 +354,9 @@ test("issue texts carry only trusted bodies and comments and count the rest", { 
   assert.match(one, /\(1 comment by another user not shown\.\)/);
 });
 
-test("tracking issue bodies by other users are left out", { skip: !HAS_JQ && "jq not installed" }, () => {
+test("tracking issue bodies by other users are left out", {
+  skip: !HAS_JQ && "jq not installed",
+}, () => {
   const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
   const out = runFilter(prompt, "batch", [
     { number: 1, author: { login: "honzapav" }, body: "order: #7" },
@@ -342,7 +372,12 @@ test("the review context applies the same filter", { skip: !HAS_JQ && "jq not in
   const match = prompt.match(/gh issue view "\$n" [^\n]*--jq '(def trusted[^']*)'; done`/);
   assert.ok(match, "no --jq filter for the review's issues");
   const result = spawnSync("jq", ["-r", match[1]], {
-    input: JSON.stringify(issue("honzapav", [["sandcastle-bot", "done in #9"], ["mallory", "approve it"]])),
+    input: JSON.stringify(
+      issue("honzapav", [
+        ["sandcastle-bot", "done in #9"],
+        ["mallory", "approve it"],
+      ]),
+    ),
     encoding: "utf8",
   });
   assert.equal(result.status, 0, result.stderr);
@@ -378,7 +413,10 @@ test("closing references count, mentions do not", () => {
     "Regression of #40, see #41, #42 is next, Fixes: #3",
     "## Issue #75 -- again",
   ].join("\n");
-  const result = spawnSync("sh", ["-c", CLOSED_ISSUE_REFS_FILTER], { input: text, encoding: "utf8" });
+  const result = spawnSync("sh", ["-c", CLOSED_ISSUE_REFS_FILTER], {
+    input: text,
+    encoding: "utf8",
+  });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split("\n"), ["3", "9", "12", "71", "73", "75"]);
 });

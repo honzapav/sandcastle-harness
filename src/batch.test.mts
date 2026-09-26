@@ -1,23 +1,48 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listOpenPullRequests, resolveBatchBranch, reviewTargets, type OpenPullRequest } from "./batch.mts";
+import {
+  listOpenPullRequests,
+  type OpenPullRequest,
+  resolveBatchBranch,
+  reviewTargets,
+} from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
 
-const config = normalizeConfig({ project: "demo", keychain: { githubToken: "sandcastle.demo.github-pat" } });
+const config = normalizeConfig({
+  project: "demo",
+  keychain: { githubToken: "sandcastle.demo.github-pat" },
+});
 const now = new Date(2026, 8, 14, 9);
 
 test("continues on the newest batch branch with an open PR", () => {
-  const heads = () => ["feature/x", "ralph/backlog-2026-09-10", "ralph/backlog-2026-09-13", "ralph/backlog-not-a-date"];
-  assert.deepEqual(resolveBatchBranch(config, heads, {}, now), { branch: "ralph/backlog-2026-09-13", resumed: true });
+  const heads = () => [
+    "feature/x",
+    "ralph/backlog-2026-09-10",
+    "ralph/backlog-2026-09-13",
+    "ralph/backlog-not-a-date",
+  ];
+  assert.deepEqual(resolveBatchBranch(config, heads, {}, now), {
+    branch: "ralph/backlog-2026-09-13",
+    resumed: true,
+  });
 });
 
 test("opens today's branch when no batch PR is open", () => {
-  assert.deepEqual(resolveBatchBranch(config, () => ["feature/x"], {}, now), { branch: "ralph/backlog-2026-09-14", resumed: false });
-  assert.deepEqual(resolveBatchBranch(config, () => [], {}, now), { branch: "ralph/backlog-2026-09-14", resumed: false });
+  assert.deepEqual(
+    resolveBatchBranch(config, () => ["feature/x"], {}, now),
+    { branch: "ralph/backlog-2026-09-14", resumed: false },
+  );
+  assert.deepEqual(
+    resolveBatchBranch(config, () => [], {}, now),
+    { branch: "ralph/backlog-2026-09-14", resumed: false },
+  );
 });
 
 test("today's own open PR is not a resume", () => {
-  assert.deepEqual(resolveBatchBranch(config, () => ["ralph/backlog-2026-09-14"], {}, now), { branch: "ralph/backlog-2026-09-14", resumed: false });
+  assert.deepEqual(
+    resolveBatchBranch(config, () => ["ralph/backlog-2026-09-14"], {}, now),
+    { branch: "ralph/backlog-2026-09-14", resumed: false },
+  );
 });
 
 test("SANDCASTLE_BRANCH wins and gh is not consulted", () => {
@@ -48,14 +73,29 @@ test("a failing gh lookup falls back to today's branch", () => {
 });
 
 test("a prefix with regex characters is matched literally", () => {
-  const c = normalizeConfig({ project: "demo", keychain: { githubToken: "x" }, branchPrefix: "bot.v2/batch" });
-  assert.deepEqual(resolveBatchBranch(c, () => ["botxv2/batch-2026-09-13", "bot.v2/batch-2026-09-12"], {}, now), { branch: "bot.v2/batch-2026-09-12", resumed: true });
+  const c = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "x" },
+    branchPrefix: "bot.v2/batch",
+  });
+  assert.deepEqual(
+    resolveBatchBranch(c, () => ["botxv2/batch-2026-09-13", "bot.v2/batch-2026-09-12"], {}, now),
+    { branch: "bot.v2/batch-2026-09-12", resumed: true },
+  );
 });
 
-const pr = (number: number, head: string, headOid: string): OpenPullRequest => ({ number, head, headOid });
+const pr = (number: number, head: string, headOid: string): OpenPullRequest => ({
+  number,
+  head,
+  headOid,
+});
 
 test("the review covers the batch PR and every PR opened or pushed to during the run", () => {
-  const before = [pr(10, "ralph/backlog-2026-09-14", "a1"), pr(11, "feature/human", "b1"), pr(12, "feature/pushed", "c1")];
+  const before = [
+    pr(10, "ralph/backlog-2026-09-14", "a1"),
+    pr(11, "feature/human", "b1"),
+    pr(12, "feature/pushed", "c1"),
+  ];
   const now = [
     pr(10, "ralph/backlog-2026-09-14", "a1"),
     pr(11, "feature/human", "b1"),
@@ -89,5 +129,8 @@ test("open PRs come from gh as JSON; a gh failure is no list", () => {
     }),
     undefined,
   );
-  assert.equal(listOpenPullRequests(() => "not json"), undefined);
+  assert.equal(
+    listOpenPullRequests(() => "not json"),
+    undefined,
+  );
 });

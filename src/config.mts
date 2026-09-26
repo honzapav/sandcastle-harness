@@ -405,7 +405,12 @@ function review(value: unknown): HarnessConfig["review"] {
   if (when !== "run" && when !== "issue")
     throw new ConfigError('review.when must be "run" or "issue"');
   const fixRounds = value.fixRounds === undefined ? DEFAULT_REVIEW.fixRounds : value.fixRounds;
-  if (typeof fixRounds !== "number" || !Number.isInteger(fixRounds) || fixRounds < 0 || fixRounds > MAX_FIX_ROUNDS)
+  if (
+    typeof fixRounds !== "number" ||
+    !Number.isInteger(fixRounds) ||
+    fixRounds < 0 ||
+    fixRounds > MAX_FIX_ROUNDS
+  )
     throw new ConfigError(`review.fixRounds must be an integer from 0 to ${MAX_FIX_ROUNDS}`);
   return {
     model: nonEmptyString(value.model, "review.model"),
@@ -456,9 +461,12 @@ function trustedAuthors(value: unknown): string[] | undefined {
   if (value === undefined) return undefined;
   const list = stringList(value, "trustedAuthors");
   if (list.length === 0)
-    throw new ConfigError("trustedAuthors must name at least one GitHub login; leave it out for the repo owner");
+    throw new ConfigError(
+      "trustedAuthors must name at least one GitHub login; leave it out for the repo owner",
+    );
   const invalid = list.filter((login) => !isLogin(login));
-  if (invalid.length > 0) throw new ConfigError(`trustedAuthors: not a GitHub login: ${invalid.join(", ")}`);
+  if (invalid.length > 0)
+    throw new ConfigError(`trustedAuthors: not a GitHub login: ${invalid.join(", ")}`);
   return list;
 }
 
@@ -537,7 +545,11 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       "labels.closedByAgent",
       DEFAULTS.labels.closedByAgent,
     ),
-    needsHuman: nonEmptyString(labelsRaw.needsHuman, "labels.needsHuman", DEFAULTS.labels.needsHuman),
+    needsHuman: nonEmptyString(
+      labelsRaw.needsHuman,
+      "labels.needsHuman",
+      DEFAULTS.labels.needsHuman,
+    ),
   };
 
   const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;
