@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `start` and `check` update the harness before giving up on a config they
+  cannot load: a field from a newer release no longer stops the loop on the
+  older install. With `harnessUpdates: "latest"` the launcher installs the
+  newest release and reads the config again there; when nothing newer exists,
+  the config error stands.
+
 ## 0.13.0
 
 - New config field `harnessUpdates`, default `"latest"`: `start` and `check`

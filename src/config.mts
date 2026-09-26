@@ -557,6 +557,20 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
 }
 
 /** Reads and validates `<repoRoot>/.sandcastle/config.json`. */
+/**
+ * `harnessUpdates` as config.json asks for it, read without validating the
+ * rest, for a config this harness version cannot load. Anything but "pin"
+ * counts as the default.
+ */
+export function requestedHarnessUpdates(repoRoot: string = process.cwd()): HarnessUpdates {
+  try {
+    const raw = JSON.parse(readFileSync(resolve(repoRoot, CONFIG_PATH), "utf8"));
+    return raw?.harnessUpdates === "pin" ? "pin" : "latest";
+  } catch {
+    return DEFAULTS.harnessUpdates;
+  }
+}
+
 export function loadConfig(repoRoot: string = process.cwd()): HarnessConfig {
   const path = resolve(repoRoot, CONFIG_PATH);
   if (!existsSync(path)) {

@@ -12,6 +12,7 @@ import {
   LOOP_LOG_PATH,
   loadConfig,
   REVIEW_ONLY_ENV,
+  requestedHarnessUpdates,
   resolveClaudeTokenService,
 } from "./config.mts";
 import {
@@ -31,6 +32,7 @@ import {
   compareVersions,
   followsLatestRelease,
   HARNESS_PACKAGE,
+  type HarnessUpdates,
   harnessInstallState,
   INSTALLED_LAUNCHER,
   INSTALLED_PACKAGE_JSON,
@@ -199,7 +201,7 @@ function syncHarnessInstall(config: HarnessConfig, pulled: boolean): void {
   const state = harnessInstallState(process.cwd());
   if (state === null || !installIsStale(state, config.harnessUpdates)) {
     if (pulled && !process.env[REEXEC_ENV]) handOver(BIN, "Pulled new commits");
-    followLatestRelease(config);
+    followLatestRelease(config.harnessUpdates);
     return;
   }
   const mismatch = `${SANDCASTLE_PACKAGE_PATH} pins harness v${state.pinned}, the installed harness is v${state.installed}`;
@@ -222,9 +224,9 @@ function syncHarnessInstall(config: HarnessConfig, pulled: boolean): void {
 // repo on top of the pinned one, without touching package.json or the
 // lockfile, and hand over to it. Best effort: when the tags cannot be listed
 // or the install fails, the loop starts on the version it has.
-function followLatestRelease(config: HarnessConfig): void {
+function followLatestRelease(updates: HarnessUpdates): void {
   const state = harnessInstallState(process.cwd());
-  if (!followsLatestRelease(state, config.harnessUpdates)) return;
+  if (!followsLatestRelease(state, updates)) return;
   const latest = latestReleaseVersion(listReleaseTags(state.source));
   if (latest === null || compareVersions(latest, state.installed) <= 0) return;
   upgradeTo(state.source, latest, state.installed);
@@ -520,13 +522,29 @@ function usage(): never {
   process.exit(2);
 }
 
+const SELF_UPDATING_COMMANDS = ["start", "check"];
+
+// A config written for a newer harness (a field this version does not know)
+// fails here, before start or check could update the harness. Update first
+// and hand over: the newer version reads the config again. When there is
+// nothing newer, the config error stands.
+function loadConfigOrUpdate(command: string): HarnessConfig {
+  try {
+    return loadConfig();
+  } catch (e) {
+    if (e instanceof ConfigError && SELF_UPDATING_COMMANDS.includes(command))
+      followLatestRelease(requestedHarnessUpdates());
+    throw e;
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2).filter((arg) => arg !== "--review-only");
   const reviewOnly = process.argv.includes("--review-only");
   const command = args[0];
   if (!command) usage();
   const profile = args[1];
-  const config = loadConfig();
+  const config = loadConfigOrUpdate(command);
   switch (command) {
     case "start":
       start(config, profile, reviewOnly);

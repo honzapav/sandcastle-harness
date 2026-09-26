@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   applyEnvOverrides,
   batchBranch,
   ConfigError,
   normalizeConfig,
+  requestedHarnessUpdates,
   resolveClaudeTokenService,
 } from "./config.mts";
 
@@ -331,4 +334,16 @@ test("review: false turns the review phase off; a block replaces the default", (
     () => normalizeConfig({ ...minimal, review: true }),
     /review must be an object with a model, or false/,
   );
+});
+
+test("a config this version cannot load still says whether to follow releases", () => {
+  const root = mkdtempSync(join(tmpdir(), "harness-updates-"));
+  assert.equal(requestedHarnessUpdates(root), "latest", "no config: the default");
+  mkdirSync(join(root, ".sandcastle"));
+  const write = (c: unknown) =>
+    writeFileSync(join(root, ".sandcastle/config.json"), JSON.stringify(c));
+  write({ project: "demo", fieldFromANewerHarness: true });
+  assert.equal(requestedHarnessUpdates(root), "latest");
+  write({ project: "demo", fieldFromANewerHarness: true, harnessUpdates: "pin" });
+  assert.equal(requestedHarnessUpdates(root), "pin");
 });
