@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Batch summary at every loop end: a new notify event `batch-summary`, sent
+  once after `complete` or `stopped`, lists the PRs merged into
+  `mainBranch` since the loop started and what waits for a human and on
+  what: PRs labelled `needs-human` with the reason, failed required checks,
+  and fix rounds no review confirmed. One multi-line message, readable on
+  the phone; `needs-human` is created when missing. No new config.
 - Review fix rounds on the same branch. Blocking and major findings and
   failed checks no longer become issues for the next loop start: the
   reviewer ends with `<fix-prs>N ...</fix-prs>` and the new

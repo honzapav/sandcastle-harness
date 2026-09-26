@@ -377,12 +377,35 @@ its usage line), `issue-blocked` (an issue two iterations left open, now
 labelled), `run-finished`, `review-started`, `review-finished`,
 `review-failed`, `fix-started`, `fix-finished`, `fix-failed`, `needs-human`
 (a PR whose review findings outlived the fix rounds, now labelled),
-`complete`, `run-failed`, `limit-wait`, and `stopped` (any
-terminal stop that needs a human). The
+`complete`, `run-failed`, `limit-wait`, `stopped` (any
+terminal stop that needs a human), and `batch-summary` (last, once per loop
+end, after `complete` or `stopped`). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
 hanging notify is killed after 10 s and never delays or fails the loop.
+
+The `batch-summary` message spans several lines, so the phone shows the whole
+state of the batch in one notification:
+
+```
+Batch ralph/backlog-2026-09-26: complete, backlog empty.
+Merged (1):
+- #81 fix(review): context = the batch's closed issues only
+Waiting for you (2):
+- #82 feat(harness): 0.14.0 ...: red required checks: test
+- #84 fix(logs): ...: needs-human: Blocking or major review findings left after 2 fix rounds
+```
+
+`Merged` lists the PRs merged into `mainBranch` since the loop started.
+`Waiting for you` lists the loop's open PRs (label `labels.agent`, the batch
+branch, or a fix round it ran) and every open PR labelled `labels.needsHuman`,
+each with what it waits on: the needs-human reason (from the harness's own
+comment, by a trusted author), failed required checks (`gh pr checks
+--required`), or a fix round no review confirmed (the review after it
+failed). The `needs-human` label is created when the repo lacks it, so a
+human can hand a PR back with it. A gh failure turns a section into
+`unknown (gh failed)` instead of failing the loop.
 
 Push to a phone via [ntfy.sh](https://ntfy.sh) (subscribe to the topic in the
 ntfy app; pick an unguessable topic name — whoever knows it can read and post):

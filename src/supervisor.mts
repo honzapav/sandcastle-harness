@@ -25,6 +25,7 @@ import {
 } from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import { secretEnvForAgent } from "./secrets.mts";
+import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
 import {
@@ -135,6 +136,7 @@ export async function runSupervisor(
   const ghOutput =
     deps.ghOutput ?? ((args: string[]) => execFileSync("gh", args, { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
   const now = deps.now ?? Date.now;
+  const loopStartedAt = new Date(now());
   const config = applyEnvOverrides(baseConfig);
   const batch = resolveBatchBranch(config, deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)));
   const branch = batch.branch;
@@ -152,6 +154,7 @@ export async function runSupervisor(
         : `maxHours=${config.maxHours} reached; stopping. The remaining backlog needs manual review.`;
     log(message);
     await notifier.send("stopped", message, lastRunId);
+    await sendBatchSummary("stopped at maxHours", lastRunId);
     return true;
   };
   const price = resolveModelPrice(config.model, config.pricing);
@@ -465,6 +468,10 @@ export async function runSupervisor(
 
     async function handToHuman(targets: number[], reason: string): Promise<void> {
       const flagged = targets.filter((pr) => flagForHuman(pr, reason));
+      for (const pr of flagged) {
+        handedToHuman.set(pr, reason);
+        openFixRounds.delete(pr);
+      }
       if (flagged.length === 0) return;
       const message = `${reason}; PRs ${prList(flagged)} labelled ${config.labels.needsHuman}.`;
       log(message);
@@ -473,6 +480,9 @@ export async function runSupervisor(
 
     for (let round = 0; ; round++) {
       const result = await reviewRound(round);
+      // A review that asks for nothing confirms the fix rounds before it; a
+      // failed one leaves them open for the batch summary.
+      if (result !== undefined && result.completionSignal !== FIX_NEEDED_SIGNAL) openFixRounds.clear();
       if (result?.completionSignal !== FIX_NEEDED_SIGNAL) return;
       // The PRs the reviewer named; failing that, every PR it reviewed, and
       // failing that too, the batch branch's PR.
@@ -487,11 +497,43 @@ export async function runSupervisor(
         await handToHuman(targets, `Blocking or major review findings left after ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"}`);
         return;
       }
+      for (const pr of targets) openFixRounds.set(pr, `fix round ${round + 1}/${review.fixRounds} not confirmed by a review`);
       if (!(await fixRound(round + 1, targets))) {
         await handToHuman(targets, `Fix round ${round + 1} failed with review findings open`);
         return;
       }
     }
+  }
+
+  // What the batch summary says waits for a human, as far as this process
+  // saw it; gh supplies the rest (labels set by hand, earlier starts).
+  const handedToHuman = new Map<number, string>();
+  const openFixRounds = new Map<number, string>();
+  // gh pr checks exits non-zero when a check failed; its JSON is still the answer.
+  const ghRead = (args: string[]): string | undefined => {
+    try {
+      return ghOutput(args) || undefined;
+    } catch (e) {
+      const stdout = (e as { stdout?: unknown }).stdout;
+      return typeof stdout === "string" && stdout.trim() ? stdout.trim() : undefined;
+    }
+  };
+
+  // One message at the end of the loop: what merged, what waits and on what.
+  async function sendBatchSummary(outcome: string, runId: string): Promise<void> {
+    const summary = collectBatchSummary({
+      gh: ghRead,
+      mainBranch: config.mainBranch,
+      branch,
+      since: loopStartedAt,
+      labels: { agent: config.labels.agent, needsHuman: config.labels.needsHuman },
+      trusted: trusted.logins,
+      handedToHuman,
+      openFixRounds,
+    });
+    const message = formatBatchSummary(branch, outcome, summary);
+    log(message);
+    await notifier.send("batch-summary", message, runId);
   }
 
   if (reviewOnly) {
@@ -648,6 +690,7 @@ export async function runSupervisor(
       const completeMessage = `Agent reported COMPLETE, backlog empty. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
       log(completeMessage);
       await notify("complete", completeMessage);
+      await sendBatchSummary("complete, backlog empty", runId);
       exit(0);
     }
 
@@ -657,6 +700,7 @@ export async function runSupervisor(
       const message = `Authentication failed, stopping: ${failed.message.slice(0, 300)}`;
       log(message);
       await notify("stopped", message);
+      await sendBatchSummary("stopped, authentication failed", runId);
       exit(1);
     }
 
@@ -671,6 +715,7 @@ export async function runSupervisor(
         const message = "Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.";
         log(message);
         await notify("stopped", message);
+        await sendBatchSummary("stopped after seven limit waits without a commit", runId);
         exit(1);
       }
       const waitMs = parseResetWaitMs(failed.message) ?? LIMIT_FALLBACK_MS;
@@ -690,6 +735,7 @@ export async function runSupervisor(
         const message = "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
         log(message);
         await notify("stopped", message);
+        await sendBatchSummary("stopped after six failures without branch movement", runId);
         exit(1);
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
@@ -707,5 +753,6 @@ export async function runSupervisor(
   const exhaustedMessage = `${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`;
   log(exhaustedMessage);
   await notifier.send("stopped", exhaustedMessage, `${config.maxRuns}/${config.maxRuns}`);
+  await sendBatchSummary(`stopped, ${config.maxRuns} runs exhausted`, `${config.maxRuns}/${config.maxRuns}`);
   exit(1);
 }

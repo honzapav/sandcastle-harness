@@ -93,6 +93,7 @@ test("notifies run-started, run-finished and complete before exiting 0", async (
     "issue-done 1/2 testproj",
     "run-finished 1/2 testproj",
     "complete 1/2 testproj",
+    "batch-summary 1/2 testproj",
   ]);
 });
 
@@ -108,6 +109,7 @@ test("notifies stopped when maxRuns is exhausted", async () => {
     "issue-done 1/1 testproj",
     "run-finished 1/1 testproj",
     "stopped 1/1 testproj",
+    "batch-summary 1/1 testproj",
   ]);
 });
 
@@ -132,6 +134,7 @@ test("notifies run-failed and limit-wait, then continues", async () => {
     "issue-done 2/3 testproj",
     "run-finished 2/3 testproj",
     "complete 2/3 testproj",
+    "batch-summary 2/3 testproj",
   ]);
 });
 
@@ -156,6 +159,7 @@ test("an authentication failure stops the loop at once instead of backing off", 
     "run-started 1/3 testproj",
     "run-failed 1/3 testproj",
     "stopped 1/3 testproj",
+    "batch-summary 1/3 testproj",
   ]);
   assert.deepEqual(sleeps, []);
 });
@@ -186,6 +190,7 @@ test("limit wording in the output of a finished run is not a limit", async () =>
     "issue-done 2/2 testproj",
     "run-finished 2/2 testproj",
     "complete 2/2 testproj",
+    "batch-summary 2/2 testproj",
   ]);
 });
 
@@ -217,6 +222,7 @@ test("maxHours stops the loop instead of starting a run past the deadline", asyn
     "issue-done 2/5",
     "run-finished 2/5",
     "stopped 3/5",
+    "batch-summary 3/5",
   ]);
 });
 
@@ -248,7 +254,7 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
     }),
     (e: unknown) => e instanceof ExitError && e.code === 1,
   );
-  assert.deepEqual(eventLines(events), ["run-started 1/5", "run-failed 1/5", "stopped 1/5"]);
+  assert.deepEqual(eventLines(events), ["run-started 1/5", "run-failed 1/5", "stopped 1/5", "batch-summary 1/5"]);
   assert.deepEqual(sleeps, [], "the 30-minute fallback wait would end past the 1-hour deadline");
 });
 
@@ -435,7 +441,7 @@ test("logs one usage line per iteration and totals the run", async () => {
   assert.ok(
     finished?.includes("in=2000 cacheWrite=2000 cacheRead=3000 out=4000 total=11000 cost=$0.05"),
   );
-  assert.ok(lines.at(-1)?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"));
+  assert.ok(lines.find((l) => l.startsWith("complete|"))?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"));
 });
 
 test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends the loop", async () => {
@@ -464,6 +470,7 @@ test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends th
     "issue-done 1/2 testproj",
     "run-finished 1/2 testproj",
     "complete 1/2 testproj",
+    "batch-summary 1/2 testproj",
   ]);
 });
 
@@ -492,7 +499,7 @@ test("a run ends when maxIterations issues are done, and the next run starts", a
   assert.equal(calls, 4);
   assert.deepEqual(
     eventLines(events).filter((l) => !l.startsWith("issue-done")),
-    ["run-started 1/2", "run-finished 1/2", "run-started 2/2", "run-finished 2/2", "stopped 2/2"],
+    ["run-started 1/2", "run-finished 1/2", "run-started 2/2", "run-finished 2/2", "stopped 2/2", "batch-summary 2/2"],
   );
 });
 
@@ -558,6 +565,7 @@ test("an agent that keeps working after closing its issue is aborted, and the lo
     "issue-done 1/1 testproj",
     "run-finished 1/1 testproj",
     "complete 1/1 testproj",
+    "batch-summary 1/1 testproj",
   ]);
 });
 
@@ -577,6 +585,7 @@ test("a failure that is not our abort is still a failed run", async () => {
     "run-started 1/1 testproj",
     "run-failed 1/1 testproj",
     "stopped 1/1 testproj",
+    "batch-summary 1/1 testproj",
   ]);
 });
 
@@ -1094,7 +1103,10 @@ test("blocking or major findings start a fix round on the same branch, then a ne
   assert.match(fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command, /--model 'claude-opus-5-5'/);
   assert.match(fixPrompt, /for pr in 9; do gh pr view/);
   assert.match(fixPrompt, /fix round 1 of 2/);
-  const lines = eventLines(events).map((l) => l.split("|")[0]);
+  // The batch summary spans several lines; only each event's first one has the separator.
+  const lines = eventLines(events)
+    .filter((l) => l.includes("|"))
+    .map((l) => l.split("|")[0]);
   assert.deepEqual(lines.slice(lines.indexOf("run-finished")), [
     "run-finished",
     "review-started",
@@ -1104,6 +1116,7 @@ test("blocking or major findings start a fix round on the same branch, then a ne
     "review-started",
     "review-finished",
     "complete",
+    "batch-summary",
   ]);
   assert.ok(eventLines(events).some((l) => l.startsWith("fix-finished|Iteration 1/2 phase=fix")));
   assert.deepEqual(ghCalls, []);
@@ -1205,6 +1218,54 @@ test("a failed fix round hands the PR to a human instead of reviewing again", as
   assert.ok(lines.some((l) => l.startsWith("fix-failed|Fix round 1 failed: container died")));
   assert.ok(lines.some((l) => l.startsWith("needs-human|Fix round 1 failed with review findings open")));
   assert.ok(ghCalls.some((c) => c.join(" ") === "pr edit 9 --add-label needs-human"));
+});
+
+test("the loop ends with one batch summary: what merged, what waits and on what", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  let reviews = 0;
+  const ghOutput = (args: string[]): string => {
+    const call = args.join(" ");
+    if (call.startsWith("pr list --state merged")) return JSON.stringify([{ number: 5, title: "fix(x): earlier batch" }]);
+    if (call.startsWith("pr list --state open"))
+      return JSON.stringify([
+        { number: 9, title: "feat(y): this batch", headRefName: "test/supervisor-batch", headRefOid: "a", labels: [{ name: "agent" }] },
+        { number: 12, title: "docs: by a human", headRefName: "docs", headRefOid: "b", labels: [] },
+      ]);
+    if (call.startsWith("label list")) return JSON.stringify([{ name: "needs-human" }]);
+    if (call.startsWith("pr checks 9")) throw Object.assign(new Error("exit 1"), { stdout: JSON.stringify([{ name: "test", bucket: "fail" }]) });
+    return baseDeps.ghOutput(args);
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      gh: () => {},
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") return fixDone();
+        reviews++;
+        if (reviews === 1) return fixNeeded("9");
+        throw new Error("container died");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const text = readFileSync(events, "utf8");
+  assert.equal(text.split("\n").filter((l) => l.startsWith("batch-summary|")).length, 1);
+  const summary = text.slice(text.indexOf("batch-summary|"));
+  assert.equal(
+    summary.trim(),
+    [
+      "batch-summary|Batch test/supervisor-batch: complete, backlog empty.",
+      "Merged (1):",
+      "- #5 fix(x): earlier batch",
+      "Waiting for you (1):",
+      "- #9 feat(y): this batch: red required checks: test; fix round 1/2 not confirmed by a review",
+    ].join("\n"),
+  );
 });
 
 test("fixRounds 0 keeps the review single: one signal, no fix round", async () => {
