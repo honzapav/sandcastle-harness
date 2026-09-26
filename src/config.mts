@@ -172,7 +172,7 @@ const DEFAULTS = {
 };
 
 /** The review phase a config without a `review` key gets. */
-export const DEFAULT_REVIEW = {
+const DEFAULT_REVIEW = {
   model: "claude-fable-5-1",
   fallbackModel: "opus",
   when: "run",

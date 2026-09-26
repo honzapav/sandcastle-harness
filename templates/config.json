@@ -18,9 +18,7 @@
   "maxHours": 12,
   "idleTimeoutSeconds": 1200,
   "autoCompactWindow": 25,
-  "sandboxSetup": [
-    "npm ci"
-  ],
+  "sandboxSetup": ["npm ci"],
   "sandboxEnv": {},
   "hostPreStart": [],
   "labels": {
