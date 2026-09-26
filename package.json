@@ -18,6 +18,7 @@
   ],
   "scripts": {
     "test": "node --test src/*.test.mts",
+    "coverage": "c8 --reporter=json --reports-dir=coverage --extension=.mts --include='src/**' --exclude='src/**/*.test.mts' node --test src/*.test.mts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -27,6 +28,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.5.14",
     "@types/node": "^22.0.0",
+    "c8": "^12.0.0",
     "typescript": "^5.6.0"
   },
   "engines": {
