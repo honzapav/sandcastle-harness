@@ -28,11 +28,16 @@ import {
   parseImageCreated,
 } from "./host.mts";
 import {
+  compareVersions,
+  followsLatestRelease,
+  gitRemoteUrl,
+  HARNESS_PACKAGE,
   harnessInstallState,
   INSTALLED_LAUNCHER,
   INSTALLED_PACKAGE_JSON,
   installedHarnessVersion,
   installIsStale,
+  latestReleaseVersion,
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
@@ -191,10 +196,11 @@ function checkHostGit(): void {
 // the pulled tree, not the one this process loaded before the pull. A
 // lockfile that still resolves the old sha leaves the install stale after
 // `npm ci`; that needs the regenerate step from README/Upgrade.
-function syncHarnessInstall(pulled: boolean): void {
+function syncHarnessInstall(config: HarnessConfig, pulled: boolean): void {
   const state = harnessInstallState(process.cwd());
-  if (state === null || !installIsStale(state)) {
+  if (state === null || !installIsStale(state, config.harnessUpdates)) {
     if (pulled && !process.env[REEXEC_ENV]) handOver(BIN, "Pulled new commits");
+    followLatestRelease(config);
     return;
   }
   const mismatch = `${SANDCASTLE_PACKAGE_PATH} pins harness v${state.pinned}, the installed harness is v${state.installed}`;
@@ -211,6 +217,43 @@ function syncHarnessInstall(pulled: boolean): void {
   const now = harnessInstallState(process.cwd(), resolve(INSTALLED_PACKAGE_JSON));
   if (now === null || now.installed === state.installed) throw new StartError(regenerate);
   handOver(INSTALLED_LAUNCHER, `Harness v${now.installed} installed`);
+}
+
+// harnessUpdates "latest": install the newest release tag of the harness
+// repo on top of the pinned one, without touching package.json or the
+// lockfile, and hand over to it. Best effort: when the tags cannot be listed
+// or the install fails, the loop starts on the version it has.
+function followLatestRelease(config: HarnessConfig): void {
+  const state = harnessInstallState(process.cwd());
+  if (!followsLatestRelease(state, config.harnessUpdates)) return;
+  const latest = latestReleaseVersion(listReleaseTags(state.source));
+  if (latest === null || compareVersions(latest, state.installed) <= 0) return;
+  upgradeTo(state.source, latest, state.installed);
+}
+
+function listReleaseTags(source: string): string {
+  const listed = spawnSync("git", ["ls-remote", "--tags", "--refs", gitRemoteUrl(source), "v*"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 30_000,
+  });
+  if (listed.status === 0) return listed.stdout ?? "";
+  console.log("Could not list harness releases; staying on the installed version.");
+  return "";
+}
+
+// `npm install --no-save` leaves package.json and the lockfile as the repo
+// has them.
+function upgradeTo(source: string, version: string, installed: string): void {
+  console.log(`Harness v${version} is released, running v${installed}; installing it.`);
+  const spec = `${HARNESS_PACKAGE}@${source}#v${version}`;
+  const install = spawnSync("npm", ["install", "--no-save", "--no-audit", "--no-fund", spec], {
+    cwd: SANDCASTLE_DIR,
+    stdio: "inherit",
+  });
+  if (install.status === 0 && installedHarnessVersion(resolve(INSTALLED_PACKAGE_JSON)) === version)
+    handOver(INSTALLED_LAUNCHER, `Harness v${version} installed`);
+  console.log(`Installing harness v${version} failed; staying on v${installed}.`);
 }
 
 function handOver(launcher: string, reason: string): never {
@@ -375,13 +418,20 @@ function loopCommand(
   ].join("\n");
 }
 
-function start(config: HarnessConfig, profile?: string, reviewOnly = false): void {
+// The checks `start` and `check` share; returns the Keychain service of the
+// Claude token the profile selects.
+function preflight(config: HarnessConfig, profile?: string): string {
   for (const tool of requiredTools(config)) requireTool(tool);
-  syncHarnessInstall(checkMainTree(config));
+  syncHarnessInstall(config, checkMainTree(config));
   const claudeService = resolveClaudeTokenService(config, profile);
   checkEnvFile();
   checkKeychain(config, claudeService);
   checkSandbox(config);
+  return claudeService;
+}
+
+function start(config: HarnessConfig, profile?: string, reviewOnly = false): void {
+  const claudeService = preflight(config, profile);
   if (sessionAlive(config)) {
     throw new StartError(`Session ${socket(config)} is already running: sandcastle-loop watch`);
   }
@@ -488,16 +538,11 @@ async function main(): Promise<void> {
       status(config);
       return;
     case "check": {
-      for (const tool of requiredTools(config)) requireTool(tool);
-      syncHarnessInstall(checkMainTree(config));
-      const claudeService = resolveClaudeTokenService(config, profile);
-      checkEnvFile();
-      checkKeychain(config, claudeService);
-      checkSandbox(config);
+      const claudeService = preflight(config, profile);
       const overrides = Object.keys(config.pricing).length;
       const price = resolveModelPrice(config.model, config.pricing);
       console.log(
-        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
+        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.harnessUpdates === "latest" ? "follows the latest release" : `pinned in ${SANDCASTLE_PACKAGE_PATH}`}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
       );
       console.log(
         config.review

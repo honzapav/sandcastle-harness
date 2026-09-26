@@ -31,6 +31,7 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.instructionsFile, "CLAUDE.md");
   assert.equal(c.mainBranch, "main");
   assert.equal(c.requireMain, true);
+  assert.equal(c.harnessUpdates, "latest");
   assert.deepEqual(c.sandboxSetup, []);
 });
 
@@ -45,6 +46,7 @@ test("keeps explicit values", () => {
     labels: { ready: "agent-ready" },
     instructionsFile: "AGENTS.md",
     requireMain: false,
+    harnessUpdates: "pin",
   });
   assert.equal(c.instructionsFile, "AGENTS.md");
   assert.equal(c.image, "sandcastle:custom");
@@ -55,6 +57,7 @@ test("keeps explicit values", () => {
   assert.equal(c.labels.ready, "agent-ready");
   assert.equal(c.labels.tracking, "ralph-tracking");
   assert.equal(c.requireMain, false);
+  assert.equal(c.harnessUpdates, "pin");
 });
 
 test("rejects missing or malformed fields", () => {
@@ -67,6 +70,7 @@ test("rejects missing or malformed fields", () => {
   assert.throws(() => normalizeConfig({ ...minimal, maxIterations: 0 }), /positive integer/);
   assert.throws(() => normalizeConfig({ ...minimal, sandboxSetup: ["", "ok"] }), /sandboxSetup/);
   assert.throws(() => normalizeConfig({ ...minimal, requireMain: "yes" }), /requireMain/);
+  assert.throws(() => normalizeConfig({ ...minimal, harnessUpdates: "main" }), /harnessUpdates/);
 });
 
 test("notify is optional and must be a non-empty string", () => {

@@ -3,10 +3,25 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { INSTALLED_PACKAGE_JSON, harnessInstallState, installIsStale, installedHarnessVersion, pinnedHarnessVersion } from "./install.mts";
+import {
+  compareVersions,
+  followsLatestRelease,
+  gitRemoteUrl,
+  harnessInstallState,
+  harnessSource,
+  INSTALLED_PACKAGE_JSON,
+  installedHarnessVersion,
+  installIsStale,
+  latestReleaseVersion,
+  pinnedHarnessVersion,
+} from "./install.mts";
 
 test("reads the version tag off the git dependency spec", () => {
-  const spec = (ref: string) => ({ dependencies: { "@honzapav/sandcastle-harness": `git+https://github.com/honzapav/sandcastle-harness.git${ref}` } });
+  const spec = (ref: string) => ({
+    dependencies: {
+      "@honzapav/sandcastle-harness": `git+https://github.com/honzapav/sandcastle-harness.git${ref}`,
+    },
+  });
   assert.equal(pinnedHarnessVersion(spec("#v0.3.2")), "0.3.2");
   assert.equal(pinnedHarnessVersion(spec("#0.4.0")), "0.4.0");
   assert.equal(pinnedHarnessVersion(spec("#v1.0.0-rc.1")), "1.0.0-rc.1");
@@ -31,30 +46,105 @@ function fakeRepo(installed: string): { root: string; own: string } {
 }
 
 function pin(root: string, ref: string): void {
-  writeFileSync(join(root, ".sandcastle/package.json"), JSON.stringify({ dependencies: { "@honzapav/sandcastle-harness": `git+https://x/y.git${ref}` } }));
+  writeFileSync(
+    join(root, ".sandcastle/package.json"),
+    JSON.stringify({
+      dependencies: { "@honzapav/sandcastle-harness": `git+https://x/y.git${ref}` },
+    }),
+  );
 }
 
 test("install state compares the repo pin with the installed package", () => {
   const { root, own } = fakeRepo("0.3.2");
   mkdirSync(join(root, "tmp"));
-  assert.equal(harnessInstallState(join(root, "tmp"), own), null, "no .sandcastle/package.json: nothing to compare");
+  assert.equal(
+    harnessInstallState(join(root, "tmp"), own),
+    null,
+    "no .sandcastle/package.json: nothing to compare",
+  );
 
   pin(root, "#v0.3.2");
-  assert.equal(installIsStale(harnessInstallState(root, own)), false);
+  assert.equal(installIsStale(harnessInstallState(root, own), "pin"), false);
   pin(root, "#v0.4.0");
   const state = harnessInstallState(root, own);
-  assert.deepEqual(state, { pinned: "0.4.0", installed: "0.3.2", runningFromInstall: true });
-  assert.equal(installIsStale(state), true);
+  assert.deepEqual(state, {
+    pinned: "0.4.0",
+    source: "git+https://x/y.git",
+    installed: "0.3.2",
+    runningFromInstall: true,
+  });
+  assert.equal(installIsStale(state, "pin"), true);
   pin(root, "#deadbeef");
-  assert.equal(installIsStale(harnessInstallState(root, own)), false, "a sha pin is not compared");
+  assert.equal(
+    installIsStale(harnessInstallState(root, own), "pin"),
+    false,
+    "a sha pin is not compared",
+  );
 });
 
 test("a harness checkout driving a repo directly is not governed by the repo's pin", () => {
   const { root } = fakeRepo("0.3.2");
   const checkout = join(root, "checkout-package.json");
-  writeFileSync(checkout, JSON.stringify({ name: "@honzapav/sandcastle-harness", version: "0.9.0" }));
+  writeFileSync(
+    checkout,
+    JSON.stringify({ name: "@honzapav/sandcastle-harness", version: "0.9.0" }),
+  );
   pin(root, "#v0.4.0");
   const state = harnessInstallState(root, checkout);
   assert.equal(state?.runningFromInstall, false);
-  assert.equal(installIsStale(state), false);
+  assert.equal(installIsStale(state, "pin"), false);
+});
+
+test("with latest, the pin is a floor: only an older install is stale", () => {
+  const { root, own } = fakeRepo("0.13.0");
+  pin(root, "#v0.12.0");
+  const state = harnessInstallState(root, own);
+  assert.equal(installIsStale(state, "latest"), false, "a newer release on top of the pin stays");
+  assert.equal(installIsStale(state, "pin"), true, "pin rolls back to the pinned version");
+  pin(root, "#v0.14.0");
+  assert.equal(installIsStale(harnessInstallState(root, own), "latest"), true);
+});
+
+test("the harness source is the git dependency without its ref", () => {
+  const spec = (s: string) => ({ dependencies: { "@honzapav/sandcastle-harness": s } });
+  assert.equal(
+    harnessSource(spec("git+https://github.com/a/b.git#v0.3.2")),
+    "git+https://github.com/a/b.git",
+  );
+  assert.equal(
+    harnessSource(spec("git+ssh://git@github.com/a/b.git")),
+    "git+ssh://git@github.com/a/b.git",
+  );
+  assert.equal(harnessSource(spec("^0.3.0")), null);
+  assert.equal(gitRemoteUrl("git+https://github.com/a/b.git"), "https://github.com/a/b.git");
+});
+
+test("the latest release is the highest version tag, not the last listed", () => {
+  const out = [
+    "aaa\trefs/tags/v0.10.0",
+    "bbb\trefs/tags/v0.12.0",
+    "ccc\trefs/tags/v0.9.1",
+    "ddd\trefs/tags/v0.13.0-rc.1",
+    "eee\trefs/tags/v0.2.0",
+    "",
+  ].join("\n");
+  assert.equal(latestReleaseVersion(out), "0.12.0");
+  assert.equal(latestReleaseVersion(""), null);
+  assert.ok(compareVersions("0.10.0", "0.9.1") > 0);
+  assert.equal(compareVersions("1.2.3", "1.2.3"), 0);
+});
+
+test("only a latest-mode install from a git source looks for releases", () => {
+  const { root, own } = fakeRepo("0.12.0");
+  pin(root, "#v0.12.0");
+  const state = harnessInstallState(root, own);
+  assert.equal(followsLatestRelease(state, "latest"), true);
+  assert.equal(followsLatestRelease(state, "pin"), false);
+  assert.equal(followsLatestRelease(null, "latest"), false);
+  const checkout = join(root, "checkout-package.json");
+  writeFileSync(
+    checkout,
+    JSON.stringify({ name: "@honzapav/sandcastle-harness", version: "0.12.0" }),
+  );
+  assert.equal(followsLatestRelease(harnessInstallState(root, checkout), "latest"), false);
 });
