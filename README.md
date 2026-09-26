@@ -267,7 +267,8 @@ run's implementation phase ends, `issue` after every finished issue. A
 `review.profile` left over from 0.6 is refused by name, not ignored.
 
 `fallbackModel` covers a model with its own usage limit: when the review on
-`model` fails on a usage limit, the same review runs once more on
+`model` fails on a usage limit (session, usage, rate or monthly spend limit,
+429, overloaded), the same review runs once more on
 `fallbackModel`, same account, and the log and `review-started` notification
 say so. Any other failure ends the review as before. Without it a limit ends
 the review.

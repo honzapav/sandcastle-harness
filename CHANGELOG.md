@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A monthly spend limit ("You've hit your monthly spend limit") counts as a
+  limit error: the review falls back to `review.fallbackModel` as it does on
+  a usage limit, and the worker loop waits instead of walking the failure
+  backoff.
 - Issue text from trusted authors only. The worker prompt carries the open
   `ready-for-agent` issues' bodies and comments itself, under "Issue texts",
   instead of sending the agent to `gh issue view <N> --comments`; tracking

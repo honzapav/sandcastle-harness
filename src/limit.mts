@@ -10,6 +10,8 @@ const LIMIT_PATTERNS = [
   /limit reached/i,
   /limit will reset/i,
   /session limit/i,
+  // Actual CLI wording: "You've hit your monthly spend limit"
+  /spend(?:ing)? limit/i,
   // Actual CLI wording: "You've hit your session limit · resets 11:30pm (UTC)" (no "at")
   /resets?\s+(?:at\s+)?\d{1,2}(?::\d{2}|\s*(?:am|pm))/i,
   /overloaded/i,
