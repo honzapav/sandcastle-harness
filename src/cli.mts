@@ -43,6 +43,7 @@ import {
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
+import { notifyLine } from "./notify.mts";
 import { resolveModelPrice } from "./pricing.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
@@ -130,6 +131,7 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   const services = [claudeService, config.keychain.githubToken];
   if (config.telemetry) services.push(config.telemetry.headerKeychainService);
   services.push(...Object.values(config.keychain.sandboxSecrets));
+  services.push(...Object.values(config.keychain.notifySecrets));
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
@@ -418,12 +420,14 @@ function loopCommand(
     ...telemetry,
     // Further secrets a repo declares: read the same way, one line each.
     ...secretExportLines(config.keychain.sandboxSecrets),
+    ...secretExportLines(config.keychain.notifySecrets, "notifySecrets"),
     ...(reviewOnly ? [`export ${REVIEW_ONLY_ENV}=1`] : []),
     `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
     `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
     `  exit 1`,
     `fi`,
     ...secretGuardLines(config.keychain.sandboxSecrets, LOOP_LOG_PATH),
+    ...secretGuardLines(config.keychain.notifySecrets, LOOP_LOG_PATH, "notifySecrets"),
     `caffeinate -is '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
   ].join("\n");
 }
@@ -597,6 +601,7 @@ async function main(): Promise<void> {
           ? `Sandbox secrets: ${secretNames.join(", ")} (from the Keychain, values never printed).`
           : "Sandbox secrets: none (keychain.sandboxSecrets).",
       );
+      console.log(notifyLine(config));
       console.log(
         config.maxHours === undefined
           ? `Time cap: off (no 'maxHours' in the config; maxRuns=${config.maxRuns} caps attempts, not time).`

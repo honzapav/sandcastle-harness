@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { HarnessConfig } from "./config.mts";
 
 // Loop lifecycle notifications: the supervisor hands each event to the
 // user-supplied `notify` shell command from config.json. The transport (ntfy,
@@ -31,6 +32,8 @@ export interface NotifyContext {
 
 export interface NotifierOptions {
   timeoutMs?: number;
+  /** Extra environment for the command only (keychain.notifySecrets), never the agent's. */
+  env?: Record<string, string>;
   warn?: (message: string) => void;
 }
 
@@ -65,6 +68,7 @@ export function createNotifier(
         const child = spawn("sh", ["-c", command], {
           env: {
             ...process.env,
+            ...options.env,
             SANDCASTLE_EVENT: event,
             SANDCASTLE_MESSAGE: message,
             SANDCASTLE_PROJECT: ctx.project,
@@ -87,4 +91,22 @@ export function createNotifier(
       });
     },
   };
+}
+
+// An ntfy topic is the whole credential: whoever knows it reads and posts.
+const PLAIN_NTFY_TOPIC = /ntfy\.sh\/(?!\$)[A-Za-z0-9_-]+/;
+
+/** `check`'s line on notifications: on or off, which secrets, and a topic left in the config. */
+export function notifyLine(config: HarnessConfig): string {
+  if (!config.notify) return "Notify: off (no 'notify' in the config).";
+  const names = Object.keys(config.keychain.notifySecrets);
+  const secrets =
+    names.length > 0
+      ? ` with ${names.join(", ")} from the Keychain (keychain.notifySecrets, values never printed)`
+      : "";
+  const topic = PLAIN_NTFY_TOPIC.exec(config.notify);
+  const warning = topic
+    ? ` Warning: the command names an ntfy topic in plain text (${topic[0]}); anyone who reads the config can read and post to it. Put a new topic in the Keychain, name it under keychain.notifySecrets (e.g. "NTFY_TOPIC": "sandcastle.ntfy.topic") and use ntfy.sh/$NTFY_TOPIC in the command.`
+    : "";
+  return `Notify: on${secrets}.${warning}`;
 }

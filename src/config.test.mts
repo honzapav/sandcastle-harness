@@ -336,6 +336,21 @@ test("sandboxSecrets names are environment variable names with non-empty service
   assert.throws(() => withSecrets({ CLAUDE_CODE_OAUTH_TOKEN: "s" }), /set by the harness itself/);
 });
 
+test("notifySecrets default to none and refuse the harness's own names", () => {
+  assert.deepEqual(normalizeConfig(minimal).keychain.notifySecrets, {});
+  const withNotify = (notifySecrets: unknown) =>
+    normalizeConfig({ ...minimal, keychain: { ...minimal.keychain, notifySecrets } });
+  assert.deepEqual(withNotify({ NTFY_TOPIC: "sandcastle.ntfy.topic" }).keychain.notifySecrets, {
+    NTFY_TOPIC: "sandcastle.ntfy.topic",
+  });
+  assert.throws(
+    () => withNotify({ "ntfy-topic": "s" }),
+    /keychain.notifySecrets key .* must match/,
+  );
+  assert.throws(() => withNotify({ SANDCASTLE_EVENT: "s" }), /harness's own notify variables/);
+  assert.throws(() => withNotify({ GH_TOKEN: "s" }), /set by the harness itself/);
+});
+
 test("review.profile is refused by name: the review runs on the start profile", () => {
   assert.throws(
     () => normalizeConfig({ ...withProfiles, review: { profile: "osobni", model: "m" } }),

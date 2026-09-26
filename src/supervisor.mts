@@ -41,7 +41,7 @@ import {
   writePrompt,
   writeReviewPrompt,
 } from "./prompt.mts";
-import { secretEnvForAgent } from "./secrets.mts";
+import { secretEnvForAgent, takeNotifySecrets } from "./secrets.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
@@ -218,7 +218,7 @@ export async function runSupervisor(
   const notifier = createNotifier(
     config.notify,
     { project: config.project, branch },
-    { warn: log },
+    { warn: log, env: takeNotifySecrets(config) },
   );
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
   // stretched by limit waits and backoffs cannot run for days unnoticed.

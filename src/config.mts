@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { isLogin } from "./authors.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
-import { RESERVED_SECRET_NAMES } from "./secrets.mts";
+import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
 import type { TelemetryConfig } from "./telemetry.mts";
 
 // Per-repo behaviour of the loop. Everything else (launcher, supervisor,
@@ -36,6 +36,12 @@ export interface HarnessConfig {
      * agent as environment; never in config.json, argv or the log.
      */
     sandboxSecrets: Record<string, string>;
+    /**
+     * Secrets of the notify command, ENV_NAME -> Keychain service (e.g. the
+     * ntfy topic): read like sandboxSecrets, handed to the notify command's
+     * environment only, never the agent's.
+     */
+    notifySecrets: Record<string, string>;
   };
   /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
   model: string;
@@ -247,7 +253,7 @@ export const KNOWN_KEYS = {
     "telemetry",
     "notify",
   ],
-  keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets"],
+  keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets", "notifySecrets"],
   labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent", "needsHuman"],
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
@@ -325,25 +331,31 @@ function claudeTokens(value: unknown): Record<string, string> {
 
 const SECRET_NAME_RE = /^[A-Z_]+$/;
 
-function sandboxSecrets(value: unknown): Record<string, string> {
+function secrets(value: unknown, field: SecretKind): Record<string, string> {
   if (value === undefined) return {};
   if (!isRecord(value))
     throw new ConfigError(
-      "keychain.sandboxSecrets must be an object of ENV_NAME -> Keychain service name",
+      `keychain.${field} must be an object of ENV_NAME -> Keychain service name`,
     );
   const out: Record<string, string> = {};
   for (const [name, service] of Object.entries(value)) {
     if (!SECRET_NAME_RE.test(name)) {
       throw new ConfigError(
-        `keychain.sandboxSecrets key '${name}' must match /^[A-Z_]+$/ (it is an environment variable name)`,
+        `keychain.${field} key '${name}' must match /^[A-Z_]+$/ (it is an environment variable name)`,
       );
     }
     if (RESERVED_SECRET_NAMES.includes(name)) {
       throw new ConfigError(
-        `keychain.sandboxSecrets.${name} is set by the harness itself (keychain.claudeToken, keychain.githubToken)`,
+        `keychain.${field}.${name} is set by the harness itself (keychain.claudeToken, keychain.githubToken)`,
       );
     }
-    out[name] = nonEmptyString(service, `keychain.sandboxSecrets.${name}`);
+    // The notify command's own variables (SANDCASTLE_EVENT, ...) win anyway.
+    if (field === "notifySecrets" && name.startsWith("SANDCASTLE_")) {
+      throw new ConfigError(
+        `keychain.notifySecrets.${name}: SANDCASTLE_* names are the harness's own notify variables`,
+      );
+    }
+    out[name] = nonEmptyString(service, `keychain.${field}.${name}`);
   }
   return out;
 }
@@ -528,7 +540,8 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     ),
     claudeTokens: claudeTokens(keychainRaw.claudeTokens),
     githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
-    sandboxSecrets: sandboxSecrets(keychainRaw.sandboxSecrets),
+    sandboxSecrets: secrets(keychainRaw.sandboxSecrets, "sandboxSecrets"),
+    notifySecrets: secrets(keychainRaw.notifySecrets, "notifySecrets"),
   };
 
   const labelsRaw = raw.labels === undefined ? {} : raw.labels;

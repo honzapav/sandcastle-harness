@@ -83,6 +83,14 @@
   review since the phase started, the fix round when it streamed
   `FIX_DONE`. The reviewer and the fix iteration are told to remove only
   their own `/tmp/pr-<PR>` worktree and never run `git worktree prune`.
+- The ntfy topic leaves `config.json` (#79): the new optional
+  `keychain.notifySecrets` (ENV_NAME -> Keychain service) is read inside the
+  tmux command like the tokens and handed to the notify command only, never
+  to the agent. The template and this repo's config use
+  `"NTFY_TOPIC": "sandcastle.ntfy.topic"` and `ntfy.sh/$NTFY_TOPIC`; `start`
+  fails when the entry is empty. `check` lists the names and warns about a
+  topic still written in the command. Create the Keychain entry with a new
+  topic before the next start and subscribe to it: the old topic is public.
 - `sandcastle-loop stop`, Ctrl-C and SIGTERM send `stopped` and the batch
   summary; so does the end of a `--review-only` start.
 - Issue text from trusted authors only. The worker prompt carries the open

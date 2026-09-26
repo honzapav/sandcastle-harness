@@ -98,6 +98,7 @@ loop instead.
 | `keychain.claudeTokens` | `{}` | Profile -> Keychain service, selected by `start <profile>`. An unknown profile is refused, never defaulted |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
+| `keychain.notifySecrets` | `{}` | Secrets of the `notify` command, `ENV_NAME` -> Keychain service (`{ "NTFY_TOPIC": "sandcastle.ntfy.topic" }`). Read like the tokens, handed to the notify command's environment only, never the agent's; `check` lists the names. `SANDCASTLE_*` and the two token names are refused |
 | `model` | `claude-opus-5-5` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
 | `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
@@ -430,10 +431,20 @@ lacks it, so a human can hand a PR back with it. A gh failure turns a
 section into `unknown (gh failed)` instead of failing the loop.
 
 Push to a phone via [ntfy.sh](https://ntfy.sh) (subscribe to the topic in the
-ntfy app; pick an unguessable topic name — whoever knows it can read and post):
+ntfy app). The topic is the whole credential: whoever knows it can read and
+post. It lives in the Keychain, not in `config.json`: name it under
+`keychain.notifySecrets` (ENV_NAME -> Keychain service) and use the variable
+in the command. The launcher reads each entry inside the tmux command like
+the tokens, and only the notify command gets it, never the agent. `check`
+warns when the command names an ntfy topic in plain text.
+
+```sh
+security add-generic-password -U -s sandcastle.ntfy.topic -a "$USER" -w "sandcastle-$(openssl rand -hex 12)"
+```
 
 ```json
-"notify": "curl -s -m 5 -H \"Title: sandcastle $SANDCASTLE_PROJECT\" -d \"$SANDCASTLE_EVENT: $SANDCASTLE_MESSAGE\" ntfy.sh/my-unguessable-topic"
+"keychain": { "notifySecrets": { "NTFY_TOPIC": "sandcastle.ntfy.topic" } },
+"notify": "curl -s -m 5 -H \"Title: sandcastle $SANDCASTLE_PROJECT\" -d \"$SANDCASTLE_EVENT: $SANDCASTLE_MESSAGE\" ntfy.sh/$NTFY_TOPIC"
 ```
 
 Local banner when the loop runs on your own Mac:
