@@ -514,7 +514,10 @@ newest one into `.sandcastle/node_modules` with `npm install --no-save` when
 it is newer than the running version, and restarts on it. The repo's
 `package.json` and lockfile stay as they are; the pin in them is the floor a
 fresh `npm ci` installs, and `check` prints the running version. A running
-loop keeps its version until its next `start`. When the tags cannot be listed
+loop keeps its version until its next `start`. A config with a field the
+running version does not know makes `start` and `check` update first and read
+it again on the newer version; when no release knows the field, the config
+error stands. When the tags cannot be listed
 or the install fails, the loop starts on the version it has. An install
 older than 0.13.0 does not look for releases yet: bump its pin to 0.13.0 or
 later once, as below.
