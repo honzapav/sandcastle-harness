@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Usage counts the whole session. sandcastle's `parseSessionUsage` read
+  only the last assistant message, so a 30-minute review logged ~700
+  output tokens and $0.14. Usage lines, run totals, notifications and
+  `status` now sum every assistant message of the captured session (each
+  message once, subagent sidechains left out) and fall back to the totals
+  of the stream's `result` event when no session was captured. Costs in
+  `loop.log` jump accordingly from this release on; older lines keep their
+  last-message numbers. No new config.
 - Batch summary at every loop end: a new notify event `batch-summary`, sent
   once after `complete` or `stopped`, lists the PRs merged into
   `mainBranch` since the loop started and what waits for a human and on

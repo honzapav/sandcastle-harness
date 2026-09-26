@@ -219,8 +219,11 @@ Every finished iteration logs one line to `.sandcastle/logs/loop.log`:
 [loop 2026-09-19T11:02:41.882Z] Run finished: 4 iterations, 6 commits closing #17, #19, #20, duration=2h31m39s in=... cost=$7.41
 ```
 
-`issue` is the issue the iteration closed and `duration` its own clock, both
-read from the captured session; an iteration whose session was not captured
+The tokens are the whole session's: the sum over every assistant message of
+the captured session (sandcastle's own parser reads only the last message),
+or, when the session was not captured, the totals of Claude Code's closing
+`result` event. `issue` is the issue the iteration closed and `duration` its
+own clock, both read from the captured session; an iteration whose session was not captured
 logs `issue=-` and `duration=-` but still counts its tokens. `subagents` is
 the number of subagents the iteration spawned (its `Agent` tool calls in the
 captured session), `-` when the session was not captured; the tokens and cost

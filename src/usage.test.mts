@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { claudeCode } from "@ai-hero/sandcastle";
 import type { TokenUsage } from "./pricing.mts";
 import {
   ZERO_USAGE,
@@ -10,8 +12,11 @@ import {
   issueNumberIn,
   parseLoopTotals,
   readSessionText,
+  resultUsageIn,
   sessionDurationMs,
+  sessionUsageIn,
   subagentCountIn,
+  withSessionUsage,
 } from "./usage.mts";
 
 const usage: TokenUsage = {
@@ -141,4 +146,70 @@ test("a review iteration says so, and older lines without a phase still count", 
   assert.match(formatIterationLine({ iteration: 1, iterations: 1, phase: "review", usage: ZERO_USAGE }), /phase=review/);
   const old = "[loop x] Iteration 1/1 issue=- duration=- in=5 cacheWrite=0 cacheRead=0 out=1 total=6 cost=$0.10";
   assert.equal(parseLoopTotals(old).iterations, 1);
+});
+
+// Captured multi-turn transcript (8 messages over 14 assistant lines, text
+// and tool input redacted). The last message alone is in=2 cacheWrite=1712
+// cacheRead=27265 out=211, which is what sandcastle's parser reported.
+const multiTurn = readFileSync(new URL("./fixtures/session-multi-turn.jsonl", import.meta.url), "utf8");
+
+test("sessionUsageIn sums every message of a captured session, each once", () => {
+  assert.deepEqual(sessionUsageIn(multiTurn), {
+    inputTokens: 16,
+    cacheCreationInputTokens: 17_284,
+    cacheReadInputTokens: 170_675,
+    outputTokens: 1513,
+  });
+});
+
+test("sessionUsageIn leaves sidechain (subagent) lines out", () => {
+  const line = (id: string, out: number, isSidechain: boolean) =>
+    JSON.stringify({
+      type: "assistant",
+      isSidechain,
+      message: {
+        id,
+        usage: { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: out },
+      },
+    });
+  const jsonl = [line("msg_a", 10, false), line("msg_b", 500, true), line("msg_c", 20, false), "not json"].join("\n");
+  assert.deepEqual(sessionUsageIn(jsonl), {
+    inputTokens: 2,
+    cacheCreationInputTokens: 4,
+    cacheReadInputTokens: 6,
+    outputTokens: 30,
+  });
+});
+
+test("sessionUsageIn is undefined for a session without usage", () => {
+  assert.equal(sessionUsageIn('{"type":"user","message":{"content":"hi"}}\n'), undefined);
+});
+
+const resultLine = JSON.stringify({
+  type: "result",
+  subtype: "success",
+  result: "done",
+  usage: { input_tokens: 16, cache_creation_input_tokens: 17_284, cache_read_input_tokens: 170_675, output_tokens: 1513 },
+});
+
+test("resultUsageIn reads the session totals of a stream-json result event", () => {
+  assert.deepEqual(resultUsageIn(resultLine), {
+    inputTokens: 16,
+    cacheCreationInputTokens: 17_284,
+    cacheReadInputTokens: 170_675,
+    outputTokens: 1513,
+  });
+  assert.equal(resultUsageIn('{"type":"assistant","message":{"content":[]}}'), undefined);
+  assert.equal(resultUsageIn('{"type":"result","result":"done"}'), undefined);
+});
+
+test("withSessionUsage replaces the last-message parser and adds the result totals to the stream", () => {
+  const agent = withSessionUsage(claudeCode("claude-opus-5-5"));
+  assert.deepEqual(agent.parseSessionUsage?.(multiTurn), sessionUsageIn(multiTurn));
+  assert.deepEqual(agent.parseStreamLine(resultLine), [
+    { type: "result", result: "done" },
+    { type: "usage", usage: resultUsageIn(resultLine) },
+  ]);
+  assert.equal(agent.name, "claude-code");
+  assert.ok(agent.sessionStorage);
 });

@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import type { AgentProvider } from "@ai-hero/sandcastle";
 import { estimateCostUsd, type ModelPrice, type TokenUsage } from "./pricing.mts";
 
 // One line per iteration in loop.log: what the iteration worked on, how long
@@ -148,6 +149,87 @@ export function subagentCountIn(jsonl: string): number {
     }
   }
   return ids.size;
+}
+
+interface RawUsage {
+  input_tokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  cache_read_input_tokens?: unknown;
+  output_tokens?: unknown;
+}
+
+function toTokenUsage(raw: RawUsage | undefined): TokenUsage | undefined {
+  if (!raw) return undefined;
+  const { input_tokens, cache_creation_input_tokens, cache_read_input_tokens, output_tokens } = raw;
+  if (
+    typeof input_tokens !== "number" ||
+    typeof cache_creation_input_tokens !== "number" ||
+    typeof cache_read_input_tokens !== "number" ||
+    typeof output_tokens !== "number"
+  )
+    return undefined;
+  return {
+    inputTokens: input_tokens,
+    cacheCreationInputTokens: cache_creation_input_tokens,
+    cacheReadInputTokens: cache_read_input_tokens,
+    outputTokens: output_tokens,
+  };
+}
+
+/**
+ * Tokens of a whole captured Claude Code session: the sum over its assistant
+ * messages. sandcastle's own parser reads only the last one, which turned a
+ * 30-minute review into ~700 output tokens. Claude Code writes one line per
+ * content block, each repeating its message's usage, so a message counts
+ * once (its last line). Sidechain lines are subagent traffic and stay out,
+ * like the subagents' own transcripts.
+ */
+export function sessionUsageIn(jsonl: string): TokenUsage | undefined {
+  const byMessage = new Map<string, TokenUsage>();
+  for (const line of jsonl.split("\n")) {
+    if (!line.startsWith("{") || !line.includes('"assistant"')) continue;
+    let entry: { type?: string; isSidechain?: boolean; requestId?: string; uuid?: string; message?: { id?: string; usage?: RawUsage } };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry.type !== "assistant" || entry.isSidechain === true) continue;
+    const usage = toTokenUsage(entry.message?.usage);
+    if (!usage) continue;
+    byMessage.set(entry.message?.id ?? entry.requestId ?? entry.uuid ?? String(byMessage.size), usage);
+  }
+  if (byMessage.size === 0) return undefined;
+  let total = ZERO_USAGE;
+  for (const usage of byMessage.values()) total = addUsage(total, usage);
+  return total;
+}
+
+/**
+ * The session totals of a stream-json `result` event, the fallback when the
+ * session file was not captured (sandcastle's stream parser drops them).
+ */
+export function resultUsageIn(line: string): TokenUsage | undefined {
+  if (!line.startsWith("{") || !line.includes('"result"')) return undefined;
+  try {
+    const event = JSON.parse(line) as { type?: string; usage?: RawUsage };
+    return event.type === "result" ? toTokenUsage(event.usage) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A Claude Code provider whose iteration usage is the whole session's, not the last message's. */
+export function withSessionUsage<A extends AgentProvider>(agent: A): A {
+  return {
+    ...agent,
+    parseStreamLine(line: string) {
+      const events = agent.parseStreamLine(line);
+      const usage = resultUsageIn(line);
+      return usage ? [...events, { type: "usage" as const, usage }] : events;
+    },
+    parseSessionUsage: sessionUsageIn,
+  };
 }
 
 /** Session JSONL from the host store; a missing or unreadable file is not worth failing a run over. */

@@ -40,6 +40,7 @@ import {
   readSessionText,
   sessionDurationMs,
   subagentCountIn,
+  withSessionUsage,
 } from "./usage.mts";
 
 // Supervisor: run() in a limit-survival loop. A Claude subscription usage
@@ -365,7 +366,7 @@ export async function runSupervisor(
             header: otlpHeader,
           }),
         }),
-        agent: claudeCode(model),
+        agent: withSessionUsage(claudeCode(model)),
         promptFile,
         maxIterations: 1,
         idleTimeoutSeconds: config.idleTimeoutSeconds,
@@ -435,7 +436,7 @@ export async function runSupervisor(
           sandbox: makeSandbox(
             telemetryEnv(config.telemetry, { project: config.project, run: runNumber, iteration: round, profile, phase: "fix", header: otlpHeader }),
           ),
-          agent: claudeCode(config.model),
+          agent: withSessionUsage(claudeCode(config.model)),
           promptFile: fixPromptFile,
           maxIterations: 1,
           idleTimeoutSeconds: config.idleTimeoutSeconds,
@@ -630,7 +631,7 @@ export async function runSupervisor(
               telemetryEnv(config.telemetry, { project: config.project, run: runNumber, iteration: call, profile, header: otlpHeader }),
             ),
             // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
-            agent: claudeCode(config.model),
+            agent: withSessionUsage(claudeCode(config.model)),
             promptFile,
             // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
             promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
