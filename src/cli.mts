@@ -3,10 +3,11 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AGENT_REPO_PATH, hostGitEnv } from "./agentrepo.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
+import { checkLines } from "./check.mts";
 import {
   CLAUDE_HOME_PATH,
-  CONFIG_PATH,
   ConfigError,
   type HarnessConfig,
   LOOP_LOG_PATH,
@@ -42,7 +43,6 @@ import {
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
-import { resolveModelPrice } from "./pricing.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
@@ -90,9 +90,12 @@ function sessionAlive(config: HarnessConfig): boolean {
   return tmux(config, ["has-session", "-t", socket(config)]).status === 0;
 }
 
+// Git on the loop machine runs without hooks and fsmonitor (agentrepo.mts);
+// the environment matters to git only.
 function sh(command: string, args: string[]): string {
   return execFileSync(command, args, {
     encoding: "utf8",
+    env: hostGitEnv(),
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 }
@@ -126,6 +129,7 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   const services = [claudeService, config.keychain.githubToken];
   if (config.telemetry) services.push(config.telemetry.headerKeychainService);
   services.push(...Object.values(config.keychain.sandboxSecrets));
+  services.push(...Object.values(config.keychain.notifySecrets));
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
@@ -160,9 +164,10 @@ function checkMainTree(config: HarnessConfig): boolean {
     );
   }
   const before = sh("git", ["rev-parse", "HEAD"]);
-  spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit" });
+  spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit", env: hostGitEnv() });
   const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], {
     stdio: "inherit",
+    env: hostGitEnv(),
   });
   if (merge.status !== 0) throw new StartError(`Could not fast-forward ${main} to origin/${main}.`);
   if (sh("git", ["rev-parse", "HEAD"]) !== sh("git", ["rev-parse", `origin/${main}`])) {
@@ -413,12 +418,14 @@ function loopCommand(
     ...telemetry,
     // Further secrets a repo declares: read the same way, one line each.
     ...secretExportLines(config.keychain.sandboxSecrets),
+    ...secretExportLines(config.keychain.notifySecrets, "notifySecrets"),
     ...(reviewOnly ? [`export ${REVIEW_ONLY_ENV}=1`] : []),
     `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
     `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
     `  exit 1`,
     `fi`,
     ...secretGuardLines(config.keychain.sandboxSecrets, LOOP_LOG_PATH),
+    ...secretGuardLines(config.keychain.notifySecrets, LOOP_LOG_PATH, "notifySecrets"),
     `caffeinate -is '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
   ].join("\n");
 }
@@ -495,8 +502,10 @@ function watch(config: HarnessConfig): void {
 function status(config: HarnessConfig): void {
   const batch = describeBatchBranch(config);
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
+  // Docker mode commits land in the agent's clone; host mode in this repo.
+  const repo = config.sandbox !== "host" && existsSync(AGENT_REPO_PATH) ? AGENT_REPO_PATH : ".";
   console.log(
-    `branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { encoding: "utf8" }).stdout.trim() || "not created yet"}`,
+    `branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { cwd: repo, encoding: "utf8", env: hostGitEnv() }).stdout.trim() || "not created yet"}`,
   );
   if (existsSync(LOOP_LOG_PATH)) {
     const log = readFileSync(LOOP_LOG_PATH, "utf8");
@@ -538,72 +547,43 @@ function loadConfigOrUpdate(command: string): HarnessConfig {
   }
 }
 
+function check(config: HarnessConfig, profile: string | undefined): void {
+  const claudeService = preflight(config, profile);
+  const ctx = {
+    profile,
+    claudeService,
+    harnessVersion: installedHarnessVersion(),
+    socket: socket(config),
+  };
+  for (const line of checkLines(config, ctx)) console.log(line);
+}
+
+type Command = (
+  config: HarnessConfig,
+  profile: string | undefined,
+  reviewOnly: boolean,
+) => void | Promise<void>;
+
+const COMMANDS: Record<string, Command> = {
+  start,
+  stop: (config) => stop(config),
+  watch: (config) => watch(config),
+  status: (config) => status(config),
+  check: (config, profile) => check(config, profile),
+  // Internal: the tmux command runs this in the session.
+  run: async (config) => {
+    const { runSupervisor } = await import("./supervisor.mts");
+    await runSupervisor(config);
+  },
+};
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2).filter((arg) => arg !== "--review-only");
   const reviewOnly = process.argv.includes("--review-only");
   const command = args[0];
-  if (!command) usage();
-  const profile = args[1];
-  const config = loadConfigOrUpdate(command);
-  switch (command) {
-    case "start":
-      start(config, profile, reviewOnly);
-      return;
-    case "stop":
-      stop(config);
-      return;
-    case "watch":
-      watch(config);
-      return;
-    case "status":
-      status(config);
-      return;
-    case "check": {
-      const claudeService = preflight(config, profile);
-      const overrides = Object.keys(config.pricing).length;
-      const price = resolveModelPrice(config.model, config.pricing);
-      console.log(
-        `Preflight passed for ${config.project} (harness v${installedHarnessVersion()}, ${config.harnessUpdates === "latest" ? "follows the latest release" : `pinned in ${SANDCASTLE_PACKAGE_PATH}`}, ${config.sandbox === "host" ? "host mode" : `image ${config.image}`}, socket ${socket(config)}, Claude token ${profile ?? "default"}: ${claudeService}).`,
-      );
-      console.log(
-        config.review
-          ? `Review phase: on, ${config.review.model} on the start profile (${profile ?? "default"}), after every ${config.review.when}.`
-          : 'Review phase: off ("review": false in the config).',
-      );
-      console.log(
-        config.telemetry
-          ? `Telemetry: on, OTLP to ${config.telemetry.endpoint} (header from Keychain ${config.telemetry.headerKeychainService}, prompts ${config.telemetry.logUserPrompts ? "included" : "not included"}).`
-          : "Telemetry: off (no 'telemetry' in the config).",
-      );
-      const secretNames = Object.keys(config.keychain.sandboxSecrets);
-      console.log(
-        secretNames.length > 0
-          ? `Sandbox secrets: ${secretNames.join(", ")} (from the Keychain, values never printed).`
-          : "Sandbox secrets: none (keychain.sandboxSecrets).",
-      );
-      console.log(
-        config.maxHours === undefined
-          ? `Time cap: off (no 'maxHours' in the config; maxRuns=${config.maxRuns} caps attempts, not time).`
-          : `Time cap: maxHours=${config.maxHours}, the loop stops at the deadline instead of starting or waiting for another run.`,
-      );
-      console.log(
-        `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
-      );
-      console.log(
-        `Cost estimate: ${price ? `$${price.input}/$${price.output} per MTok for ${config.model}` : `off, no price for ${config.model} (add it under 'pricing' in ${CONFIG_PATH})`}` +
-          `${overrides > 0 ? `, ${overrides} price override(s) from config` : ""}.`,
-      );
-      return;
-    }
-    case "run": {
-      // Internal: the tmux command runs this in the session.
-      const { runSupervisor } = await import("./supervisor.mts");
-      await runSupervisor(config);
-      return;
-    }
-    default:
-      usage();
-  }
+  const run = command === undefined ? undefined : COMMANDS[command];
+  if (!run) usage();
+  await run(loadConfigOrUpdate(command), args[1], reviewOnly);
 }
 
 main().catch((e: unknown) => {

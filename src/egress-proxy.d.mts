@@ -1,0 +1,15 @@
+import type { Server } from "node:http";
+
+export interface Refusal {
+  time: string;
+  host: string;
+  port: number;
+  method: string | undefined;
+}
+
+export function hostAllowed(host: string, allow: readonly string[]): boolean;
+export function parseAuthority(authority: string): { host: string; port: number } | undefined;
+export function createEgressProxy(options: {
+  allow: readonly string[];
+  log: (refusal: Refusal) => void;
+}): Server;

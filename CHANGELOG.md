@@ -1,5 +1,123 @@
 # Changelog
 
+## Unreleased
+
+- Docker mode: the container reaches the outside only through an allowlist
+  proxy, on by default. It holds the Claude and GitHub tokens, and so does
+  every dependency `npm ci` or the gate runs. The container now sits on an
+  internal network, `sandcastle-egress-<project>`, and gets `HTTPS_PROXY` and
+  friends pointing at `sandcastle-egress-proxy-<project>`, a proxy container
+  run from the project's own image that forwards only to GitHub, the Claude
+  API and sign-in hosts, npm, crates.io and the telemetry endpoint. Refusals
+  are a `403`, a line in `.sandcastle/logs/egress.log` and a per-run
+  `Egress refused: ...` line in `loop.log`. New optional config
+  `egress: { enabled, allow }`: a project whose setup or tests call other
+  hosts (a database, PyPI) lists them under `egress.allow` before the next
+  start, or its gate fails on the network. `check` prints the effective
+  allowlist. Host mode is unchanged.
+- Docker mode: the container no longer gets the host repo's `.git`.
+  Sandcastle mounts the git dir of its repo read-write, so a hook or a
+  `core.fsmonitor` the agent wrote there ran on the loop machine at the next
+  git call. The agent now works in a clone of its own,
+  `.sandcastle/agent-repo/` (`--no-local`, origin = the repo's origin;
+  before every run its config is rewritten, its hooks are deleted and its
+  worktrees removed, so each run checks the batch branch out afresh from
+  origin and uncommitted leftovers of a previous run do not carry over),
+  and every git call
+  of the launcher, the supervisor and sandcastle on the host runs with
+  `core.hooksPath=/dev/null` and `core.fsmonitor=false`. Add
+  `.sandcastle/agent-repo/` to the repo's `.gitignore`; the old
+  `.sandcastle/worktrees/` can go (`git worktree prune`). The batch branch
+  reaches this repo through `git fetch origin`. `check` names the clone,
+  `status` reads the branch from it. Host mode is unchanged. No new config.
+- Worker, review and fix logs carry the loop start in their name:
+  `.sandcastle/logs/<branch>-<YYYYMMDDTHHMMSSZ>-worker-<run>-<call>.log`.
+  Run numbers restart at every loop start and sandcastle appends, so a
+  restart on the same branch used to mix two starts' sessions in one file.
+  Older logs keep their names. No new config.
+- Usage counts the whole session. sandcastle's `parseSessionUsage` read
+  only the last assistant message, so a 30-minute review logged ~700
+  output tokens and $0.14. Usage lines, run totals, notifications and
+  `status` now sum every assistant message of the captured session (each
+  message once) plus its subagents' transcripts (priced at the iteration's
+  model) and fall back to the totals
+  of the stream's `result` event when no session was captured. Costs in
+  `loop.log` jump accordingly from this release on; older lines keep their
+  last-message numbers. No new config.
+- Batch summary at every loop end: a new notify event `batch-summary`, sent
+  once after `complete` or `stopped`, lists the PRs merged into
+  `mainBranch` since the loop started and what waits for a human and on
+  what: PRs labelled `needs-human` with the reason, failed checks (from
+  `gh pr checks`, or the head commit's GitHub Actions runs when the PAT
+  cannot read checks: add *Actions: read* to the PAT; otherwise the summary
+  says `checks: unknown`), fix rounds no review confirmed, and the loop's
+  own green PRs as `awaiting merge`. One multi-line message, readable on
+  the phone; `needs-human` is created when missing. No new config.
+- Review fix rounds on the same branch. Blocking and major findings and
+  failed checks no longer become issues for the next loop start: the
+  reviewer ends with `<fix-prs>N ...</fix-prs>` and the new
+  `<promise>FIX_NEEDED</promise>`, the supervisor runs a fix iteration on
+  `model` with the new `prompt/fix.md` (context: each PR's last review by a
+  trusted author and its checks) on the same branch, and the PRs are
+  reviewed again. After the new optional `review.fixRounds` rounds (default
+  and maximum `2`; `0` restores the old issue per blocking finding) a PR
+  with findings left gets the new `labels.needsHuman` (`needs-human`,
+  created when missing) and a comment quoting its last review. Minor
+  findings stay in the review. The reviewer reads `gh pr checks` (a failed
+  check is blocking) and counts an added suppression (`biome-ignore`,
+  `fallow-ignore`, a skipped test, ...) as a major finding unless the PR
+  justifies it. New notify events `fix-started`, `fix-finished`,
+  `fix-failed`, `needs-human`; usage lines and OTLP attributes carry
+  `phase=fix`. `check` reports the fix rounds.
+- The review context is the batch's issues only: the reviewer reads the
+  issues the PRs under review close (`Closes #N`, `Fixes #N`, `Resolves #N`
+  in a PR body or commit message, and every `## Issue #N` section of a PR
+  body) instead of the last 20 `closed-by-agent` issues repo-wide, which
+  pulled other batches into the context. A repo with its own
+  `review.prompt` gets the list through the new `{{REVIEW_ISSUES}}`
+  placeholder.
+- The review phase covers every PR the run produced, not only the batch
+  branch's: open PRs are listed at supervisor start, and a review reads the
+  batch PR plus every open PR that is new or whose head moved since then
+  (a PR the agent opened from a side branch); after each review phase the
+  baseline moves on, so a later phase does not review an untouched PR
+  again. The reviewer posts one review per PR; `review-started` names the
+  PRs. `--review-only` reads the batch PR. A `<fix-prs>` number the reviewer
+  did not review gets no fix round and no label; the fix signal wins over
+  an echoed done signal. The review context carries each PR's earlier
+  reviews and comments by trusted authors (and the PR body only when a
+  trusted author wrote the PR).
+- A monthly spend limit ("You've hit your monthly spend limit") counts as a
+  limit error in the review: it falls back to `review.fallbackModel` as it
+  does on a usage limit. The worker loop stops on it (`stopped`, then the
+  batch summary): it resets with the billing period, not in minutes.
+- A review or fix round whose work is done no longer reads as failed when
+  sandcastle's worktree cleanup fails afterwards (`... is not a working
+  tree`, #82): the review counts when every PR under review got a trusted
+  review since the phase started, the fix round when it streamed
+  `FIX_DONE`. The reviewer and the fix iteration are told to remove only
+  their own `/tmp/pr-<PR>` worktree and never run `git worktree prune`.
+- The ntfy topic leaves `config.json` (#79): the new optional
+  `keychain.notifySecrets` (ENV_NAME -> Keychain service) is read inside the
+  tmux command like the tokens and handed to the notify command only, never
+  to the agent. The template and this repo's config use
+  `"NTFY_TOPIC": "sandcastle.ntfy.topic"` and `ntfy.sh/$NTFY_TOPIC`; `start`
+  fails when the entry is empty. `check` lists the names and warns about a
+  topic still written in the command. Create the Keychain entry with a new
+  topic before the next start and subscribe to it: the old topic is public.
+- `sandcastle-loop stop`, Ctrl-C and SIGTERM send `stopped` and the batch
+  summary; so does the end of a `--review-only` start.
+- Issue text from trusted authors only. The worker prompt carries the open
+  `ready-for-agent` issues' bodies and comments itself, under "Issue texts",
+  instead of sending the agent to `gh issue view <N> --comments`; tracking
+  issue bodies and the review phase's closed issues go through the same
+  filter. Only text by the new optional config field `trustedAuthors`
+  (default: the repo owner, resolved at start) and by the agent's own login
+  is shown, titles included; the rest is counted ("3 comments by other
+  users not shown"). Each issue's text is cut at 20 000 characters.
+  `check` says who is trusted; the supervisor logs the resolved list and
+  stops when none resolves.
+
 ## 0.13.1
 
 - `start` and `check` update the harness before giving up on a config they

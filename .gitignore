@@ -5,3 +5,4 @@ node_modules/
 .sandcastle/prompt.generated.md
 .sandcastle/claude-home/
 coverage/
+.sandcastle/agent-repo/

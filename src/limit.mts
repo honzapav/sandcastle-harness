@@ -10,6 +10,8 @@ const LIMIT_PATTERNS = [
   /limit reached/i,
   /limit will reset/i,
   /session limit/i,
+  // Actual CLI wording: "You've hit your monthly spend limit"
+  /spend(?:ing)? limit/i,
   // Actual CLI wording: "You've hit your session limit · resets 11:30pm (UTC)" (no "at")
   /resets?\s+(?:at\s+)?\d{1,2}(?::\d{2}|\s*(?:am|pm))/i,
   /overloaded/i,
@@ -18,6 +20,14 @@ const LIMIT_PATTERNS = [
 
 export function isLimitError(text: string): boolean {
   return LIMIT_PATTERNS.some((re) => re.test(text));
+}
+
+/**
+ * A monthly spend limit: a limit, but one that resets with the billing
+ * period, so the worker loop stops instead of waiting it out.
+ */
+export function isSpendLimitError(text: string): boolean {
+  return /spend(?:ing)? limit/i.test(text);
 }
 
 const AUTH_PATTERNS = [

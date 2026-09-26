@@ -11,7 +11,9 @@ bind-mounted git worktree, works through GitHub issues labelled
 `ready-for-agent` one per iteration, commits to a batch branch
 `ralph/backlog-YYYY-MM-DD` (continued across days while its PR is open),
 pushes, opens or updates one PR per batch and never merges. The supervisor survives Claude usage limits (a run that fails
-with a limit message waits for the reset and resumes on the same branch).
+with a limit message waits for the reset and resumes on the same branch); a
+monthly spend limit, which resets only with the billing period, stops the
+loop instead.
 
 ## Set up a repo
 
@@ -31,6 +33,7 @@ with a limit message waits for the reset and resumes on the same branch).
    ```
    .sandcastle/logs/
    .sandcastle/worktrees/
+   .sandcastle/agent-repo/
    .sandcastle/node_modules/
    .sandcastle/prompt.generated.md
    .sandcastle/claude-home/
@@ -57,7 +60,8 @@ with a limit message waits for the reset and resumes on the same branch).
    `CLAUDE_CONFIG_DIR` profile directory, so which profile minted the token is
    the only thing that decides what it bills.
    GitHub: a fine-grained PAT with the repo selected under *Only select
-   repositories* and Contents, Issues, Pull requests: read and write. A
+   repositories*, Contents, Issues, Pull requests: read and write, and
+   Actions: read (the batch summary reads failed CI runs with it). A
    public repo is readable by any PAT, writable only when selected. One PAT
    per repo; a PAT shared between loops silently gives every loop the same
    permissions.
@@ -94,6 +98,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `keychain.claudeTokens` | `{}` | Profile -> Keychain service, selected by `start <profile>`. An unknown profile is refused, never defaulted |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
+| `keychain.notifySecrets` | `{}` | Secrets of the `notify` command, `ENV_NAME` -> Keychain service (`{ "NTFY_TOPIC": "sandcastle.ntfy.topic" }`). Read like the tokens, handed to the notify command's environment only, never the agent's; `check` lists the names. `SANDCASTLE_*` and the two token names are refused |
 | `model` | `claude-opus-5-5` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
 | `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
@@ -104,18 +109,20 @@ with a limit message waits for the reset and resumes on the same branch).
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
-| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by the harness to a PR whose review findings outlived the last fix round; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
+| `trustedAuthors` | repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset: the repo owner, resolved with `gh` at start (an organisation owner writes no comments, so an org repo sets this). Other authors' text is left out and counted — see Prompt |
 | `promptVars` | `{}` | Values for the optional sentences of the prompt core: `runtimeTargets` (array), `lessonsDoc` (path), `evidenceCommands` (array). An unset one removes its sentence — see Prompt |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `instructionsFile` | `CLAUDE.md` | The repo's agent instruction file. `CLAUDE.md` is injected by Claude Code, so the prompt says not to read it again; any other name (`AGENTS.md`) the prompt tells the agent to read once at the start of the iteration |
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `harnessUpdates` | `"latest"` | `"latest"`: `start` and `check` install the newest harness release when it is newer than the running one, without changing the repo's files. `"pin"`: the loop runs exactly the version pinned in `.sandcastle/package.json` (to hold a repo still or roll back) |
-| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
+| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
+| `egress` | `{ "enabled": true, "allow": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `enabled: false` turns the fence off — see Network egress |
 
 Unknown keys are refused at start (`unknown config key: ...`, with the known
 keys listed), so a typo cannot silently leave a default in force. This holds
@@ -218,12 +225,17 @@ Every finished iteration logs one line to `.sandcastle/logs/loop.log`:
 [loop 2026-09-19T11:02:41.882Z] Run finished: 4 iterations, 6 commits closing #17, #19, #20, duration=2h31m39s in=... cost=$7.41
 ```
 
-`issue` is the issue the iteration closed and `duration` its own clock, both
-read from the captured session; an iteration whose session was not captured
+The tokens are the whole session's: the sum over every assistant message of
+the captured session (sandcastle's own parser reads only the last message),
+or, when the session was not captured, the totals of Claude Code's closing
+`result` event. `issue` is the issue the iteration closed and `duration` its
+own clock, both read from the captured session; an iteration whose session was not captured
 logs `issue=-` and `duration=-` but still counts its tokens. `subagents` is
 the number of subagents the iteration spawned (its `Agent` tool calls in the
 captured session), `-` when the session was not captured; the tokens and cost
-on the line are the main agent's and do not include the subagents'. `closing` on
+on the line include the subagents' (their transcripts, which sandcastle copies
+next to the session), priced at the iteration's model, so a subagent on a
+cheaper model is overstated. `closing` on
 the run line lists the issues the run's iterations closed: the ones whose
 `gh issue close` the supervisor saw in the stream, plus, for an iteration
 it did not, the issues named by closing keywords (`Closes #N`, `fixes #N`)
@@ -266,36 +278,76 @@ run's implementation phase ends, `issue` after every finished issue. A
 `review.profile` left over from 0.6 is refused by name, not ignored.
 
 `fallbackModel` covers a model with its own usage limit: when the review on
-`model` fails on a usage limit, the same review runs once more on
+`model` fails on a usage limit (session, usage, rate or monthly spend limit,
+429, overloaded), the same review runs once more on
 `fallbackModel`, same account, and the log and `review-started` notification
 say so. Any other failure ends the review as before. Without it a limit ends
 the review.
 
 The reviewer works from `prompt/review.md` (a repo can replace it with
 `review.prompt`) with the same project section the implementation phase gets.
-It reads the batch on two axes -- against the issues it closes and against
-the specs and repo standards -- verifies every claim in the PR body by
-running the commands it names, and then:
+It reads every PR the run produced -- the batch branch's PR plus each open
+PR that was opened or pushed to since the loop started (or, after the first
+review phase, since the last one), such as one the agent opened from a side
+branch of its own; the review-started notification lists their numbers --
+on two axes: against the issues they close and
+against the specs and repo standards. The issues in its context are the ones
+those PRs close and nothing else: every `Closes #N` (or `Fixes`, `Resolves`)
+in a PR body or commit message and every `## Issue #N` section of a PR body,
+so issues other batches closed do not fill the reviewer's context. Each
+PR's earlier reviews and comments are in the context too, by trusted
+authors only, so a review after a fix round checks the fix iteration's
+answers. It verifies every claim in each PR body by running the commands it names, and
+then:
 
 - gives each closed issue to its own subagent and checks each subagent's
   evidence before accepting a finding,
-- posts one PR review with findings by severity (`blocking`, `major`,
+- posts one review per PR with findings by severity (`blocking`, `major`,
   `minor`), each with the file and line, why it is wrong and how to show it
   fails, and a `Could not verify` list of what it could not check and where
   it looked,
-- files one issue per blocking finding, labelled `labels.ready` and starting
-  with `Regression of #<PR>` or `Scope cut of #<PR>`, so the implementation
-  loop picks it up by itself,
-- leaves non-blocking findings as review comments.
+- reads each PR's checks (`gh pr checks`, waiting for pending ones): a failed
+  check is a `blocking` finding,
+- counts a suppression the PR adds (`biome-ignore`, `eslint-disable`,
+  `fallow-ignore`, `@ts-expect-error`, a skipped test, a lowered threshold)
+  as a `major` finding unless the PR says why it is needed,
+- leaves `minor` findings as review comments.
 
 It never edits code, commits, pushes, merges or closes an issue. A review
 that fails is a missing opinion, not a failed batch: the loop logs it,
-notifies `review-failed` and goes on.
+notifies `review-failed` and goes on. A review is decided by whether it was
+posted: when sandcastle's worktree cleanup fails after the reviewer ended
+(`... is not a working tree`) and every PR under review got a review from a
+trusted author since the phase started, the review counts, with the signal
+the reviewer streamed. A fix round that streamed `FIX_DONE` counts the same
+way.
+
+Blocking and major findings and failed checks go back to the implementing
+agent in a fix round, on the same branch, instead of waiting for the next loop
+start as issues. The reviewer names the PRs that need one
+(`<fix-prs>9 12</fix-prs>`) and ends with `<promise>FIX_NEEDED</promise>`
+instead of `REVIEW_DONE` (a PR number it did not review is ignored); the
+supervisor then runs one iteration on `model`
+with `prompt/fix.md`, whose context is the last review each PR got from a
+trusted author and the PR's checks. The fix iteration fixes the blocking and
+major findings (a PR from another head branch in a worktree of its own,
+pushed to that head), runs the gate, commits `fix(review): ...`, and answers
+each finding in a PR comment (`fixed in <sha>` or `not fixed: <why>`) that
+the next review checks. Then the PRs are reviewed again. After
+`review.fixRounds` rounds (default and maximum `2`) a PR with findings left,
+or one whose fix round failed, gets `labels.needsHuman` (`needs-human`,
+created when the repo lacks it) and a comment quoting its last review, and the
+loop leaves it alone. `fix-started`, `fix-finished`, `fix-failed` and
+`needs-human` notify each step; usage lines say `phase=fix`.
+`"fixRounds": 0` restores the single review: each blocking finding becomes
+an issue labelled `labels.ready`, starting with `Regression of #<PR>` or
+`Scope cut of #<PR>`, for the next loop start.
 
 `sandcastle-loop start <profile> --review-only` runs only the review phase on
-the current batch branch, for re-reviewing after a fix. Usage lines and the
-OTLP resource attributes carry `phase=implement|review`, so the cost of the
-two phases is separable; on the Portuni sample a review costs roughly 10-20 %
+the current batch branch's PR, for re-reviewing after a fix, and ends with
+the batch summary. Usage lines and the
+OTLP resource attributes carry `phase=implement|review|fix`, so the cost of
+the phases is separable; on the Portuni sample a review costs roughly 10-20 %
 of the implementation run it reads.
 
 ### Telemetry
@@ -344,18 +396,58 @@ With `notify` set, the supervisor runs the command on the host at every
 lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
 its usage line), `issue-blocked` (an issue two iterations left open, now
 labelled), `run-finished`, `review-started`, `review-finished`,
-`review-failed`, `complete`, `run-failed`, `limit-wait`, and `stopped` (any
-terminal stop that needs a human). The
+`review-failed`, `fix-started`, `fix-finished`, `fix-failed`, `needs-human`
+(a PR whose review findings outlived the fix rounds, now labelled),
+`complete`, `run-failed`, `limit-wait`, `stopped` (any
+terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C), and
+`batch-summary` (last, once per loop end, after `complete` or `stopped`, and
+after a `--review-only` start). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
 hanging notify is killed after 10 s and never delays or fails the loop.
 
+The `batch-summary` message spans several lines, so the phone shows the whole
+state of the batch in one notification:
+
+```
+Batch ralph/backlog-2026-09-26: complete, backlog empty.
+Merged (1):
+- #81 fix(review): context = the batch's closed issues only
+Waiting for you (2):
+- #82 feat(harness): 0.14.0 ...: failed checks: CI
+- #84 fix(logs): ...: needs-human: Blocking or major review findings left after 2 fix rounds
+```
+
+`Merged` lists the PRs merged into `mainBranch` since the loop started.
+`Waiting for you` lists the loop's open PRs (label `labels.agent`, the batch
+branch, or a fix round it ran) and every open PR labelled `labels.needsHuman`,
+each with what it waits on: the needs-human reason (from the harness's own
+comment, by a trusted author), failed checks, a fix round no review
+confirmed (the review after it failed), or, for the loop's own PR with
+nothing else open, `awaiting merge`. Checks come from `gh pr checks`; a
+fine-grained PAT cannot read those (GitHub has no Checks permission for
+it), so the summary falls back to the GitHub Actions runs of the PR's head
+commit, which needs *Actions: read* on the PAT, and says `checks: unknown`
+when neither answers. The `needs-human` label is created when the repo
+lacks it, so a human can hand a PR back with it. A gh failure turns a
+section into `unknown (gh failed)` instead of failing the loop.
+
 Push to a phone via [ntfy.sh](https://ntfy.sh) (subscribe to the topic in the
-ntfy app; pick an unguessable topic name — whoever knows it can read and post):
+ntfy app). The topic is the whole credential: whoever knows it can read and
+post. It lives in the Keychain, not in `config.json`: name it under
+`keychain.notifySecrets` (ENV_NAME -> Keychain service) and use the variable
+in the command. The launcher reads each entry inside the tmux command like
+the tokens, and only the notify command gets it, never the agent. `check`
+warns when the command names an ntfy topic in plain text.
+
+```sh
+security add-generic-password -U -s sandcastle.ntfy.topic -a "$USER" -w "sandcastle-$(openssl rand -hex 12)"
+```
 
 ```json
-"notify": "curl -s -m 5 -H \"Title: sandcastle $SANDCASTLE_PROJECT\" -d \"$SANDCASTLE_EVENT: $SANDCASTLE_MESSAGE\" ntfy.sh/my-unguessable-topic"
+"keychain": { "notifySecrets": { "NTFY_TOPIC": "sandcastle.ntfy.topic" } },
+"notify": "curl -s -m 5 -H \"Title: sandcastle $SANDCASTLE_PROJECT\" -d \"$SANDCASTLE_EVENT: $SANDCASTLE_MESSAGE\" ntfy.sh/$NTFY_TOPIC"
 ```
 
 Local banner when the loop runs on your own Mac:
@@ -397,8 +489,11 @@ the preflight (tools, Keychain entries, Docker daemon, the image (built when it 
 Code is older than the latest published one), `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
-`.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
-(agent). `stop` kills the session; the worktree and the batch branch stay. The
+`.sandcastle/logs/loop.log` (supervisor) and
+`.sandcastle/logs/<branch>-<loop start>-worker-<run>-<call>.log` (agent; review
+and fix rounds likewise, e.g. `...-20260926T081530Z-review-1.log`). The loop
+start (UTC) is in the name because run numbers restart at every `start`, so a
+restart on the same branch writes new files instead of appending to the old ones. `stop` kills the session; the worktree and the batch branch stay. The
 next `start` resumes the newest batch branch whose PR into `mainBranch` is
 still open (any day, so a batch under review keeps growing instead of a
 second PR opening beside it); with no open batch PR it starts today's branch.
@@ -424,11 +519,99 @@ the entry, and the supervisor puts the value into the agent environment
 under `<NAME>` (container env in Docker, process env in host mode). The
 values are never in `config.json`, in argv or in `loop.log`.
 
+### The agent's clone
+
+Sandcastle bind-mounts the git dir of the repo it works on into the container,
+read-write: the agent commits into it. A hook, a `core.hooksPath` or a
+`core.fsmonitor` command written there would run on the loop machine the next
+time something there calls git, with the Keychain unlocked. So in Docker mode
+the container never sees this repo's `.git`:
+
+- The agent works in a clone of its own, `.sandcastle/agent-repo/`
+  (gitignored; created on the first start, `--no-local`, so no object file is
+  shared with this repo). Its origin is this repo's origin; the agent pushes
+  there, and this repo only fetches. The batch branch and its worktree
+  (`.sandcastle/agent-repo/.sandcastle/worktrees/`) live in the clone.
+- Before every run and every `--review-only` start the supervisor rewrites the
+  clone's `.git/config` from scratch (origin, nothing else), deletes its hooks,
+  `info/attributes`, `config.worktree`, `commondir`, `objects/info/alternates`
+  and every worktree of the previous run (`.git/worktrees/` and
+  `.sandcastle/worktrees/`, so each run checks the batch branch out afresh
+  from the branch on origin), fetches origin and points its detached HEAD at
+  `origin/<mainBranch>`.
+- Every git call of the launcher and the supervisor on the loop machine, and
+  sandcastle's own (worktree add, fetch, commit collection), runs with
+  `core.hooksPath=/dev/null` and `core.fsmonitor=false` through
+  `GIT_CONFIG_COUNT`, so a hook the agent writes into the clone's git dir
+  during a run does not run on the host either.
+
+`check` names the clone. `status` reads the batch branch from it. Host mode is
+unchanged: no container, the agent works in a worktree of this repo and its
+git runs this repo's hooks.
+
+What the harness cannot close on its own: the clone's git dir is still
+writable from the container while the run lasts, and sandcastle runs a few
+git commands in it on the host after the container stops (the commits of the
+run). Hooks and fsmonitor are off for those; a filter driver or another
+command-carrying config key the agent wrote would still be read there. A
+read-only git mount has to come from sandcastle (see #77).
+
+### Network egress
+
+In Docker mode the agent container reaches the outside only through an
+allowlist proxy. The container sits on an internal Docker network,
+`sandcastle-egress-<project>`, with no route out and no outside DNS. The proxy
+container `sandcastle-egress-proxy-<project>` runs from the project's own image,
+sits on that network and on Docker's default bridge, and forwards only to
+allowed hosts. The agent gets `HTTPS_PROXY`, `HTTP_PROXY` (both cases),
+`NO_PROXY=localhost,127.0.0.1` and `NODE_USE_ENV_PROXY=1`, so git, gh, curl,
+npm, cargo, Claude Code and Node's `fetch` go through it. The supervisor
+starts the proxy before every agent run when it is not up (on its first run it
+replaces a proxy left from an earlier start, so a changed allowlist applies)
+and removes it when the loop exits.
+
+Allowed by default:
+
+- GitHub: `github.com`, `api.github.com`, `codeload.github.com`,
+  `uploads.github.com`, `*.githubusercontent.com`
+- Claude Code: `api.anthropic.com`, `claude.ai`, `platform.claude.com`
+- npm: `registry.npmjs.org`
+- crates.io: `crates.io`, `index.crates.io`, `static.crates.io`
+- the host of `telemetry.endpoint`, when telemetry is set
+
+A project whose setup or tests need more hosts adds them to the defaults:
+
+```json
+"egress": { "allow": ["*.supabase.co", "pypi.org", "files.pythonhosted.org"] }
+```
+
+An entry is a host name; `*.example.com` or `.example.com` allows its
+subdomains, not `example.com` itself. No scheme, port or path.
+
+A refused connection gets `403` and one JSON line (time, host, port, method)
+in `.sandcastle/logs/egress.log`. After every agent run the supervisor writes
+the hosts refused during that run, with counts, to `loop.log`
+(`Egress refused: example.com:443 (3). ...`). A red gate with such a line
+next to it usually means a missing `egress.allow` entry.
+
+`"egress": { "enabled": false }` turns the fence off: the container is back on
+Docker's default bridge with full outbound access. Host mode has no container
+and no fence. `check` prints which one applies and the effective allowlist.
+
+Only HTTP(S) through the proxy leaves the container: a client that ignores the
+proxy variables, SSH remotes (`git@github.com:`) and any other protocol fail.
+Claude Code's optional hosts (claude.ai MCP connectors through
+`mcp-proxy.anthropic.com`, the Datadog telemetry intake, `downloads.claude.ai`
+for the native auto-updater) are refused and show up in `egress.log`; add them
+to `egress.allow` if a project needs them.
+
 ## Prompt
 
 `prompt/core.md` is shared: context (open issues as number, title and
-labels; tracking issues with their bodies; recent commits), grounding (the
-picked issue is read with `gh issue view <N> --comments`), subagents (work
+labels; their bodies and comments under "Issue texts", each issue cut at
+20 000 characters, titles and text by trusted authors only; tracking issues with
+their bodies; recent commits), grounding (the picked issue is read from
+"Issue texts", never with `gh issue view`), subagents (work
 that can run in parallel or independently goes to `Agent` calls; commits,
 PR and issue close stay with the main agent), issue selection, workflow,
 rules, done. The repo's
@@ -437,6 +620,19 @@ repo: the gate command, test locations, what counts as documentation, repo
 rules (UI language, security boundaries, what only a human can verify). The
 assembled prompt is written to `.sandcastle/prompt.generated.md` at each
 supervisor start; do not edit it.
+
+Issue text reaches the agent only from trusted authors. A public repo lets
+anyone comment on a `ready-for-agent` issue, and a comment the agent reads is
+an instruction to it. At start the supervisor resolves `trustedAuthors` (or
+the repo owner) plus the login of the agent's GitHub token, logs the list in
+`loop.log`, and bakes it into the `jq` filters of the prompts' shell
+expressions: issue bodies, comments and tracking issue bodies by anyone else
+are replaced by a note (`(3 comments by other users not shown.)`), and the
+review phase's context of the batch's issues gets the same filter
+(`commentsNotShown`). The prompts tell both agents never to read issue text
+through `gh issue view` or the API. When no login resolves (no
+`trustedAuthors`, `gh repo view` failing), the supervisor stops instead of
+running an agent that sees no issue text.
 
 The core also carries what "done" means: an issue's numbered items are its
 done-list (a partial leaves the issue open with a comment naming the item),
@@ -543,6 +739,16 @@ itself: it compares the image's creation time with the mtime of
 `.sandcastle/Dockerfile` and rebuilds when the file is newer.
 
 ## Troubleshooting
+
+- **The batch branch is not in this repo after a run.** In Docker mode the
+  agent commits in `.sandcastle/agent-repo/` and pushes to origin; `git fetch
+  origin` here brings the branch. The worktrees under `.sandcastle/worktrees/`
+  and a local batch branch from releases before 0.14.0 are no longer used:
+  `rm -rf .sandcastle/worktrees && git worktree prune`.
+- **`fatal: could not read Username` or a fetch failure at run start.** The
+  supervisor fetches origin into the agent's clone before every run with the
+  loop machine's git credentials, like `start` does for `mainBranch`; a failed
+  fetch fails the run and backs off. Check `git fetch origin` in the repo.
 
 - **`git push` → 403 while `gh auth status` looks fine.** The PAT the container
   holds cannot write to this repo. Check from inside the running container,

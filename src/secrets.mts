@@ -7,34 +7,78 @@ import type { HarnessConfig } from "./config.mts";
 // exports it under a launcher-private name; the supervisor moves it into the
 // agent environment under ENV_NAME. The value is never in config.json, argv
 // or the log.
+//
+// Secrets of the notify command (`keychain.notifySecrets`, e.g. the ntfy
+// topic, which lets anyone who knows it read and post) travel the same way
+// under a prefix of their own and reach the notify command's environment
+// only, never the agent's.
 
 /** Prefix of the environment variables the launcher hands the secrets over in. */
 export const SECRET_ENV_PREFIX = "SANDCASTLE_SECRET_";
 
+/** Prefix of the environment variables the launcher hands the notify secrets over in. */
+const NOTIFY_SECRET_ENV_PREFIX = "SANDCASTLE_NOTIFY_SECRET_";
+
 /** Environment names the harness sets itself; a secret must not shadow them. */
 export const RESERVED_SECRET_NAMES = ["CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"];
 
-export function secretEnvName(name: string): string {
-  return `${SECRET_ENV_PREFIX}${name}`;
+/** The config field a set of secrets comes from; it decides the prefix they travel under. */
+export type SecretKind = "sandboxSecrets" | "notifySecrets";
+
+const PREFIX: Record<SecretKind, string> = {
+  sandboxSecrets: SECRET_ENV_PREFIX,
+  notifySecrets: NOTIFY_SECRET_ENV_PREFIX,
+};
+
+export function secretEnvName(name: string, kind: SecretKind = "sandboxSecrets"): string {
+  return `${PREFIX[kind]}${name}`;
 }
 
 /** Shell lines for the tmux command: one Keychain read per entry. */
-export function secretExportLines(secrets: Record<string, string>): string[] {
-  return Object.entries(secrets).map(([name, service]) => `export ${secretEnvName(name)}="$(security find-generic-password -s '${service}' -w)"`);
+export function secretExportLines(
+  secrets: Record<string, string>,
+  kind: SecretKind = "sandboxSecrets",
+): string[] {
+  return Object.entries(secrets).map(
+    ([name, service]) =>
+      `export ${secretEnvName(name, kind)}="$(security find-generic-password -s '${service}' -w)"`,
+  );
 }
 
 /**
  * Shell condition that is true when any entry came back empty, and the
  * message naming the entry: an empty secret fails `start` the way an empty
- * token does, instead of reaching the agent as "".
+ * token does, instead of reaching the agent or the notify command as "".
  */
-export function secretGuardLines(secrets: Record<string, string>, logPath: string): string[] {
+export function secretGuardLines(
+  secrets: Record<string, string>,
+  logPath: string,
+  kind: SecretKind = "sandboxSecrets",
+): string[] {
   return Object.entries(secrets).flatMap(([name, service]) => [
-    `if [ -z "$${secretEnvName(name)}" ]; then`,
-    `  echo 'Keychain read failed inside the tmux session for sandboxSecrets.${name} (${service}); unlock the login keychain and rerun sandcastle-loop start' | tee -a ${logPath} >&2`,
+    `if [ -z "$${secretEnvName(name, kind)}" ]; then`,
+    `  echo 'Keychain read failed inside the tmux session for ${kind}.${name} (${service}); unlock the login keychain and rerun sandcastle-loop start' | tee -a ${logPath} >&2`,
     `  exit 1`,
     `fi`,
   ]);
+}
+
+function secretEnv(
+  secrets: Record<string, string>,
+  kind: SecretKind,
+  env: NodeJS.ProcessEnv,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, service] of Object.entries(secrets)) {
+    const value = env[secretEnvName(name, kind)];
+    if (!value) {
+      throw new Error(
+        `${kind}.${name} (Keychain ${service}) is empty; the launcher reads it from the Keychain inside the tmux command`,
+      );
+    }
+    out[name] = value;
+  }
+  return out;
 }
 
 /**
@@ -43,14 +87,23 @@ export function secretGuardLines(secrets: Record<string, string>, logPath: strin
  * the entry, so a test that needs the credential cannot run without it
  * and fail with a puzzle instead.
  */
-export function secretEnvForAgent(config: HarnessConfig, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [name, service] of Object.entries(config.keychain.sandboxSecrets)) {
-    const value = env[secretEnvName(name)];
-    if (!value) {
-      throw new Error(`sandboxSecrets.${name} (Keychain ${service}) is empty; the launcher reads it from the Keychain inside the tmux command`);
-    }
-    out[name] = value;
-  }
+export function secretEnvForAgent(
+  config: HarnessConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return secretEnv(config.keychain.sandboxSecrets, "sandboxSecrets", env);
+}
+
+/**
+ * The notify command's share: ENV_NAME -> value, like secretEnvForAgent.
+ * The launcher-private variables are removed from `env`, so an agent that
+ * inherits the process environment (host mode) never sees them.
+ */
+export function takeNotifySecrets(
+  config: HarnessConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const out = secretEnv(config.keychain.notifySecrets, "notifySecrets", env);
+  for (const name of Object.keys(out)) delete env[secretEnvName(name, "notifySecrets")];
   return out;
 }

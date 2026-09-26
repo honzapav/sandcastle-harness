@@ -10,13 +10,18 @@ test("recognizes the limit wordings", () => {
     "You've hit your session limit · resets 11:30pm (UTC)",
     "API Error: 429 Too Many Requests",
     "The API is overloaded",
+    "You've hit your monthly spend limit",
   ]) {
     assert.equal(isLimitError(text), true, text);
   }
 });
 
 test("ignores ordinary failures", () => {
-  for (const text of ["TypeError: x is undefined", "gate failed: 3 tests red", "Permission denied (403)"]) {
+  for (const text of [
+    "TypeError: x is undefined",
+    "gate failed: 3 tests red",
+    "Permission denied (403)",
+  ]) {
     assert.equal(isLimitError(text), false, text);
   }
 });

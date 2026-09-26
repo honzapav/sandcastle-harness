@@ -1,8 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { isLogin } from "./authors.mts";
+import { type EgressConfig, isEgressHost } from "./egress.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
-import { RESERVED_SECRET_NAMES } from "./secrets.mts";
+import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
 import type { TelemetryConfig } from "./telemetry.mts";
 
 // Per-repo behaviour of the loop. Everything else (launcher, supervisor,
@@ -35,6 +37,12 @@ export interface HarnessConfig {
      * agent as environment; never in config.json, argv or the log.
      */
     sandboxSecrets: Record<string, string>;
+    /**
+     * Secrets of the notify command, ENV_NAME -> Keychain service (e.g. the
+     * ntfy topic): read like sandboxSecrets, handed to the notify command's
+     * environment only, never the agent's.
+     */
+    notifySecrets: Record<string, string>;
   };
   /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
   model: string;
@@ -75,6 +83,8 @@ export interface HarnessConfig {
     agent: string;
     /** Added to every issue the agent closes, for the same reason. */
     closedByAgent: string;
+    /** Added by the harness to a PR whose review findings outlived the last fix round. */
+    needsHuman: string;
   };
   /**
    * Token prices in USD per million tokens, keyed by model id, overriding the
@@ -83,6 +93,12 @@ export interface HarnessConfig {
   pricing: Record<string, ModelPrice>;
   /** Commit message prefix; also the completion marker's grep key. */
   commitPrefix: string;
+  /**
+   * GitHub logins whose issue bodies and comments the prompts show the agent
+   * and the reviewer; the agent's own login is always added. Unset: the repo
+   * owner, resolved at start.
+   */
+  trustedAuthors?: string[];
   /**
    * Values for the optional sentences of the prompt core. A value that is
    * absent removes its sentence from the prompt, so no project carries a rule
@@ -131,6 +147,14 @@ export interface HarnessConfig {
     prompt?: string;
     /** `run` (default): review when a run's implementation phase ends. `issue`: after every issue. */
     when: "run" | "issue";
+    /**
+     * Fix rounds per review phase, 0 to MAX_FIX_ROUNDS: blocking and major
+     * findings and red checks go back to the implementation model on the same
+     * branch, then the PRs are reviewed again. After the last round a PR with
+     * findings left gets `labels.needsHuman`. 0: blocking findings become
+     * issues, as before 0.14.
+     */
+    fixRounds: number;
   };
   /** OTLP export of the agent's own metrics and events. Unset: no telemetry. */
   telemetry?: TelemetryConfig;
@@ -140,11 +164,18 @@ export interface HarnessConfig {
    * in SANDCASTLE_EVENT/MESSAGE/PROJECT/BRANCH/RUN. Unset: no notifications.
    */
   notify?: string;
+  /**
+   * Docker mode: the agent container reaches the outside only through an
+   * allowlist proxy (egress.mts). `enabled` defaults to true; `allow` adds
+   * hosts to the defaults.
+   */
+  egress: EgressConfig;
 }
 
 export const CONFIG_PATH = ".sandcastle/config.json";
 export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
 export const GENERATED_REVIEW_PROMPT_PATH = ".sandcastle/prompt.review.generated.md";
+export const GENERATED_FIX_PROMPT_PATH = ".sandcastle/prompt.fix.generated.md";
 export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
 /** Set by `start --review-only`: skip the implementation phase. */
 export const REVIEW_ONLY_ENV = "SANDCASTLE_REVIEW_ONLY";
@@ -171,6 +202,7 @@ const DEFAULTS = {
     blocked: "agent-blocked",
     agent: "agent",
     closedByAgent: "closed-by-agent",
+    needsHuman: "needs-human",
   },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
@@ -185,7 +217,11 @@ const DEFAULT_REVIEW = {
   model: "claude-fable-5-1",
   fallbackModel: "opus",
   when: "run",
+  fixRounds: 2,
 } as const;
+
+/** Upper bound of review.fixRounds: a finding two fixes did not clear needs a human. */
+const MAX_FIX_ROUNDS = 2;
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -213,6 +249,7 @@ export const KNOWN_KEYS = {
     "labels",
     "pricing",
     "commitPrefix",
+    "trustedAuthors",
     "promptVars",
     "promptProject",
     "instructionsFile",
@@ -222,13 +259,15 @@ export const KNOWN_KEYS = {
     "review",
     "telemetry",
     "notify",
+    "egress",
   ],
-  keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets"],
-  labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent"],
+  keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets", "notifySecrets"],
+  labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent", "needsHuman"],
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
-  review: ["model", "fallbackModel", "prompt", "when"],
+  review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
+  egress: ["enabled", "allow"],
 } as const;
 
 function rejectUnknownKeys(
@@ -301,25 +340,31 @@ function claudeTokens(value: unknown): Record<string, string> {
 
 const SECRET_NAME_RE = /^[A-Z_]+$/;
 
-function sandboxSecrets(value: unknown): Record<string, string> {
+function secrets(value: unknown, field: SecretKind): Record<string, string> {
   if (value === undefined) return {};
   if (!isRecord(value))
     throw new ConfigError(
-      "keychain.sandboxSecrets must be an object of ENV_NAME -> Keychain service name",
+      `keychain.${field} must be an object of ENV_NAME -> Keychain service name`,
     );
   const out: Record<string, string> = {};
   for (const [name, service] of Object.entries(value)) {
     if (!SECRET_NAME_RE.test(name)) {
       throw new ConfigError(
-        `keychain.sandboxSecrets key '${name}' must match /^[A-Z_]+$/ (it is an environment variable name)`,
+        `keychain.${field} key '${name}' must match /^[A-Z_]+$/ (it is an environment variable name)`,
       );
     }
     if (RESERVED_SECRET_NAMES.includes(name)) {
       throw new ConfigError(
-        `keychain.sandboxSecrets.${name} is set by the harness itself (keychain.claudeToken, keychain.githubToken)`,
+        `keychain.${field}.${name} is set by the harness itself (keychain.claudeToken, keychain.githubToken)`,
       );
     }
-    out[name] = nonEmptyString(service, `keychain.sandboxSecrets.${name}`);
+    // The notify command's own variables (SANDCASTLE_EVENT, ...) win anyway.
+    if (field === "notifySecrets" && name.startsWith("SANDCASTLE_")) {
+      throw new ConfigError(
+        `keychain.notifySecrets.${name}: SANDCASTLE_* names are the harness's own notify variables`,
+      );
+    }
+    out[name] = nonEmptyString(service, `keychain.${field}.${name}`);
   }
   return out;
 }
@@ -380,6 +425,14 @@ function review(value: unknown): HarnessConfig["review"] {
   const when = value.when === undefined ? "run" : value.when;
   if (when !== "run" && when !== "issue")
     throw new ConfigError('review.when must be "run" or "issue"');
+  const fixRounds = value.fixRounds === undefined ? DEFAULT_REVIEW.fixRounds : value.fixRounds;
+  if (
+    typeof fixRounds !== "number" ||
+    !Number.isInteger(fixRounds) ||
+    fixRounds < 0 ||
+    fixRounds > MAX_FIX_ROUNDS
+  )
+    throw new ConfigError(`review.fixRounds must be an integer from 0 to ${MAX_FIX_ROUNDS}`);
   return {
     model: nonEmptyString(value.model, "review.model"),
     ...(value.fallbackModel === undefined
@@ -389,6 +442,7 @@ function review(value: unknown): HarnessConfig["review"] {
       ? {}
       : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
     when,
+    fixRounds,
   };
 }
 
@@ -422,6 +476,34 @@ function telemetry(value: unknown): TelemetryConfig | undefined {
     resourceAttributes: attributesRaw as Record<string, string>,
     logUserPrompts,
   };
+}
+
+function egress(value: unknown): EgressConfig {
+  if (value === undefined) return { enabled: true, allow: [] };
+  if (!isRecord(value)) throw new ConfigError("egress must be an object with enabled and/or allow");
+  rejectUnknownKeys(value, KNOWN_KEYS.egress, "egress");
+  const enabled = value.enabled === undefined ? true : value.enabled;
+  if (typeof enabled !== "boolean") throw new ConfigError("egress.enabled must be a boolean");
+  const allow = stringList(value.allow, "egress.allow");
+  const invalid = allow.filter((host) => !isEgressHost(host));
+  if (invalid.length > 0)
+    throw new ConfigError(
+      `egress.allow: not a host name (host, *.domain or .domain; no scheme, port or path): ${invalid.join(", ")}`,
+    );
+  return { enabled, allow };
+}
+
+function trustedAuthors(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  const list = stringList(value, "trustedAuthors");
+  if (list.length === 0)
+    throw new ConfigError(
+      "trustedAuthors must name at least one GitHub login; leave it out for the repo owner",
+    );
+  const invalid = list.filter((login) => !isLogin(login));
+  if (invalid.length > 0)
+    throw new ConfigError(`trustedAuthors: not a GitHub login: ${invalid.join(", ")}`);
+  return list;
 }
 
 function promptVars(value: unknown): HarnessConfig["promptVars"] {
@@ -482,7 +564,8 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     ),
     claudeTokens: claudeTokens(keychainRaw.claudeTokens),
     githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
-    sandboxSecrets: sandboxSecrets(keychainRaw.sandboxSecrets),
+    sandboxSecrets: secrets(keychainRaw.sandboxSecrets, "sandboxSecrets"),
+    notifySecrets: secrets(keychainRaw.notifySecrets, "notifySecrets"),
   };
 
   const labelsRaw = raw.labels === undefined ? {} : raw.labels;
@@ -498,6 +581,11 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       labelsRaw.closedByAgent,
       "labels.closedByAgent",
       DEFAULTS.labels.closedByAgent,
+    ),
+    needsHuman: nonEmptyString(
+      labelsRaw.needsHuman,
+      "labels.needsHuman",
+      DEFAULTS.labels.needsHuman,
     ),
   };
 
@@ -540,6 +628,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     labels,
     pricing: pricing(raw.pricing),
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
+    trustedAuthors: trustedAuthors(raw.trustedAuthors),
     promptVars: promptVars(raw.promptVars),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
     instructionsFile: nonEmptyString(
@@ -553,6 +642,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     review: review(raw.review),
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
+    egress: egress(raw.egress),
   };
 }
 

@@ -4,8 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL } from "./prompt.mts";
-import { type AgentRunResult, runSupervisor, type SupervisorDeps } from "./supervisor.mts";
+import {
+  COMPLETE_SIGNAL,
+  FIX_DONE_SIGNAL,
+  FIX_NEEDED_SIGNAL,
+  ISSUE_DONE_SIGNAL,
+  REVIEW_DONE_SIGNAL,
+} from "./prompt.mts";
+import {
+  type AgentRunResult,
+  agentLogPath,
+  runSupervisor,
+  type SupervisorDeps,
+} from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
@@ -70,6 +81,17 @@ const baseDeps = {
   },
   sleep: async () => {},
   openPullRequestHeads: () => [] as string[],
+  ghOutput: (args: string[]) => (args[0] === "api" ? "sandcastle-bot" : "honzapav"),
+  // Docker mode clones the repo; agentrepo.test.mts covers the clone itself.
+  prepareAgentRepo: (root: string) => root,
+  // Docker mode fences the container behind a proxy; egress.test.mts covers it.
+  egress: {
+    network: "sandcastle-egress-test",
+    ensure: () => {},
+    stop: () => {},
+    mark: () => 0,
+    refusalsSince: () => undefined,
+  },
 };
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
@@ -92,6 +114,7 @@ test("notifies run-started, run-finished and complete before exiting 0", async (
     "issue-done 1/2 testproj",
     "run-finished 1/2 testproj",
     "complete 1/2 testproj",
+    "batch-summary 1/2 testproj",
   ]);
 });
 
@@ -107,6 +130,7 @@ test("notifies stopped when maxRuns is exhausted", async () => {
     "issue-done 1/1 testproj",
     "run-finished 1/1 testproj",
     "stopped 1/1 testproj",
+    "batch-summary 1/1 testproj",
   ]);
 });
 
@@ -131,6 +155,7 @@ test("notifies run-failed and limit-wait, then continues", async () => {
     "issue-done 2/3 testproj",
     "run-finished 2/3 testproj",
     "complete 2/3 testproj",
+    "batch-summary 2/3 testproj",
   ]);
 });
 
@@ -155,6 +180,7 @@ test("an authentication failure stops the loop at once instead of backing off", 
     "run-started 1/3 testproj",
     "run-failed 1/3 testproj",
     "stopped 1/3 testproj",
+    "batch-summary 1/3 testproj",
   ]);
   assert.deepEqual(sleeps, []);
 });
@@ -185,6 +211,7 @@ test("limit wording in the output of a finished run is not a limit", async () =>
     "issue-done 2/2 testproj",
     "run-finished 2/2 testproj",
     "complete 2/2 testproj",
+    "batch-summary 2/2 testproj",
   ]);
 });
 
@@ -216,6 +243,7 @@ test("maxHours stops the loop instead of starting a run past the deadline", asyn
     "issue-done 2/5",
     "run-finished 2/5",
     "stopped 3/5",
+    "batch-summary 3/5",
   ]);
 });
 
@@ -247,7 +275,12 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
     }),
     (e: unknown) => e instanceof ExitError && e.code === 1,
   );
-  assert.deepEqual(eventLines(events), ["run-started 1/5", "run-failed 1/5", "stopped 1/5"]);
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/5",
+    "run-failed 1/5",
+    "stopped 1/5",
+    "batch-summary 1/5",
+  ]);
   assert.deepEqual(sleeps, [], "the 30-minute fallback wait would end past the 1-hour deadline");
 });
 
@@ -312,6 +345,7 @@ test("host mode runs the agent without a container, with a private Claude config
   await assert.rejects(
     runSupervisor(config, root, {
       ...baseDeps,
+      prepareAgentRepo: () => assert.fail("host mode must not clone"),
       runAgent: async (options) => {
         seen = options;
         return okResult();
@@ -322,6 +356,8 @@ test("host mode runs the agent without a container, with a private Claude config
   assert.ok(seen);
   const sandbox = seen.sandbox as unknown as { tag: string; env: Record<string, string> };
   assert.equal(sandbox.tag, "none");
+  // No container, no clone: the agent works in the host repo.
+  assert.equal(seen.cwd, root);
   assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, join(root, ".sandcastle", "claude-home"));
   assert.equal(sandbox.env.GH_TOKEN, process.env.GH_TOKEN);
   assert.ok(existsSync(join(root, ".sandcastle", "claude-home")));
@@ -368,6 +404,37 @@ test("docker mode keeps the container sandbox and gh auth setup-git", async () =
   assert.match(commands[1], /\$HOME\/\.claude\/close-guard\.mjs/);
   assert.equal(commands[2], "npm ci");
   assert.ok(!existsSync(join(root, ".sandcastle", "claude-home")));
+});
+
+test("docker mode runs the agent in its own clone, host git hardened", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const clone = join(root, "clone");
+  const prepared: string[] = [];
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      prepareAgentRepo: (repoRoot, mainBranch) => {
+        prepared.push(`${repoRoot} ${mainBranch}`);
+        return clone;
+      },
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(prepared, [`${root} main`]);
+  assert.equal(seen?.cwd, clone);
+  const count = Number(process.env.GIT_CONFIG_COUNT);
+  const pairs = Array.from(
+    { length: count },
+    (_, i) => `${process.env[`GIT_CONFIG_KEY_${i}`]}=${process.env[`GIT_CONFIG_VALUE_${i}`]}`,
+  );
+  assert.ok(pairs.includes("core.hooksPath=/dev/null"));
+  assert.ok(pairs.includes("core.fsmonitor=false"));
 });
 
 test("logs one usage line per iteration and totals the run", async () => {
@@ -434,7 +501,11 @@ test("logs one usage line per iteration and totals the run", async () => {
   assert.ok(
     finished?.includes("in=2000 cacheWrite=2000 cacheRead=3000 out=4000 total=11000 cost=$0.05"),
   );
-  assert.ok(lines.at(-1)?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"));
+  assert.ok(
+    lines
+      .find((l) => l.startsWith("complete|"))
+      ?.startsWith("complete|Agent reported COMPLETE, backlog empty. in=2000"),
+  );
 });
 
 test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends the loop", async () => {
@@ -463,6 +534,7 @@ test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends th
     "issue-done 1/2 testproj",
     "run-finished 1/2 testproj",
     "complete 1/2 testproj",
+    "batch-summary 1/2 testproj",
   ]);
 });
 
@@ -491,7 +563,14 @@ test("a run ends when maxIterations issues are done, and the next run starts", a
   assert.equal(calls, 4);
   assert.deepEqual(
     eventLines(events).filter((l) => !l.startsWith("issue-done")),
-    ["run-started 1/2", "run-finished 1/2", "run-started 2/2", "run-finished 2/2", "stopped 2/2"],
+    [
+      "run-started 1/2",
+      "run-finished 1/2",
+      "run-started 2/2",
+      "run-finished 2/2",
+      "stopped 2/2",
+      "batch-summary 2/2",
+    ],
   );
 });
 
@@ -515,6 +594,46 @@ test("both signals are handed to the agent run", async () => {
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.deepEqual(seen?.completionSignal, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
+});
+
+test("agent log names carry the loop start, so a restart on the same branch opens new files", async () => {
+  assert.equal(
+    agentLogPath(
+      "/repo",
+      "ralph/backlog-2026-09-26",
+      new Date("2026-09-26T08:15:30.123Z"),
+      "worker-1-1",
+    ),
+    "/repo/.sandcastle/logs/ralph-backlog-2026-09-26-20260926T081530Z-worker-1-1.log",
+  );
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+  });
+  const loopStart = async (clock: number): Promise<string[]> => {
+    const paths: string[] = [];
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        now: () => clock,
+        runAgent: async (options) => {
+          paths.push((options.logging as { path: string }).path);
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+    return paths;
+  };
+  const first = await loopStart(Date.parse("2026-09-26T08:00:00Z"));
+  const second = await loopStart(Date.parse("2026-09-26T09:30:00Z"));
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 1);
+  assert.match(first[0], /-20260926T080000Z-worker-1-1\.log$/);
+  assert.match(second[0], /-20260926T093000Z-worker-1-1\.log$/);
 });
 
 // The stream callback and the abort signal are sandcastle's; the stub below
@@ -557,6 +676,7 @@ test("an agent that keeps working after closing its issue is aborted, and the lo
     "issue-done 1/1 testproj",
     "run-finished 1/1 testproj",
     "complete 1/1 testproj",
+    "batch-summary 1/1 testproj",
   ]);
 });
 
@@ -576,6 +696,7 @@ test("a failure that is not our abort is still a failed run", async () => {
     "run-started 1/1 testproj",
     "run-failed 1/1 testproj",
     "stopped 1/1 testproj",
+    "batch-summary 1/1 testproj",
   ]);
 });
 
@@ -814,6 +935,7 @@ const reviewConfig = (
   when: "run" | "issue",
   events: string,
   fallbackModel?: string,
+  fixRounds?: number,
 ) =>
   normalizeConfig({
     project: "reviewproj",
@@ -823,7 +945,12 @@ const reviewConfig = (
     },
     maxIterations: 2,
     maxRuns: 1,
-    review: { model: "claude-opus-5", when, ...(fallbackModel ? { fallbackModel } : {}) },
+    review: {
+      model: "claude-opus-5",
+      when,
+      ...(fallbackModel ? { fallbackModel } : {}),
+      ...(fixRounds === undefined ? {} : { fixRounds }),
+    },
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
   });
 
@@ -847,7 +974,8 @@ test("the review phase runs as its own session on the start token, with its own 
   assert.equal(seen.length, 2);
   const review = seen[1];
   assert.match(review.promptFile ?? "", /prompt\.review\.generated\.md$/);
-  assert.equal(review.completionSignal, REVIEW_DONE_SIGNAL);
+  // The fix signal first: sandcastle takes the first one the output contains.
+  assert.deepEqual(review.completionSignal, [FIX_NEEDED_SIGNAL, REVIEW_DONE_SIGNAL]);
   assert.equal(review.maxIterations, 1);
   const env = (review.sandbox as unknown as { env: Record<string, string> }).env;
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, process.env.CLAUDE_CODE_OAUTH_TOKEN);
@@ -858,6 +986,50 @@ test("the review phase runs as its own session on the start token, with its own 
   assert.ok(
     lines.findIndex((l) => l.startsWith("review-started|")) >
       lines.findIndex((l) => l.startsWith("run-finished|")),
+  );
+});
+
+test("the review covers the batch PR and the side-branch PRs the agent opened or pushed to", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  let branch = "";
+  let reviewPrompt = "";
+  let listed = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput: (args) => {
+        if (args[0] !== "pr") return baseDeps.ghOutput(args);
+        listed += 1;
+        const open = [
+          { number: 3, headRefName: "feature/human", headRefOid: "h1" },
+          {
+            number: 4,
+            headRefName: "feature/agent-pushed",
+            headRefOid: listed === 1 ? "p1" : "p2",
+          },
+        ];
+        if (listed > 1) {
+          open.push({ number: 9, headRefName: branch, headRefOid: "b1" });
+          open.push({ number: 12, headRefName: "ralph/side-462", headRefOid: "s1" });
+        }
+        return JSON.stringify(open);
+      },
+      runAgent: async (options) => {
+        if (!options.promptFile?.includes("review")) {
+          branch = (options.branchStrategy as { branch: string }).branch;
+          return okResult();
+        }
+        reviewPrompt = readFileSync(options.promptFile, "utf8");
+        return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.match(reviewPrompt, /for pr in 4 9 12; do gh pr view/);
+  assert.ok(
+    eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("PRs #4 #9 #12")),
   );
 });
 
@@ -1005,6 +1177,275 @@ test("review.when=issue reviews after every issue", async () => {
   assert.equal(eventLines(events).filter((l) => l.startsWith("review-started|")).length, 2);
 });
 
+const fixNeeded = (prs: string): AgentRunResult => ({
+  stdout: `review posted\n<fix-prs>${prs}</fix-prs>\n${FIX_NEEDED_SIGNAL}`,
+  completionSignal: FIX_NEEDED_SIGNAL,
+  iterations: [{}],
+  commits: [],
+});
+const reviewDone = (): AgentRunResult => ({
+  stdout: "",
+  completionSignal: REVIEW_DONE_SIGNAL,
+  iterations: [{}],
+  commits: [],
+});
+const fixDone = (): AgentRunResult => ({
+  stdout: "",
+  completionSignal: FIX_DONE_SIGNAL,
+  iterations: [{}],
+  commits: [],
+});
+const phaseOf = (options: { promptFile?: string }) =>
+  options.promptFile?.includes("review")
+    ? "review"
+    : options.promptFile?.includes("fix")
+      ? "fix"
+      : "implement";
+
+test("blocking or major findings start a fix round on the same branch, then a new review", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  const ghCalls: string[][] = [];
+  let fixPrompt = "";
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      runAgent: async (options) => {
+        seen.push(options);
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") {
+          fixPrompt = readFileSync(options.promptFile ?? "", "utf8");
+          return fixDone();
+        }
+        return seen.filter((o) => phaseOf(o) === "review").length === 1
+          ? fixNeeded("9")
+          : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(seen.map(phaseOf), ["implement", "review", "fix", "review"]);
+  const fix = seen[2];
+  assert.match(fix.promptFile ?? "", /prompt\.fix\.generated\.md$/);
+  assert.equal(fix.completionSignal, FIX_DONE_SIGNAL);
+  assert.equal(fix.maxIterations, 1);
+  assert.deepEqual(fix.branchStrategy, seen[0].branchStrategy);
+  assert.match(
+    fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command,
+    /--model 'claude-opus-5-5'/,
+  );
+  assert.match(fixPrompt, /for pr in 9; do gh pr view/);
+  assert.match(fixPrompt, /fix round 1 of 2/);
+  // The batch summary spans several lines; only each event's first one has the separator.
+  const lines = eventLines(events)
+    .filter((l) => l.includes("|"))
+    .map((l) => l.split("|")[0]);
+  assert.deepEqual(lines.slice(lines.indexOf("run-finished")), [
+    "run-finished",
+    "review-started",
+    "review-finished",
+    "fix-started",
+    "fix-finished",
+    "review-started",
+    "review-finished",
+    "complete",
+    "batch-summary",
+  ]);
+  assert.ok(eventLines(events).some((l) => l.startsWith("fix-finished|Iteration 1/2 phase=fix")));
+  assert.deepEqual(ghCalls, []);
+});
+
+test("findings left after the last fix round label the PR needs-human with the open findings", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const phases: string[] = [];
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      ghOutput: (args) =>
+        args[0] === "pr" && args[1] === "view"
+          ? "blocking: src/a.ts:3 still wrong\nminor: naming"
+          : baseDeps.ghOutput(args),
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("12 9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  // Two fix rounds, a review after each, and no third.
+  assert.deepEqual(phases, ["implement", "review", "fix", "review", "fix", "review"]);
+  assert.deepEqual(
+    ghCalls.filter((c) => c[1] === "edit"),
+    [
+      ["pr", "edit", "9", "--add-label", "needs-human"],
+      ["pr", "edit", "12", "--add-label", "needs-human"],
+    ],
+  );
+  const comment = ghCalls.find((c) => c[1] === "comment" && c[2] === "9");
+  assert.ok(comment);
+  assert.match(comment[4], /after 2 fix rounds; labelled `needs-human`/);
+  assert.match(comment[4], /> blocking: src\/a\.ts:3 still wrong\n> minor: naming/);
+  assert.ok(
+    eventLines(events).some(
+      (l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 labelled needs-human"),
+    ),
+  );
+});
+
+test("a repo without the needs-human label gets it created", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 1);
+  const ghCalls: string[][] = [];
+  let labelExists = false;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => {
+        ghCalls.push(args);
+        if (args[0] === "label") labelExists = true;
+        if (args[1] === "edit" && !labelExists)
+          throw new Error("could not add label: 'needs-human' not found");
+      },
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(
+    ghCalls.map((c) => c.slice(0, 3)),
+    [
+      ["pr", "edit", "9"],
+      ["label", "create", "needs-human"],
+      ["pr", "edit", "9"],
+      ["pr", "comment", "9"],
+    ],
+  );
+  assert.ok(
+    eventLines(events).some(
+      (l) => l.startsWith("needs-human|") && l.includes("after 1 fix round;"),
+    ),
+  );
+});
+
+test("a failed fix round hands the PR to a human instead of reviewing again", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const phases: string[] = [];
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") throw new Error("container died");
+        return fixNeeded("9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(phases, ["implement", "review", "fix"]);
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("fix-failed|Fix round 1 failed: container died")));
+  assert.ok(
+    lines.some((l) => l.startsWith("needs-human|Fix round 1 failed with review findings open")),
+  );
+  assert.ok(ghCalls.some((c) => c.join(" ") === "pr edit 9 --add-label needs-human"));
+});
+
+test("the loop ends with one batch summary: what merged, what waits and on what", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  let reviews = 0;
+  const ghOutput = (args: string[]): string => {
+    const call = args.join(" ");
+    if (call.startsWith("pr list --state merged"))
+      return JSON.stringify([{ number: 5, title: "fix(x): earlier batch" }]);
+    if (call.startsWith("pr list --state open"))
+      return JSON.stringify([
+        {
+          number: 9,
+          title: "feat(y): this batch",
+          headRefName: "test/supervisor-batch",
+          headRefOid: "a",
+          labels: [{ name: "agent" }],
+        },
+        { number: 12, title: "docs: by a human", headRefName: "docs", headRefOid: "b", labels: [] },
+      ]);
+    if (call.startsWith("pr checks 9"))
+      throw Object.assign(new Error("exit 1"), {
+        stdout: JSON.stringify([{ name: "test", bucket: "fail" }]),
+      });
+    return baseDeps.ghOutput(args);
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      gh: () => {},
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") return fixDone();
+        reviews++;
+        if (reviews === 1) return fixNeeded("9");
+        throw new Error("container died");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const text = readFileSync(events, "utf8");
+  assert.equal(text.split("\n").filter((l) => l.startsWith("batch-summary|")).length, 1);
+  const summary = text.slice(text.indexOf("batch-summary|"));
+  assert.equal(
+    summary.trim(),
+    [
+      "batch-summary|Batch test/supervisor-batch: complete, backlog empty.",
+      "Merged (1):",
+      "- #5 fix(x): earlier batch",
+      "Waiting for you (1):",
+      "- #9 feat(y): this batch: failed checks: test; fix round 1/2 not confirmed by a review",
+    ].join("\n"),
+  );
+});
+
+test("fixRounds 0 keeps the review single: one signal, no fix round", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 0);
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen.push(options);
+        return phaseOf(options) === "implement" ? okResult() : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(seen.map(phaseOf), ["implement", "review"]);
+  assert.equal(seen[1].completionSignal, REVIEW_DONE_SIGNAL);
+});
+
 test("--review-only reviews the batch and exits without implementing", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
@@ -1032,8 +1473,337 @@ test("--review-only reviews the batch and exits without implementing", async () 
   }
   assert.equal(seen.length, 1);
   assert.match(seen[0].promptFile ?? "", /prompt\.review\.generated\.md$/);
+  // The summary spans several lines; only each event's first one has the separator.
   assert.deepEqual(
-    eventLines(events).map((l) => l.split("|")[0]),
-    ["review-started", "review-finished"],
+    eventLines(events)
+      .filter((l) => l.includes("|"))
+      .map((l) => l.split("|")[0]),
+    ["review-started", "review-finished", "batch-summary"],
   );
+});
+
+test("the prompts filter issue text to the repo owner and the agent's own login", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  let agentRuns = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        agentRuns++;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(agentRuns, 1);
+  const prompt = readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8");
+  assert.match(prompt, /any\(\["honzapav","sandcastle-bot"\]\[\]; \. == \$l\)/);
+});
+
+test("refuses to start an agent when no trusted issue author resolves", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  let agentRuns = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput: () => {
+        throw new Error("gh: not logged in");
+      },
+      runAgent: async () => {
+        agentRuns++;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.equal(agentRuns, 0);
+});
+
+type RunOptions = Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0];
+
+/** Feeds the agent's streamed text to the supervisor, as sandcastle does while the agent runs. */
+function stream(options: RunOptions, message: string): void {
+  const logging = options.logging as { onAgentStreamEvent?: (event: unknown) => void } | undefined;
+  logging?.onAgentStreamEvent?.({ type: "text", message, iteration: 1, timestamp: new Date() });
+}
+
+const batchPrList = (prs: { number: number; head: string; oid: string }[]) =>
+  JSON.stringify(
+    prs.map((pr) => ({ number: pr.number, headRefName: pr.head, headRefOid: pr.oid })),
+  );
+
+test("a posted review whose worktree cleanup fails counts as finished, not failed", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 0);
+  const ghOutput = (args: string[]) => {
+    const call = args.join(" ");
+    if (call.startsWith("pr list --state open"))
+      return batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]);
+    if (call.startsWith("pr view 9 --json reviews"))
+      return new Date(Date.now() + 1000).toISOString();
+    return baseDeps.ghOutput(args);
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      runAgent: async (options) => {
+        if (phaseOf(options) === "implement") return okResult();
+        stream(options, `Review posted.\n${REVIEW_DONE_SIGNAL}`);
+        throw new Error(
+          "fatal: '/r/.sandcastle/agent-repo/.sandcastle/worktrees/test-supervisor-batch' is not a working tree",
+        );
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("review-finished|")));
+  assert.ok(!lines.some((l) => l.startsWith("review-failed|")));
+});
+
+test("a cleanup failure without a posted review is still a failed review", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 0);
+  const ghOutput = (args: string[]) => {
+    const call = args.join(" ");
+    if (call.startsWith("pr list --state open"))
+      return batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]);
+    if (call.startsWith("pr view 9 --json reviews")) return "2020-01-01T00:00:00Z";
+    return baseDeps.ghOutput(args);
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      runAgent: async (options) => {
+        if (phaseOf(options) === "implement") return okResult();
+        stream(options, REVIEW_DONE_SIGNAL);
+        throw new Error("fatal: '/r/wt' is not a working tree");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.ok(eventLines(events).some((l) => l.startsWith("review-failed|")));
+});
+
+test("a fix round whose worktree cleanup fails after FIX_DONE counts", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const phases: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: () => {},
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") {
+          stream(options, FIX_DONE_SIGNAL);
+          throw new Error("fatal: '/r/wt' is not a working tree");
+        }
+        return phases.filter((p) => p === "review").length === 1 ? fixNeeded("9") : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(phases, ["implement", "review", "fix", "review"]);
+  assert.ok(!eventLines(events).some((l) => l.startsWith("fix-failed|")));
+});
+
+test("a PR number the reviewer did not review gets no fix round", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const ghOutput = (args: string[]) =>
+    args.join(" ").startsWith("pr list --state open")
+      ? batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }])
+      : baseDeps.ghOutput(args);
+  let fixPrompt = "";
+  let reviews = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      gh: () => {},
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") {
+          fixPrompt = readFileSync(options.promptFile ?? "", "utf8");
+          return fixDone();
+        }
+        reviews++;
+        return reviews === 1 ? fixNeeded("9 9999") : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.match(fixPrompt, /for pr in 9; do gh pr view/);
+});
+
+test("a later review phase does not review a side PR again that nobody touched", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "issue", events);
+  let listed = 0;
+  const ghOutput = (args: string[]) => {
+    if (!args.join(" ").startsWith("pr list --state open")) return baseDeps.ghOutput(args);
+    listed++;
+    // Start: batch PR only. From the first review phase on: PR 12 opened in
+    // run 1, its head unchanged ever since.
+    return batchPrList(
+      listed === 1
+        ? [{ number: 9, head: "test/supervisor-batch", oid: "a" }]
+        : [
+            { number: 9, head: "test/supervisor-batch", oid: "a" },
+            { number: 12, head: "side", oid: "s" },
+          ],
+    );
+  };
+  const reviewPrompts: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput,
+      runAgent: async (options) => {
+        if (phaseOf(options) !== "review") return issueDoneResult();
+        reviewPrompts.push(readFileSync(options.promptFile ?? "", "utf8"));
+        return reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.equal(reviewPrompts.length, 2);
+  assert.match(reviewPrompts[0], /for pr in 9 12; do gh pr view/);
+  assert.match(reviewPrompts[1], /for pr in 9; do gh pr view/);
+});
+
+test("a monthly spend limit stops the worker loop instead of waiting it out", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 5);
+  const sleeps: number[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      sleep: async (ms) => void sleeps.push(ms),
+      runAgent: async () => {
+        throw new Error("claude-code exited with code 1:\nYou've hit your monthly spend limit");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(sleeps, []);
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/5 testproj",
+    "run-failed 1/5 testproj",
+    "stopped 1/5 testproj",
+    "batch-summary 1/5 testproj",
+  ]);
+});
+
+test("a stop by signal sends stopped and the batch summary", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 2);
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  let stopExit: unknown;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      onStopSignal: (handler) => {
+        onStop = handler;
+      },
+      runAgent: async () => {
+        // In production exit() ends the process inside the handler.
+        await onStop?.("SIGHUP").catch((e: unknown) => {
+          stopExit = e;
+        });
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.ok(stopExit instanceof ExitError && stopExit.code === 143);
+  assert.deepEqual(eventLines(events).slice(0, 3), [
+    "run-started 1/2 testproj",
+    "stopped 1/2 testproj",
+    "batch-summary 1/2 testproj",
+  ]);
+});
+
+test("docker mode starts the egress proxy before every agent run and logs what it refused", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 2);
+  const order: string[] = [];
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  const lines: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: string) => lines.push(line);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        egress: {
+          network: "sandcastle-egress-testproj",
+          ensure: () => order.push("ensure"),
+          stop: () => {},
+          mark: () => 7,
+          refusalsSince: (offset) => `Egress refused: example.com:443 (1) since ${offset}.`,
+        },
+        runAgent: async (options) => {
+          order.push("run");
+          seen = options;
+          return order.length > 2 ? okResult() : incompleteResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  assert.deepEqual(order, ["ensure", "run", "ensure", "run"]);
+  assert.equal(
+    lines.filter((line) => line.includes("Egress refused: example.com:443 (1) since 7.")).length,
+    2,
+  );
+  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  assert.equal(sandbox.env.HTTPS_PROXY, "http://egress-proxy:3128");
+  assert.equal(sandbox.env.NODE_USE_ENV_PROXY, "1");
+});
+
+test("egress off leaves the container on Docker's default network, without a proxy", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    egress: { enabled: false },
+  });
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      egress: {
+        network: "unused",
+        ensure: () => assert.fail("egress is off"),
+        stop: () => {},
+        mark: () => 0,
+        refusalsSince: () => undefined,
+      },
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  assert.equal(sandbox.env.HTTPS_PROXY, undefined);
 });

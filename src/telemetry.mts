@@ -23,8 +23,8 @@ export interface TelemetryContext {
   iteration: number;
   /** Claude token profile the loop runs on ("default" when started without one). */
   profile: string;
-  /** `implement` or `review`; the two phases run on different accounts and models. */
-  phase?: "implement" | "review";
+  /** `implement`, `review` or `fix` (a review's fix round, on the implementation model). */
+  phase?: "implement" | "review" | "fix";
   /** Header value read from the Keychain by the loop process. */
   header: string | undefined;
 }
@@ -50,7 +50,10 @@ export function resourceAttributes(config: TelemetryConfig, ctx: TelemetryContex
  * could not be read: a loop that cannot authenticate to the collector runs
  * without telemetry rather than not at all.
  */
-export function telemetryEnv(config: TelemetryConfig | undefined, ctx: TelemetryContext): Record<string, string> {
+export function telemetryEnv(
+  config: TelemetryConfig | undefined,
+  ctx: TelemetryContext,
+): Record<string, string> {
   if (!config || !ctx.header) return {};
   return {
     CLAUDE_CODE_ENABLE_TELEMETRY: "1",
