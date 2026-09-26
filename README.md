@@ -456,8 +456,11 @@ the preflight (tools, Keychain entries, Docker daemon, the image (built when it 
 Code is older than the latest published one), `hostPreStart`),
 then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
-`.sandcastle/logs/loop.log` (supervisor) and `.sandcastle/logs/<branch>-worker-N.log`
-(agent). `stop` kills the session; the worktree and the batch branch stay. The
+`.sandcastle/logs/loop.log` (supervisor) and
+`.sandcastle/logs/<branch>-<loop start>-worker-<run>-<call>.log` (agent; review
+and fix rounds likewise, e.g. `...-20260926T081530Z-review-1.log`). The loop
+start (UTC) is in the name because run numbers restart at every `start`, so a
+restart on the same branch writes new files instead of appending to the old ones. `stop` kills the session; the worktree and the batch branch stay. The
 next `start` resumes the newest batch branch whose PR into `mainBranch` is
 still open (any day, so a batch under review keeps growing instead of a
 second PR opening beside it); with no open batch PR it starts today's branch.

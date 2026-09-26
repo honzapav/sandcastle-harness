@@ -71,9 +71,13 @@ function branchTip(branch: string): string {
 
 // Sandcastle names its log file after the branch and the run name; the
 // supervisor has to build the same path itself because passing `logging` (for
-// the stream events) means passing the path too.
-export function agentLogPath(repoRoot: string, branch: string, name: string): string {
-  return resolve(repoRoot, ".sandcastle/logs", `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${name}.log`);
+// the stream events) means passing the path too. Run numbers restart at every
+// loop start and sandcastle appends to the file, so the loop start is part of
+// the name: a restart on the same branch opens new files instead of mixing
+// its sessions into the previous start's.
+export function agentLogPath(repoRoot: string, branch: string, loopStartedAt: Date, name: string): string {
+  const stamp = loopStartedAt.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  return resolve(repoRoot, ".sandcastle/logs", `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${stamp}-${name}.log`);
 }
 
 function requireToken(name: string): string {
@@ -372,7 +376,7 @@ export async function runSupervisor(
         idleTimeoutSeconds: config.idleTimeoutSeconds,
         completionSignal: reviewSignals,
         branchStrategy: { type: "branch", branch },
-        logging: { type: "file", path: agentLogPath(repoRoot, branch, name) },
+        logging: { type: "file", path: agentLogPath(repoRoot, branch, loopStartedAt, name) },
         hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
       });
       const reviewMs = Date.now() - startedAt;
@@ -442,7 +446,7 @@ export async function runSupervisor(
           idleTimeoutSeconds: config.idleTimeoutSeconds,
           completionSignal: FIX_DONE_SIGNAL,
           branchStrategy: { type: "branch", branch },
-          logging: { type: "file", path: agentLogPath(repoRoot, branch, name) },
+          logging: { type: "file", path: agentLogPath(repoRoot, branch, loopStartedAt, name) },
           hooks: { sandbox: { onSandboxReady: implementSetup } },
         });
         const usage = result.iterations.reduce((total, iteration) => addUsage(total, iteration.usage), ZERO_USAGE);
@@ -620,7 +624,7 @@ export async function runSupervisor(
             signal: controller.signal,
             logging: {
               type: "file",
-              path: agentLogPath(repoRoot, branch, name),
+              path: agentLogPath(repoRoot, branch, loopStartedAt, name),
               onAgentStreamEvent: (event) => {
                 if (!watcher.see(event)) return;
                 log(`Issue #${watcher.outcome.issue ?? "?"} is closed and the agent started new work; ending the iteration.`);

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Worker, review and fix logs carry the loop start in their name:
+  `.sandcastle/logs/<branch>-<YYYYMMDDTHHMMSSZ>-worker-<run>-<call>.log`.
+  Run numbers restart at every loop start and sandcastle appends, so a
+  restart on the same branch used to mix two starts' sessions in one file.
+  Older logs keep their names. No new config.
 - Usage counts the whole session. sandcastle's `parseSessionUsage` read
   only the last assistant message, so a 30-minute review logged ~700
   output tokens and $0.14. Usage lines, run totals, notifications and

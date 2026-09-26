@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
 import { COMPLETE_SIGNAL, FIX_DONE_SIGNAL, FIX_NEEDED_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL } from "./prompt.mts";
-import { type AgentRunResult, runSupervisor, type SupervisorDeps } from "./supervisor.mts";
+import { type AgentRunResult, agentLogPath, runSupervisor, type SupervisorDeps } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
@@ -523,6 +523,41 @@ test("both signals are handed to the agent run", async () => {
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.deepEqual(seen?.completionSignal, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
+});
+
+test("agent log names carry the loop start, so a restart on the same branch opens new files", async () => {
+  assert.equal(
+    agentLogPath("/repo", "ralph/backlog-2026-09-26", new Date("2026-09-26T08:15:30.123Z"), "worker-1-1"),
+    "/repo/.sandcastle/logs/ralph-backlog-2026-09-26-20260926T081530Z-worker-1-1.log",
+  );
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+  });
+  const loopStart = async (clock: number): Promise<string[]> => {
+    const paths: string[] = [];
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        now: () => clock,
+        runAgent: async (options) => {
+          paths.push((options.logging as { path: string }).path);
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+    return paths;
+  };
+  const first = await loopStart(Date.parse("2026-09-26T08:00:00Z"));
+  const second = await loopStart(Date.parse("2026-09-26T09:30:00Z"));
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 1);
+  assert.match(first[0], /-20260926T080000Z-worker-1-1\.log$/);
+  assert.match(second[0], /-20260926T093000Z-worker-1-1\.log$/);
 });
 
 // The stream callback and the abort signal are sandcastle's; the stub below
