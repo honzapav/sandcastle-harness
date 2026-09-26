@@ -48,7 +48,7 @@ export function formatCost(costUsd: number | undefined): string {
 }
 
 /** Which phase of the loop an iteration belongs to. */
-export type Phase = "implement" | "review";
+export type Phase = "implement" | "review" | "fix";
 
 export interface IterationReport {
   /** 1-based index within the run. */

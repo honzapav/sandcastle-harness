@@ -23,8 +23,8 @@ export interface TelemetryContext {
   iteration: number;
   /** Claude token profile the loop runs on ("default" when started without one). */
   profile: string;
-  /** `implement` or `review`; the two phases run on different accounts and models. */
-  phase?: "implement" | "review";
+  /** `implement`, `review` or `fix` (a review's fix round, on the implementation model). */
+  phase?: "implement" | "review" | "fix";
   /** Header value read from the Keychain by the loop process. */
   header: string | undefined;
 }

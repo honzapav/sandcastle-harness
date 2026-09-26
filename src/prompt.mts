@@ -2,10 +2,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { trustedJqDef } from "./authors.mts";
-import { GENERATED_PROMPT_PATH, GENERATED_REVIEW_PROMPT_PATH, type HarnessConfig } from "./config.mts";
+import { GENERATED_FIX_PROMPT_PATH, GENERATED_PROMPT_PATH, GENERATED_REVIEW_PROMPT_PATH, type HarnessConfig } from "./config.mts";
 
 const CORE_PATH = fileURLToPath(new URL("../prompt/core.md", import.meta.url));
 const REVIEW_PATH = fileURLToPath(new URL("../prompt/review.md", import.meta.url));
+const FIX_PATH = fileURLToPath(new URL("../prompt/fix.md", import.meta.url));
 
 /** Must match the "Done" section of prompt/core.md. */
 export const COMPLETE_SIGNAL = "<promise>COMPLETE</promise>";
@@ -13,6 +14,21 @@ export const COMPLETE_SIGNAL = "<promise>COMPLETE</promise>";
 export const ISSUE_DONE_SIGNAL = "<promise>ISSUE_DONE</promise>";
 /** End of a review phase. */
 export const REVIEW_DONE_SIGNAL = "<promise>REVIEW_DONE</promise>";
+/** End of a review with blocking or major findings or red checks: the harness starts a fix round. */
+export const FIX_NEEDED_SIGNAL = "<promise>FIX_NEEDED</promise>";
+/** End of a fix round. */
+export const FIX_DONE_SIGNAL = "<promise>FIX_DONE</promise>";
+
+/**
+ * PR numbers a review names for a fix round (`<fix-prs>9 12</fix-prs>` before
+ * FIX_NEEDED), ascending; the last such line counts. Empty when there is none.
+ */
+export function fixTargetsIn(stdout: string): number[] {
+  const lines = [...stdout.matchAll(/<fix-prs>([^<]*)<\/fix-prs>/g)];
+  const last = lines.at(-1)?.[1] ?? "";
+  const numbers = [...last.matchAll(/\d+/g)].map((match) => Number(match[0]));
+  return [...new Set(numbers)].sort((a, b) => a - b);
+}
 
 /** `\`a\`, \`b\` and \`c\`` -- the prompt reads them as prose, not as a list. */
 function inlineList(values: string[]): string {
@@ -78,6 +94,7 @@ function placeholderValues(
     LABEL_BLOCKED: config.labels.blocked,
     LABEL_AGENT: config.labels.agent,
     LABEL_CLOSED_BY_AGENT: config.labels.closedByAgent,
+    LABEL_NEEDS_HUMAN: config.labels.needsHuman,
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
     PROJECT_SECTION: project,
@@ -147,8 +164,68 @@ export function assembleReviewPrompt(config: HarnessConfig, repoRoot: string, tr
   if (!existsSync(path)) throw new Error(`review prompt ${config.review?.prompt} not found`);
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(path, "utf8"), optional);
-  const values = { ...placeholderValues(config, projectSection(config, repoRoot), optional, trusted), REVIEW_PRS: reviewPrWords(prs), REVIEW_ISSUES: reviewIssueWords(prs) };
+  const values = {
+    ...placeholderValues(config, projectSection(config, repoRoot), optional, trusted),
+    REVIEW_PRS: reviewPrWords(prs),
+    REVIEW_ISSUES: reviewIssueWords(prs),
+    ...findingsRoute(config),
+  };
   return render(core, values, [REVIEW_DONE_SIGNAL]);
+}
+
+/**
+ * Where the reviewer's findings go (`{{FINDINGS_ROUTE}}`) and how its review
+ * ends (`{{REVIEW_END}}`). With fix rounds, blocking and major findings go
+ * back to the implementing agent on the same branch, signalled by
+ * FIX_NEEDED; without, each blocking finding becomes an issue for the next
+ * loop start.
+ */
+function findingsRoute(config: HarnessConfig): { FINDINGS_ROUTE: string; REVIEW_END: string } {
+  const rounds = config.review?.fixRounds ?? 0;
+  if (rounds === 0) {
+    return {
+      FINDINGS_ROUTE: [
+        `- **One issue per blocking finding**, labelled \`${config.labels.ready}\` and linked to the PR (\`Regression of #<PR>\` when the batch broke something, \`Scope cut of #<PR>\` when it left something out, on the first line of the body). The implementation loop picks those up on its own.`,
+        "- **Non-blocking findings stay in the review**, as comments. Do not file issues for them.",
+      ].join("\n"),
+      REVIEW_END: `When every PR under review has its review posted and every blocking finding has its issue, output:\n\n${REVIEW_DONE_SIGNAL}`,
+    };
+  }
+  return {
+    FINDINGS_ROUTE: [
+      `- **No issues for findings.** Blocking and major findings and failed checks go back to the implementing agent: the harness starts a fix iteration on the PR's own branch with your review as its brief, then reviews again, ${rounds} fix round${rounds === 1 ? "" : "s"} at most. After the last one a PR with findings left gets the label \`${config.labels.needsHuman}\` and waits for a human. Write every blocking and major finding so it can be fixed from the review alone.`,
+      "- **Minor findings stay in the review**, as comments. They do not start a fix round.",
+      "- **A PR fixed since its last review** carries a comment from the fix iteration, one line per finding (`fixed in <sha>` or `not fixed: <why>`). Check every line: a finding that is still there stays in this review at its severity; an answer that shows the finding was wrong closes it.",
+    ].join("\n"),
+    REVIEW_END: [
+      "When every PR under review has its review posted: if any of them has a `blocking` or `major` finding or a failed check, name those PRs on one line and end with the fix signal, for example",
+      "",
+      "<fix-prs>9 12</fix-prs>",
+      FIX_NEEDED_SIGNAL,
+      "",
+      "Otherwise output:",
+      "",
+      REVIEW_DONE_SIGNAL,
+    ].join("\n"),
+  };
+}
+
+/**
+ * Fix prompt = the packaged `prompt/fix.md` plus the project section: the
+ * implementation model fixing the findings of the last review on `prs`
+ * (without a list, the batch branch's PR), in round `round` of the
+ * configured fix rounds.
+ */
+export function assembleFixPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[], round: number): string {
+  const optional = optionalValues(config);
+  const core = dropUnsetLines(readFileSync(FIX_PATH, "utf8"), optional);
+  const values = {
+    ...placeholderValues(config, projectSection(config, repoRoot), optional, trusted),
+    FIX_PRS: reviewPrWords(prs),
+    FIX_ROUND: String(round),
+    FIX_ROUNDS: String(config.review?.fixRounds ?? round),
+  };
+  return render(core, values, [FIX_DONE_SIGNAL]);
 }
 
 /** Writes the assembled prompt to `.sandcastle/prompt.generated.md`; returns its absolute path. */
@@ -164,5 +241,13 @@ export function writeReviewPrompt(config: HarnessConfig, repoRoot: string, trust
   const path = resolve(repoRoot, GENERATED_REVIEW_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, assembleReviewPrompt(config, repoRoot, trusted, prs));
+  return path;
+}
+
+/** Writes the fix prompt next to them; returns its absolute path. */
+export function writeFixPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[], round: number): string {
+  const path = resolve(repoRoot, GENERATED_FIX_PROMPT_PATH);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, assembleFixPrompt(config, repoRoot, trusted, prs, round));
   return path;
 }

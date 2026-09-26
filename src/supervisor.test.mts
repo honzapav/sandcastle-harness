@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL } from "./prompt.mts";
+import { COMPLETE_SIGNAL, FIX_DONE_SIGNAL, FIX_NEEDED_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL } from "./prompt.mts";
 import { type AgentRunResult, runSupervisor, type SupervisorDeps } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
@@ -815,6 +815,7 @@ const reviewConfig = (
   when: "run" | "issue",
   events: string,
   fallbackModel?: string,
+  fixRounds?: number,
 ) =>
   normalizeConfig({
     project: "reviewproj",
@@ -824,7 +825,12 @@ const reviewConfig = (
     },
     maxIterations: 2,
     maxRuns: 1,
-    review: { model: "claude-opus-5", when, ...(fallbackModel ? { fallbackModel } : {}) },
+    review: {
+      model: "claude-opus-5",
+      when,
+      ...(fallbackModel ? { fallbackModel } : {}),
+      ...(fixRounds === undefined ? {} : { fixRounds }),
+    },
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
   });
 
@@ -848,7 +854,7 @@ test("the review phase runs as its own session on the start token, with its own 
   assert.equal(seen.length, 2);
   const review = seen[1];
   assert.match(review.promptFile ?? "", /prompt\.review\.generated\.md$/);
-  assert.equal(review.completionSignal, REVIEW_DONE_SIGNAL);
+  assert.deepEqual(review.completionSignal, [REVIEW_DONE_SIGNAL, FIX_NEEDED_SIGNAL]);
   assert.equal(review.maxIterations, 1);
   const env = (review.sandbox as unknown as { env: Record<string, string> }).env;
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, process.env.CLAUDE_CODE_OAUTH_TOKEN);
@@ -1042,6 +1048,182 @@ test("review.when=issue reviews after every issue", async () => {
   );
   // Two issues in the run (maxIterations), a review after each of them.
   assert.equal(eventLines(events).filter((l) => l.startsWith("review-started|")).length, 2);
+});
+
+const fixNeeded = (prs: string): AgentRunResult => ({
+  stdout: `review posted\n<fix-prs>${prs}</fix-prs>\n${FIX_NEEDED_SIGNAL}`,
+  completionSignal: FIX_NEEDED_SIGNAL,
+  iterations: [{}],
+  commits: [],
+});
+const reviewDone = (): AgentRunResult => ({ stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] });
+const fixDone = (): AgentRunResult => ({ stdout: "", completionSignal: FIX_DONE_SIGNAL, iterations: [{}], commits: [] });
+const phaseOf = (options: { promptFile?: string }) =>
+  options.promptFile?.includes("review") ? "review" : options.promptFile?.includes("fix") ? "fix" : "implement";
+
+test("blocking or major findings start a fix round on the same branch, then a new review", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  const ghCalls: string[][] = [];
+  let fixPrompt = "";
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      runAgent: async (options) => {
+        seen.push(options);
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") {
+          fixPrompt = readFileSync(options.promptFile ?? "", "utf8");
+          return fixDone();
+        }
+        return seen.filter((o) => phaseOf(o) === "review").length === 1 ? fixNeeded("9") : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(seen.map(phaseOf), ["implement", "review", "fix", "review"]);
+  const fix = seen[2];
+  assert.match(fix.promptFile ?? "", /prompt\.fix\.generated\.md$/);
+  assert.equal(fix.completionSignal, FIX_DONE_SIGNAL);
+  assert.equal(fix.maxIterations, 1);
+  assert.deepEqual(fix.branchStrategy, seen[0].branchStrategy);
+  assert.match(fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command, /--model 'claude-opus-5-5'/);
+  assert.match(fixPrompt, /for pr in 9; do gh pr view/);
+  assert.match(fixPrompt, /fix round 1 of 2/);
+  const lines = eventLines(events).map((l) => l.split("|")[0]);
+  assert.deepEqual(lines.slice(lines.indexOf("run-finished")), [
+    "run-finished",
+    "review-started",
+    "review-finished",
+    "fix-started",
+    "fix-finished",
+    "review-started",
+    "review-finished",
+    "complete",
+  ]);
+  assert.ok(eventLines(events).some((l) => l.startsWith("fix-finished|Iteration 1/2 phase=fix")));
+  assert.deepEqual(ghCalls, []);
+});
+
+test("findings left after the last fix round label the PR needs-human with the open findings", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const phases: string[] = [];
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      ghOutput: (args) =>
+        args[0] === "pr" && args[1] === "view" ? "blocking: src/a.ts:3 still wrong\nminor: naming" : baseDeps.ghOutput(args),
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("12 9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  // Two fix rounds, a review after each, and no third.
+  assert.deepEqual(phases, ["implement", "review", "fix", "review", "fix", "review"]);
+  assert.deepEqual(
+    ghCalls.filter((c) => c[1] === "edit"),
+    [
+      ["pr", "edit", "9", "--add-label", "needs-human"],
+      ["pr", "edit", "12", "--add-label", "needs-human"],
+    ],
+  );
+  const comment = ghCalls.find((c) => c[1] === "comment" && c[2] === "9");
+  assert.ok(comment);
+  assert.match(comment[4], /after 2 fix rounds; labelled `needs-human`/);
+  assert.match(comment[4], /> blocking: src\/a\.ts:3 still wrong\n> minor: naming/);
+  assert.ok(eventLines(events).some((l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 labelled needs-human")));
+});
+
+test("a repo without the needs-human label gets it created", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 1);
+  const ghCalls: string[][] = [];
+  let labelExists = false;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => {
+        ghCalls.push(args);
+        if (args[0] === "label") labelExists = true;
+        if (args[1] === "edit" && !labelExists) throw new Error("could not add label: 'needs-human' not found");
+      },
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(
+    ghCalls.map((c) => c.slice(0, 3)),
+    [
+      ["pr", "edit", "9"],
+      ["label", "create", "needs-human"],
+      ["pr", "edit", "9"],
+      ["pr", "comment", "9"],
+    ],
+  );
+  assert.ok(eventLines(events).some((l) => l.startsWith("needs-human|") && l.includes("after 1 fix round;")));
+});
+
+test("a failed fix round hands the PR to a human instead of reviewing again", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  const phases: string[] = [];
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") throw new Error("container died");
+        return fixNeeded("9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(phases, ["implement", "review", "fix"]);
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("fix-failed|Fix round 1 failed: container died")));
+  assert.ok(lines.some((l) => l.startsWith("needs-human|Fix round 1 failed with review findings open")));
+  assert.ok(ghCalls.some((c) => c.join(" ") === "pr edit 9 --add-label needs-human"));
+});
+
+test("fixRounds 0 keeps the review single: one signal, no fix round", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 0);
+  const seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        seen.push(options);
+        return phaseOf(options) === "implement" ? okResult() : reviewDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(seen.map(phaseOf), ["implement", "review"]);
+  assert.equal(seen[1].completionSignal, REVIEW_DONE_SIGNAL);
 });
 
 test("--review-only reviews the batch and exits without implementing", async () => {

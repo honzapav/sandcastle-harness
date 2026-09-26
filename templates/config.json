@@ -27,7 +27,8 @@
     "humanOnly": "human-only",
     "blocked": "agent-blocked",
     "agent": "agent",
-    "closedByAgent": "closed-by-agent"
+    "closedByAgent": "closed-by-agent",
+    "needsHuman": "needs-human"
   },
   "pricing": {},
   "commitPrefix": "RALPH",

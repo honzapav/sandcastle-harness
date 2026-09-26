@@ -5,14 +5,24 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
-import { resolveTrustedAuthors } from "./authors.mts";
+import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import { listOpenPullRequests, openPullRequestHeads, resolveBatchBranch, reviewTargets } from "./batch.mts";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
 import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, applyEnvOverrides, type HarnessConfig } from "./config.mts";
 import { closedIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
-import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL, REVIEW_DONE_SIGNAL, writePrompt, writeReviewPrompt } from "./prompt.mts";
+import {
+  COMPLETE_SIGNAL,
+  FIX_DONE_SIGNAL,
+  FIX_NEEDED_SIGNAL,
+  ISSUE_DONE_SIGNAL,
+  REVIEW_DONE_SIGNAL,
+  fixTargetsIn,
+  writeFixPrompt,
+  writePrompt,
+  writeReviewPrompt,
+} from "./prompt.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import { secretEnvForAgent } from "./secrets.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
@@ -225,6 +235,11 @@ export async function runSupervisor(
   // (checked at start); rewriting the global config there is not ours to do.
   const setupCommands =
     config.sandbox === "host" ? [] : [{ command: "gh auth setup-git" }, { command: provisionSettingsCommand(config.autoCompactWindow) }];
+  // An agent that edits code (an issue iteration, a fix round) also gets the
+  // repo's setup. Sandcastle's default hook timeout is 60 s; a cold `npm ci`
+  // or a first cargo fetch exceeds it and would burn the whole iteration, so
+  // setup commands get 10 minutes each.
+  const implementSetup = [...setupCommands, ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 }))];
 
   // Labelling a stuck issue is bookkeeping: it must never take the loop down.
   function markBlocked(state: StuckState): boolean {
@@ -283,10 +298,41 @@ export async function runSupervisor(
     return total;
   }
 
+  // Labels a PR whose review findings a fix round did not clear, and says
+  // why next to the findings of its last review. Bookkeeping like
+  // markBlocked: a gh failure is logged, never thrown. A repo without the
+  // label gets it created on first use.
+  function flagForHuman(pr: number, reason: string): boolean {
+    const label = config.labels.needsHuman;
+    try {
+      try {
+        gh(["pr", "edit", String(pr), "--add-label", label]);
+      } catch {
+        gh(["label", "create", label, "--color", "D93F0B", "--description", "The agent's review fix rounds did not clear this PR; a human takes it from here."]);
+        gh(["pr", "edit", String(pr), "--add-label", label]);
+      }
+      const findings = lookup(["pr", "view", String(pr), "--json", "reviews", "--jq", `${trustedJqDef(trusted.logins)} [.reviews[] | select(trusted) | .body] | last // ""`]);
+      const quoted = findings
+        ? `Open findings, from the last review:\n\n${findings
+            .split("\n")
+            .map((line) => `> ${line}`)
+            .join("\n")}`
+        : "Open findings: see the last review on this PR.";
+      gh(["pr", "comment", String(pr), "--body", `${reason}; labelled \`${label}\`, the loop leaves this PR to a human.\n\n${quoted}`]);
+      return true;
+    } catch (e) {
+      log(`Could not label PR #${pr} as ${label}: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
   // The reviewer never edits code, so a failed review is a missing opinion,
   // not a failed batch: it is logged and the loop goes on. A usage limit on
   // the review model hands the review to review.fallbackModel on the same
-  // account, once.
+  // account, once. Blocking and major findings and red checks start a fix
+  // round on the implementation model, on the same branch, and a new review
+  // after it, review.fixRounds times at most; a PR with findings left after
+  // that gets labels.needsHuman.
   async function runReviewPhase(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
@@ -297,15 +343,14 @@ export async function runSupervisor(
     const openNow = listOpenPullRequests(ghOutput);
     const prs = openNow ? reviewTargets(openAtStart, openNow, branch) : [];
     const promptFile = writeReviewPrompt(config, repoRoot, trusted.logins, prs);
-    const covered = prs.length > 0 ? `, PRs ${prs.map((pr) => `#${pr}`).join(" ")}` : "";
-    const startMessage = `Review phase starting (model=${review.model}, profile=${profile}, branch=${branch}${covered}).`;
-    log(startMessage);
-    await notify("review-started", startMessage);
+    const prList = (numbers: number[]) => numbers.map((pr) => `#${pr}`).join(" ");
+    const covered = prs.length > 0 ? `, PRs ${prList(prs)}` : "";
+    const reviewSignals = review.fixRounds > 0 ? [REVIEW_DONE_SIGNAL, FIX_NEEDED_SIGNAL] : REVIEW_DONE_SIGNAL;
 
-    async function reviewOn(model: string): Promise<void> {
+    async function reviewOn(model: string, name: string): Promise<AgentRunResult> {
       const startedAt = Date.now();
       const result = await runAgent({
-        name: `review-${runNumber}`,
+        name,
         sandbox: makeSandbox({
           CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
           ...telemetryEnv(config.telemetry, {
@@ -321,9 +366,9 @@ export async function runSupervisor(
         promptFile,
         maxIterations: 1,
         idleTimeoutSeconds: config.idleTimeoutSeconds,
-        completionSignal: REVIEW_DONE_SIGNAL,
+        completionSignal: reviewSignals,
         branchStrategy: { type: "branch", branch },
-        logging: { type: "file", path: agentLogPath(repoRoot, branch, `review-${runNumber}`) },
+        logging: { type: "file", path: agentLogPath(repoRoot, branch, name) },
         hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
       });
       const reviewMs = Date.now() - startedAt;
@@ -342,23 +387,110 @@ export async function runSupervisor(
       });
       log(`${line} model=${model}`);
       await notify("review-finished", line);
+      return result;
     }
 
-    try {
+    /** One review of the PRs; undefined when it failed. */
+    async function reviewRound(round: number): Promise<AgentRunResult | undefined> {
+      const name = round === 0 ? `review-${runNumber}` : `review-${runNumber}-after-fix-${round}`;
+      const startMessage =
+        round === 0
+          ? `Review phase starting (model=${review.model}, profile=${profile}, branch=${branch}${covered}).`
+          : `Review after fix round ${round}/${review.fixRounds} starting (model=${review.model}, branch=${branch}${covered}).`;
+      log(startMessage);
+      await notify("review-started", startMessage);
       try {
-        await reviewOn(review.model);
+        try {
+          return await reviewOn(review.model, name);
+        } catch (e) {
+          const message = (e as Error).message;
+          if (!review.fallbackModel || !isLimitError(message)) throw e;
+          const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
+          log(fallbackMessage);
+          await notify("review-started", fallbackMessage);
+          return await reviewOn(review.fallbackModel, name);
+        }
       } catch (e) {
-        const message = (e as Error).message;
-        if (!review.fallbackModel || !isLimitError(message)) throw e;
-        const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
-        log(fallbackMessage);
-        await notify("review-started", fallbackMessage);
-        await reviewOn(review.fallbackModel);
+        const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
+        log(message);
+        await notify("review-failed", message);
+        return undefined;
       }
-    } catch (e) {
-      const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
+    }
+
+    /** One fix round on the implementation model; false when the agent run failed. */
+    async function fixRound(round: number, targets: number[]): Promise<boolean> {
+      const name = `fix-${runNumber}-${round}`;
+      const fixPromptFile = writeFixPrompt(config, repoRoot, trusted.logins, targets, round);
+      const startMessage = `Fix round ${round}/${review.fixRounds} starting (model=${config.model}, branch=${branch}, PRs ${prList(targets)}).`;
+      log(startMessage);
+      await notify("fix-started", startMessage);
+      try {
+        const startedAt = Date.now();
+        const result = await runAgent({
+          name,
+          sandbox: makeSandbox(
+            telemetryEnv(config.telemetry, { project: config.project, run: runNumber, iteration: round, profile, phase: "fix", header: otlpHeader }),
+          ),
+          agent: claudeCode(config.model),
+          promptFile: fixPromptFile,
+          maxIterations: 1,
+          idleTimeoutSeconds: config.idleTimeoutSeconds,
+          completionSignal: FIX_DONE_SIGNAL,
+          branchStrategy: { type: "branch", branch },
+          logging: { type: "file", path: agentLogPath(repoRoot, branch, name) },
+          hooks: { sandbox: { onSandboxReady: implementSetup } },
+        });
+        const usage = result.iterations.reduce((total, iteration) => addUsage(total, iteration.usage), ZERO_USAGE);
+        const line = formatIterationLine({
+          iteration: round,
+          iterations: review.fixRounds,
+          phase: "fix",
+          durationMs: Date.now() - startedAt,
+          usage,
+          costUsd: costOf(usage, price),
+        });
+        // Without the signal the round still counts: the next review says
+        // what is left.
+        log(result.completionSignal === FIX_DONE_SIGNAL ? line : `${line} (ended without ${FIX_DONE_SIGNAL})`);
+        await notify("fix-finished", line);
+        return true;
+      } catch (e) {
+        const message = `Fix round ${round} failed: ${(e as Error).message.slice(0, 300)}`;
+        log(message);
+        await notify("fix-failed", message);
+        return false;
+      }
+    }
+
+    async function handToHuman(targets: number[], reason: string): Promise<void> {
+      const flagged = targets.filter((pr) => flagForHuman(pr, reason));
+      if (flagged.length === 0) return;
+      const message = `${reason}; PRs ${prList(flagged)} labelled ${config.labels.needsHuman}.`;
       log(message);
-      await notify("review-failed", message);
+      await notify("needs-human", message);
+    }
+
+    for (let round = 0; ; round++) {
+      const result = await reviewRound(round);
+      if (result?.completionSignal !== FIX_NEEDED_SIGNAL) return;
+      // The PRs the reviewer named; failing that, every PR it reviewed, and
+      // failing that too, the batch branch's PR.
+      const named = fixTargetsIn(result.stdout);
+      const targets =
+        named.length > 0
+          ? named
+          : prs.length > 0
+            ? prs
+            : (listOpenPullRequests(ghOutput) ?? []).filter((pr) => pr.head === branch).map((pr) => pr.number);
+      if (round >= review.fixRounds) {
+        await handToHuman(targets, `Blocking or major review findings left after ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"}`);
+        return;
+      }
+      if (!(await fixRound(round + 1, targets))) {
+        await handToHuman(targets, `Fix round ${round + 1} failed with review findings open`);
+        return;
+      }
     }
   }
 
@@ -464,17 +596,7 @@ export async function runSupervisor(
             idleTimeoutSeconds: config.idleTimeoutSeconds,
             completionSignal: [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL],
             branchStrategy: { type: "branch", branch },
-            hooks: {
-              sandbox: {
-                onSandboxReady: [
-                  ...setupCommands,
-                  // Sandcastle's default hook timeout is 60 s; a cold `npm ci`
-                  // or a first cargo fetch exceeds it and would burn the whole
-                  // iteration, so setup commands get 10 minutes each.
-                  ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
-                ],
-              },
-            },
+            hooks: { sandbox: { onSandboxReady: implementSetup } },
           });
         } catch (e) {
           if (!controller.signal.aborted) throw e;

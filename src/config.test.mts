@@ -19,7 +19,7 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.image, "sandcastle:portuni");
   assert.equal(c.keychain.claudeToken, "sandcastle.claude-code.oauth-token");
   assert.equal(c.model, "claude-opus-5-5");
-  assert.deepEqual(c.review, { model: "claude-fable-5-1", fallbackModel: "opus", when: "run" });
+  assert.deepEqual(c.review, { model: "claude-fable-5-1", fallbackModel: "opus", when: "run", fixRounds: 2 });
   assert.equal(c.maxIterations, 10);
   assert.equal(c.maxRuns, 24);
   assert.deepEqual(c.labels, {
@@ -29,6 +29,7 @@ test("fills defaults from a minimal config", () => {
     blocked: "agent-blocked",
     agent: "agent",
     closedByAgent: "closed-by-agent",
+    needsHuman: "needs-human",
   });
   assert.equal(c.commitPrefix, "RALPH");
   assert.equal(c.instructionsFile, "CLAUDE.md");
@@ -329,6 +330,7 @@ test("review.profile is refused by name: the review runs on the start profile", 
   assert.deepEqual(normalizeConfig({ ...withProfiles, review: { model: "m" } }).review, {
     model: "m",
     when: "run",
+    fixRounds: 2,
   });
 });
 
@@ -339,12 +341,24 @@ test("review: false turns the review phase off; a block replaces the default", (
     {
       model: "claude-opus-5-5",
       when: "issue",
+      fixRounds: 2,
     },
   );
   assert.throws(
     () => normalizeConfig({ ...minimal, review: true }),
     /review must be an object with a model, or false/,
   );
+});
+
+test("review.fixRounds: 0 to 2 fix rounds per review, 2 by default", () => {
+  assert.equal(normalizeConfig({ ...minimal, review: { model: "m", fixRounds: 0 } }).review?.fixRounds, 0);
+  assert.equal(normalizeConfig({ ...minimal, review: { model: "m", fixRounds: 1 } }).review?.fixRounds, 1);
+  for (const fixRounds of [3, -1, 1.5, "2"]) {
+    assert.throws(
+      () => normalizeConfig({ ...minimal, review: { model: "m", fixRounds } }),
+      /review\.fixRounds must be an integer from 0 to 2/,
+    );
+  }
 });
 
 test("a config this version cannot load still says whether to follow releases", () => {

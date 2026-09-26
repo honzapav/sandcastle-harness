@@ -76,6 +76,8 @@ export interface HarnessConfig {
     agent: string;
     /** Added to every issue the agent closes, for the same reason. */
     closedByAgent: string;
+    /** Added by the harness to a PR whose review findings outlived the last fix round. */
+    needsHuman: string;
   };
   /**
    * Token prices in USD per million tokens, keyed by model id, overriding the
@@ -138,6 +140,14 @@ export interface HarnessConfig {
     prompt?: string;
     /** `run` (default): review when a run's implementation phase ends. `issue`: after every issue. */
     when: "run" | "issue";
+    /**
+     * Fix rounds per review phase, 0 to MAX_FIX_ROUNDS: blocking and major
+     * findings and red checks go back to the implementation model on the same
+     * branch, then the PRs are reviewed again. After the last round a PR with
+     * findings left gets `labels.needsHuman`. 0: blocking findings become
+     * issues, as before 0.14.
+     */
+    fixRounds: number;
   };
   /** OTLP export of the agent's own metrics and events. Unset: no telemetry. */
   telemetry?: TelemetryConfig;
@@ -152,6 +162,7 @@ export interface HarnessConfig {
 export const CONFIG_PATH = ".sandcastle/config.json";
 export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
 export const GENERATED_REVIEW_PROMPT_PATH = ".sandcastle/prompt.review.generated.md";
+export const GENERATED_FIX_PROMPT_PATH = ".sandcastle/prompt.fix.generated.md";
 export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
 /** Set by `start --review-only`: skip the implementation phase. */
 export const REVIEW_ONLY_ENV = "SANDCASTLE_REVIEW_ONLY";
@@ -178,6 +189,7 @@ const DEFAULTS = {
     blocked: "agent-blocked",
     agent: "agent",
     closedByAgent: "closed-by-agent",
+    needsHuman: "needs-human",
   },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
@@ -192,7 +204,11 @@ const DEFAULT_REVIEW = {
   model: "claude-fable-5-1",
   fallbackModel: "opus",
   when: "run",
+  fixRounds: 2,
 } as const;
+
+/** Upper bound of review.fixRounds: a finding two fixes did not clear needs a human. */
+export const MAX_FIX_ROUNDS = 2;
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -232,10 +248,10 @@ export const KNOWN_KEYS = {
     "notify",
   ],
   keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets"],
-  labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent"],
+  labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent", "needsHuman"],
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
-  review: ["model", "fallbackModel", "prompt", "when"],
+  review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
 } as const;
 
@@ -388,6 +404,9 @@ function review(value: unknown): HarnessConfig["review"] {
   const when = value.when === undefined ? "run" : value.when;
   if (when !== "run" && when !== "issue")
     throw new ConfigError('review.when must be "run" or "issue"');
+  const fixRounds = value.fixRounds === undefined ? DEFAULT_REVIEW.fixRounds : value.fixRounds;
+  if (typeof fixRounds !== "number" || !Number.isInteger(fixRounds) || fixRounds < 0 || fixRounds > MAX_FIX_ROUNDS)
+    throw new ConfigError(`review.fixRounds must be an integer from 0 to ${MAX_FIX_ROUNDS}`);
   return {
     model: nonEmptyString(value.model, "review.model"),
     ...(value.fallbackModel === undefined
@@ -397,6 +416,7 @@ function review(value: unknown): HarnessConfig["review"] {
       ? {}
       : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
     when,
+    fixRounds,
   };
 }
 
@@ -517,6 +537,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       "labels.closedByAgent",
       DEFAULTS.labels.closedByAgent,
     ),
+    needsHuman: nonEmptyString(labelsRaw.needsHuman, "labels.needsHuman", DEFAULTS.labels.needsHuman),
   };
 
   const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Review fix rounds on the same branch. Blocking and major findings and
+  failed checks no longer become issues for the next loop start: the
+  reviewer ends with `<fix-prs>N ...</fix-prs>` and the new
+  `<promise>FIX_NEEDED</promise>`, the supervisor runs a fix iteration on
+  `model` with the new `prompt/fix.md` (context: each PR's last review by a
+  trusted author and its checks) on the same branch, and the PRs are
+  reviewed again. After the new optional `review.fixRounds` rounds (default
+  and maximum `2`; `0` restores the old issue per blocking finding) a PR
+  with findings left gets the new `labels.needsHuman` (`needs-human`,
+  created when missing) and a comment quoting its last review. Minor
+  findings stay in the review. The reviewer reads `gh pr checks` (a failed
+  check is blocking) and counts an added suppression (`biome-ignore`,
+  `fallow-ignore`, a skipped test, ...) as a major finding unless the PR
+  justifies it. New notify events `fix-started`, `fix-finished`,
+  `fix-failed`, `needs-human`; usage lines and OTLP attributes carry
+  `phase=fix`. `check` reports the fix rounds.
 - The review context is the batch's issues only: the reviewer reads the
   issues the PRs under review close (`Closes #N`, `Fixes #N`, `Resolves #N`
   in a PR body or commit message, and every `## Issue #N` section of a PR

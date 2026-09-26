@@ -567,7 +567,11 @@ async function main(): Promise<void> {
       );
       console.log(
         config.review
-          ? `Review phase: on, ${config.review.model} on the start profile (${profile ?? "default"}), after every ${config.review.when}.`
+          ? `Review phase: on, ${config.review.model} on the start profile (${profile ?? "default"}), after every ${config.review.when}; ${
+              config.review.fixRounds > 0
+                ? `blocking and major findings get up to ${config.review.fixRounds} fix round${config.review.fixRounds === 1 ? "" : "s"} on ${config.model}, then the PR is labelled ${config.labels.needsHuman}.`
+                : "blocking findings become issues (fixRounds 0)."
+            }`
           : 'Review phase: off ("review": false in the config).',
       );
       console.log(

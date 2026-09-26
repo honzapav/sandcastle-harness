@@ -104,7 +104,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
-| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by the harness to a PR whose review findings outlived the last fix round; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `trustedAuthors` | repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset: the repo owner, resolved with `gh` at start (an organisation owner writes no comments, so an org repo sets this). Other authors' text is left out and counted — see Prompt |
@@ -114,7 +114,7 @@ with a limit message waits for the reset and resumes on the same branch).
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `harnessUpdates` | `"latest"` | `"latest"`: `start` and `check` install the newest harness release when it is newer than the running one, without changing the repo's files. `"pin"`: the loop runs exactly the version pinned in `.sandcastle/package.json` (to hold a repo still or roll back) |
-| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
+| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 
@@ -292,19 +292,41 @@ then:
   `minor`), each with the file and line, why it is wrong and how to show it
   fails, and a `Could not verify` list of what it could not check and where
   it looked,
-- files one issue per blocking finding, labelled `labels.ready` and starting
-  with `Regression of #<PR>` or `Scope cut of #<PR>`, so the implementation
-  loop picks it up by itself,
-- leaves non-blocking findings as review comments.
+- reads each PR's checks (`gh pr checks`, waiting for pending ones): a failed
+  check is a `blocking` finding,
+- counts a suppression the PR adds (`biome-ignore`, `eslint-disable`,
+  `fallow-ignore`, `@ts-expect-error`, a skipped test, a lowered threshold)
+  as a `major` finding unless the PR says why it is needed,
+- leaves `minor` findings as review comments.
 
 It never edits code, commits, pushes, merges or closes an issue. A review
 that fails is a missing opinion, not a failed batch: the loop logs it,
 notifies `review-failed` and goes on.
 
+Blocking and major findings and failed checks go back to the implementing
+agent in a fix round, on the same branch, instead of waiting for the next loop
+start as issues. The reviewer names the PRs that need one
+(`<fix-prs>9 12</fix-prs>`) and ends with `<promise>FIX_NEEDED</promise>`
+instead of `REVIEW_DONE`; the supervisor then runs one iteration on `model`
+with `prompt/fix.md`, whose context is the last review each PR got from a
+trusted author and the PR's checks. The fix iteration fixes the blocking and
+major findings (a PR from another head branch in a worktree of its own,
+pushed to that head), runs the gate, commits `fix(review): ...`, and answers
+each finding in a PR comment (`fixed in <sha>` or `not fixed: <why>`) that
+the next review checks. Then the PRs are reviewed again. After
+`review.fixRounds` rounds (default and maximum `2`) a PR with findings left,
+or one whose fix round failed, gets `labels.needsHuman` (`needs-human`,
+created when the repo lacks it) and a comment quoting its last review, and the
+loop leaves it alone. `fix-started`, `fix-finished`, `fix-failed` and
+`needs-human` notify each step; usage lines say `phase=fix`.
+`"fixRounds": 0` restores the single review: each blocking finding becomes
+an issue labelled `labels.ready`, starting with `Regression of #<PR>` or
+`Scope cut of #<PR>`, for the next loop start.
+
 `sandcastle-loop start <profile> --review-only` runs only the review phase on
 the current batch branch's PR, for re-reviewing after a fix. Usage lines and the
-OTLP resource attributes carry `phase=implement|review`, so the cost of the
-two phases is separable; on the Portuni sample a review costs roughly 10-20 %
+OTLP resource attributes carry `phase=implement|review|fix`, so the cost of
+the phases is separable; on the Portuni sample a review costs roughly 10-20 %
 of the implementation run it reads.
 
 ### Telemetry
@@ -353,7 +375,9 @@ With `notify` set, the supervisor runs the command on the host at every
 lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
 its usage line), `issue-blocked` (an issue two iterations left open, now
 labelled), `run-finished`, `review-started`, `review-finished`,
-`review-failed`, `complete`, `run-failed`, `limit-wait`, and `stopped` (any
+`review-failed`, `fix-started`, `fix-finished`, `fix-failed`, `needs-human`
+(a PR whose review findings outlived the fix rounds, now labelled),
+`complete`, `run-failed`, `limit-wait`, and `stopped` (any
 terminal stop that needs a human). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in

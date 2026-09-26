@@ -29,6 +29,10 @@ Review on two axes:
 1. **Against the issues.** Every issue the PR says it closes: are its numbered items done, all of them? Is what the issue asked for what the diff does? Was anything closed on a subset without the issue saying so?
 2. **Against the specs.** The design spec each issue links to and the repo's standards (the Project section below): does the change follow them, or does it work around them?
 
+Then read each PR's checks: `gh pr checks <PR>`, waiting for pending ones with `gh pr checks <PR> --watch`. A failed check is a `blocking` finding; its evidence is the check's name and the failing line of its log.
+
+A suppression the PR adds is a `major` finding unless the PR body or a comment next to it says why it is needed: a `biome-ignore`, `eslint-disable`, `fallow-ignore`, `@ts-expect-error` or `# type: ignore`, a skipped or `.only` test, a lowered threshold. Find them in the added lines of the diff.
+
 Then verify each PR body. Every claim in it that names a command, a number or a test run: run that command yourself and compare. A claim whose line you cannot reproduce is a finding, not a detail.
 
 Give each issue a PR closes to its own subagent (the `Agent` tool, several calls in one message, never `run_in_background`). Brief it in full, since it does not see your context: the issue number, the PR number, the two axes, that it does not run the gate (you run it once), and that it returns findings with their evidence, not file dumps. When a subagent reports back, check its evidence before you accept a finding. The review, the issues you file and the signal stay yours.
@@ -37,8 +41,7 @@ Give each issue a PR closes to its own subagent (the `Agent` tool, several calls
 
 - **One review per PR under review** (`gh pr review <PR> --comment --body-file <file>`) with that PR's findings, each with a severity: `blocking` (the batch must not merge as it is), `major` (merge, fix next), `minor` (a note). Every finding gives the file and line, why it is wrong, how to show it fails (the command, input or test that does), which axis it came from and what you ran to establish it. A problem you cannot show failing is not `blocking`.
 - **A `Could not verify` list** at the end of the review: every claim or item you could not check, and where you looked. Leave it out when there is none.
-- **One issue per blocking finding**, labelled `{{LABEL_READY}}` and linked to the PR (`Regression of #<PR>` when the batch broke something, `Scope cut of #<PR>` when it left something out, on the first line of the body). The implementation loop picks those up on its own.
-- **Non-blocking findings stay in the review**, as comments. Do not file issues for them.
+{{FINDINGS_ROUTE}}
 - If nothing is wrong, say that in the review in one sentence. A review that invents findings to look thorough is worse than a short one.
 
 ## Rules
@@ -54,6 +57,4 @@ Give each issue a PR closes to its own subagent (the `Agent` tool, several calls
 
 # Done
 
-When every PR under review has its review posted and every blocking finding has its issue, output:
-
-<promise>REVIEW_DONE</promise>
+{{REVIEW_END}}
