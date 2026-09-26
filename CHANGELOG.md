@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- The worker prompt names the stops an unattended run must not make: a
+  summary that names the next step without taking it, an offer to continue,
+  a list of options that do not block the work. Status notes go with the
+  next action; a turn ends only with a signal.
+- The PR body template opens each issue section with `Needs from the
+  reviewer` (open decisions, checks only a human can run) and adds
+  `Not verified` (what, why, where the agent looked).
+- The review prompt gives each closed issue to its own subagent and checks
+  its evidence before accepting a finding. Every finding gives the file and
+  line, why it is wrong and how to show it fails; a problem that cannot be
+  shown failing is not `blocking`. The review ends with a `Could not verify`
+  list.
+
 ## 0.11.0
 
 - The implementation phase runs on `claude-opus-5-5` by default (was

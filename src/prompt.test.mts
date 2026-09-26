@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
 import {
+  assemblePrompt,
+  assembleReviewPrompt,
   COMPLETE_SIGNAL,
   ISSUE_DONE_SIGNAL,
   REVIEW_DONE_SIGNAL,
-  assemblePrompt,
-  assembleReviewPrompt,
   writePrompt,
   writeReviewPrompt,
 } from "./prompt.mts";
@@ -33,7 +33,11 @@ test("fills labels, prefix, main branch and the project section", () => {
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assemblePrompt(config, root);
   assert.match(prompt, /--label agent-ready --limit 100 --json number,title,labels /);
-  assert.doesNotMatch(prompt, /--label agent-ready [^\n]*--json [a-z,]*(body|comments)/, "the backlog list must not pull issue bodies or comments into every iteration");
+  assert.doesNotMatch(
+    prompt,
+    /--label agent-ready [^\n]*--json [a-z,]*(body|comments)/,
+    "the backlog list must not pull issue bodies or comments into every iteration",
+  );
   assert.match(prompt, /gh issue view <N> --comments/);
   // Tracking issues are few and carry the rules, so their bodies stay.
   assert.match(prompt, /--label batch --limit 10 --json number,body/);
@@ -70,11 +74,18 @@ test("the core tells the agent to end an iteration with one issue done", () => {
   assert.match(prompt, /Exactly one issue per iteration, start to finish/);
   assert.match(prompt, /Never start a second issue in the same iteration/);
   // A blocked issue must not end the turn silently either.
-  assert.match(prompt, /do not close it, and end the iteration with `<promise>ISSUE_DONE<\/promise>`/);
+  assert.match(
+    prompt,
+    /do not close it, and end the iteration with `<promise>ISSUE_DONE<\/promise>`/,
+  );
 });
 
 test("a repo written for another instruction file is told to read it once", () => {
-  const agents = normalizeConfig({ project: "demo", keychain: { githubToken: "g" }, instructionsFile: "AGENTS.md" });
+  const agents = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g" },
+    instructionsFile: "AGENTS.md",
+  });
   const prompt = assemblePrompt(agents, repoWithProjectSection("x"));
   assert.match(prompt, /Read `AGENTS\.md` once, at the start of the iteration/);
   assert.doesNotMatch(prompt, /CLAUDE\.md/);
@@ -114,14 +125,21 @@ test("promptVars fill the sentences that apply to the repo", () => {
     },
   });
   const prompt = assemblePrompt(withVars, repoWithProjectSection("x"));
-  assert.match(prompt, /these runtimes: `local Node` and `Cloudflare Workers`\. One of them left out is an open issue/);
+  assert.match(
+    prompt,
+    /these runtimes: `local Node` and `Cloudflare Workers`\. One of them left out is an open issue/,
+  );
   assert.match(prompt, /schema change read `docs\/lessons\.md` and follow it/);
   assert.match(prompt, /: `npm test` and `npm run bench`\./);
   assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
 });
 
 test("one variable set does not pull in the others", () => {
-  const onlyLessons = normalizeConfig({ project: "demo", keychain: { githubToken: "g" }, promptVars: { lessonsDoc: "LESSONS.md" } });
+  const onlyLessons = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g" },
+    promptVars: { lessonsDoc: "LESSONS.md" },
+  });
   const prompt = assemblePrompt(onlyLessons, repoWithProjectSection("x"));
   assert.match(prompt, /read `LESSONS\.md` and follow it/);
   assert.doesNotMatch(prompt, /these runtimes/);
@@ -131,8 +149,10 @@ test("one variable set does not pull in the others", () => {
 test("the PR body is a template with issues, evidence and what was left out", () => {
   const prompt = assemblePrompt(config, repoWithProjectSection("x"));
   assert.match(prompt, /## Issue #<N> -- <title>/);
-  assert.match(prompt, /Evidence:\n     - `<command>`: <the summary line it printed>/);
+  assert.match(prompt, /Evidence:\n {5}- `<command>`: <the summary line it printed>/);
   assert.match(prompt, /Left out: <what the issue asked for and did not get, and why>/);
+  assert.match(prompt, /## Issue #<N> -- <title>\n\n {5}Needs from the reviewer: /);
+  assert.match(prompt, /Not verified: <what, why, and where you looked>/);
   assert.doesNotMatch(prompt, /Closes referenced issues\. A human reviews and merges\."`/);
 });
 
@@ -169,8 +189,32 @@ test("a repo can bring its own review prompt", () => {
     review: { model: "claude-opus-5", prompt: ".sandcastle/review.md" },
   });
   const root = repoWithProjectSection("x");
-  writeFileSync(join(root, ".sandcastle/review.md"), "# Review\n\nour own rules\n\n<promise>REVIEW_DONE</promise>\n");
+  writeFileSync(
+    join(root, ".sandcastle/review.md"),
+    "# Review\n\nour own rules\n\n<promise>REVIEW_DONE</promise>\n",
+  );
   assert.match(assembleReviewPrompt(withReview, root), /our own rules/);
+});
+
+test("the core names the stops an unattended run must not make", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"));
+  assert.match(
+    prompt,
+    /Never stop to report: no summary that names the next step without taking it, no offer to continue/,
+  );
+});
+
+test("review findings show how they fail and unverifiable claims are listed", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
+    review: { model: "claude-opus-5" },
+  });
+  const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"));
+  assert.match(prompt, /Give each issue the PR closes to its own subagent/);
+  assert.match(prompt, /check its evidence before you accept a finding/);
+  assert.match(prompt, /how to show it fails/);
+  assert.match(prompt, /A `Could not verify` list/);
 });
 
 test("the review prompt is written next to the implementation one", () => {
@@ -180,6 +224,12 @@ test("the review prompt is written next to the implementation one", () => {
     review: { model: "claude-opus-5" },
   });
   const root = repoWithProjectSection("x");
-  assert.equal(writeReviewPrompt(withReview, root), join(root, ".sandcastle/prompt.review.generated.md"));
-  assert.match(readFileSync(join(root, ".sandcastle/prompt.review.generated.md"), "utf8"), /REVIEW_DONE/);
+  assert.equal(
+    writeReviewPrompt(withReview, root),
+    join(root, ".sandcastle/prompt.review.generated.md"),
+  );
+  assert.match(
+    readFileSync(join(root, ".sandcastle/prompt.review.generated.md"), "utf8"),
+    /REVIEW_DONE/,
+  );
 });

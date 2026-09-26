@@ -276,8 +276,12 @@ It reads the batch on two axes -- against the issues it closes and against
 the specs and repo standards -- verifies every claim in the PR body by
 running the commands it names, and then:
 
+- gives each closed issue to its own subagent and checks each subagent's
+  evidence before accepting a finding,
 - posts one PR review with findings by severity (`blocking`, `major`,
-  `minor`),
+  `minor`), each with the file and line, why it is wrong and how to show it
+  fails, and a `Could not verify` list of what it could not check and where
+  it looked,
 - files one issue per blocking finding, labelled `labels.ready` and starting
   with `Regression of #<PR>` or `Scope cut of #<PR>`, so the implementation
   loop picks it up by itself,
@@ -438,8 +442,12 @@ done-list (a partial leaves the issue open with a comment naming the item),
 the fix touches the code location the issue named or the PR says why not, a
 claim about a measurement or a test run comes with the line that proves it,
 and tests wait for a signal instead of sleeping. The PR body follows the
-template in the core: one section per issue, its evidence lines, and what was
-left out and why.
+template in the core: one section per issue, opening with what the reviewer
+has to decide or check by hand, then its evidence lines, what could not be
+verified and where the agent looked, and what was left out and why. The core
+also names the stops an unattended agent must not make (a summary that names
+the next step without taking it, an offer to continue, a list of options that
+do not block the work): a turn ends only with a signal.
 
 Three sentences of the core are per-repo and disappear when `promptVars` does
 not set them:
