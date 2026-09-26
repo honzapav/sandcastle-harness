@@ -6,8 +6,11 @@
   Sandcastle mounts the git dir of its repo read-write, so a hook or a
   `core.fsmonitor` the agent wrote there ran on the loop machine at the next
   git call. The agent now works in a clone of its own,
-  `.sandcastle/agent-repo/` (`--no-local`, origin = the repo's origin,
-  config rewritten and hooks deleted before every run), and every git call
+  `.sandcastle/agent-repo/` (`--no-local`, origin = the repo's origin;
+  before every run its config is rewritten, its hooks are deleted and its
+  worktrees removed, so each run checks the batch branch out afresh from
+  origin and uncommitted leftovers of a previous run do not carry over),
+  and every git call
   of the launcher, the supervisor and sandcastle on the host runs with
   `core.hooksPath=/dev/null` and `core.fsmonitor=false`. Add
   `.sandcastle/agent-repo/` to the repo's `.gitignore`; the old

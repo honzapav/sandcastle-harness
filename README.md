@@ -502,8 +502,11 @@ the container never sees this repo's `.git`:
   (`.sandcastle/agent-repo/.sandcastle/worktrees/`) live in the clone.
 - Before every run and every `--review-only` start the supervisor rewrites the
   clone's `.git/config` from scratch (origin, nothing else), deletes its hooks,
-  `info/attributes`, `config.worktree` and `commondir`, fetches origin and
-  points its detached HEAD at `origin/<mainBranch>`.
+  `info/attributes`, `config.worktree`, `commondir`, `objects/info/alternates`
+  and every worktree of the previous run (`.git/worktrees/` and
+  `.sandcastle/worktrees/`, so each run checks the batch branch out afresh
+  from the branch on origin), fetches origin and points its detached HEAD at
+  `origin/<mainBranch>`.
 - Every git call of the launcher and the supervisor on the loop machine, and
   sandcastle's own (worktree add, fetch, commit collection), runs with
   `core.hooksPath=/dev/null` and `core.fsmonitor=false` through

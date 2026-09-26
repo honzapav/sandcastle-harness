@@ -78,14 +78,30 @@ export function agentRepoConfig(originUrl: string, objectFormat: string): string
   return `${lines.join("\n")}\n`;
 }
 
-// Files in a git dir that make git read config, hooks or attributes from
-// somewhere else. rmSync removes a symlink itself, never its target.
-const RESET_PATHS = ["config", "config.worktree", "commondir", "hooks", "info/attributes"];
+// Files in a git dir that make git read config, hooks, attributes or objects
+// from somewhere else. `worktrees` holds each worktree's admin dir (its own
+// `commondir`, `HEAD` and `config.worktree`); a worktree whose admin dir or
+// `.git` pointer the container rewrote would be reused by the next run with
+// git reading whatever git dir the pointer names, so every run starts from a
+// fresh `git worktree add` instead. rmSync removes a symlink itself, never
+// its target.
+const RESET_PATHS = [
+  "config",
+  "config.worktree",
+  "commondir",
+  "hooks",
+  "info/attributes",
+  "objects/info/alternates",
+  "worktrees",
+];
+
+/** Where sandcastle checks worktrees out, relative to the repo it is given. */
+const WORKTREES_PATH = ".sandcastle/worktrees";
 
 /**
  * Creates the agent's clone of repoRoot on first use, then, before every run:
- * rewrites its git config (origin = the host repo's origin), removes hooks
- * and attributes, fetches origin and points a detached HEAD at
+ * rewrites its git config (origin = the host repo's origin), removes hooks,
+ * attributes and every worktree of a previous run, fetches origin and points a detached HEAD at
  * origin/<mainBranch>, the base of a batch branch that exists nowhere yet.
  * The clone never checks out files in its own working tree; sandcastle
  * checks the batch branch out in a worktree of the clone. Returns its path.
@@ -103,6 +119,9 @@ export function prepareAgentRepo(repoRoot: string, mainBranch: string): string {
   }
   const gitDir = join(dir, ".git");
   for (const path of RESET_PATHS) rmSync(join(gitDir, path), { recursive: true, force: true });
+  // The worktrees themselves, `.git` pointer files included: the batch branch
+  // lives on origin, so nothing in them is lost.
+  rmSync(join(dir, WORKTREES_PATH), { recursive: true, force: true });
   writeFileSync(join(gitDir, "config"), agentRepoConfig(originUrl, objectFormat));
   hostGit(["fetch", "--quiet", "--prune", "origin"], dir);
   hostGit(["update-ref", "--no-deref", "HEAD", `refs/remotes/origin/${mainBranch}`], dir);

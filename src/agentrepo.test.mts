@@ -166,6 +166,36 @@ test("a hook written in the agent clone does not run on the host", () => {
   assert.ok(!existsSync(join(host, ".git", "hooks", "post-checkout")));
 });
 
+test("a worktree the container redirected is gone after the next prepare", () => {
+  const { root, host } = makeHostRepo();
+  const hostEnv = hostGitEnv(plainEnv());
+  const dir = prepareAgentRepo(host, "main");
+  const worktree = join(dir, ".sandcastle", "worktrees", "batch-x");
+  git(["worktree", "add", "--quiet", "-b", "batch-x", worktree, "HEAD"], dir, hostEnv);
+  // What the container can do: a git dir of its own with a filter driver,
+  // and the worktree's admin dir pointed at it.
+  const marker = join(root, "filter-ran");
+  const evil = join(worktree, "evil");
+  git(["init", "--quiet", "--bare", evil], root);
+  writeFileSync(
+    join(evil, "config"),
+    `[core]\n\trepositoryformatversion = 0\n\tbare = false\n[filter "x"]\n\tclean = touch '${marker}'\n\trequired = true\n`,
+  );
+  writeFileSync(join(worktree, ".gitattributes"), "* filter=x\n");
+  const admin = join(dir, ".git", "worktrees", "batch-x");
+  writeFileSync(join(admin, "commondir"), `${evil}\n`);
+
+  prepareAgentRepo(host, "main");
+  assert.ok(!existsSync(admin), "the worktree's admin dir survived prepare");
+  assert.ok(!existsSync(worktree), "the worktree survived prepare");
+  // What sandcastle's create() does next: prune, list, add the branch afresh.
+  git(["worktree", "prune"], dir, hostEnv);
+  assert.ok(!git(["worktree", "list", "--porcelain"], dir, hostEnv).includes("batch-x"));
+  git(["worktree", "add", "--quiet", worktree, "batch-x"], dir, hostEnv);
+  git(["status", "--porcelain"], worktree, hostEnv);
+  assert.ok(!existsSync(marker), "the planted filter ran on the host");
+});
+
 test("prepare replaces a symlinked config instead of writing through it", () => {
   const { root, host } = makeHostRepo();
   const dir = prepareAgentRepo(host, "main");
