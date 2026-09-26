@@ -1,9 +1,10 @@
 // Batch summary: one notify message at the end of a loop, readable on the
 // phone, so nobody has to poll the loop state. What merged into main while
 // the loop ran, and what waits for a human and on what: PRs labelled
-// needs-human (with the reason the harness gave), red required checks, and
-// fix rounds whose outcome no review confirmed. Every gh failure degrades to
-// "unknown" in the message; the summary never throws.
+// needs-human (with the reason the harness gave), failed checks, fix rounds
+// whose outcome no review confirmed, and the loop's own PRs that only wait
+// for the merge. Every gh failure degrades to "unknown" in the message; the
+// summary never throws.
 
 /** Runs gh on the host and returns its stdout, also when gh exits non-zero; undefined when there is none. */
 export type GhRead = (args: string[]) => string | undefined;
@@ -79,24 +80,46 @@ function needsHumanReason(
   return undefined;
 }
 
-/** Names of the PR's required checks that failed; `gh pr checks` exits non-zero then, hence GhRead. */
-function redRequiredChecks(gh: GhRead, pr: number): string[] {
-  const parsed = parseJson(gh(["pr", "checks", String(pr), "--required", "--json", "name,bucket"]));
-  if (!Array.isArray(parsed)) return [];
-  return parsed
-    .filter((check) => check?.bucket === "fail")
-    .map((check) => String(check?.name ?? "?"));
+const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
+
+/**
+ * Names of the PR's checks that failed; undefined when they cannot be read.
+ * `gh pr checks` reads the status rollup, which a fine-grained PAT cannot
+ * (GitHub offers it no Checks permission), and exits non-zero both on a
+ * failed check and on a PR without checks; its JSON is the answer when there
+ * is one. Otherwise the GitHub Actions runs of the PR's head commit answer,
+ * the newest run of each workflow, readable with Actions: read.
+ */
+function failedChecks(gh: GhRead, pr: number, headOid: string | undefined): string[] | undefined {
+  const checks = parseJson(gh(["pr", "checks", String(pr), "--json", "name,bucket"]));
+  if (Array.isArray(checks))
+    return checks
+      .filter((check) => check?.bucket === "fail")
+      .map((check) => String(check?.name ?? "?"));
+  if (!headOid || !/^[0-9a-f]{7,64}$/.test(headOid)) return undefined;
+  const runs = (
+    parseJson(gh(["api", `repos/{owner}/{repo}/actions/runs?head_sha=${headOid}&per_page=100`])) as
+      | { workflow_runs?: unknown }
+      | undefined
+  )?.workflow_runs;
+  if (!Array.isArray(runs)) return undefined;
+  const newest = new Map<unknown, { name?: unknown; conclusion?: unknown; run_number?: unknown }>();
+  for (const run of runs) {
+    const seen = newest.get(run?.workflow_id);
+    if (!seen || Number(run?.run_number) > Number(seen.run_number))
+      newest.set(run?.workflow_id, run);
+  }
+  return [...newest.values()]
+    .filter((run) => FAILED_CONCLUSIONS.has(String(run.conclusion)))
+    .map((run) => String(run.name ?? "?"));
 }
 
 /**
  * A human hands a PR back by labelling it needs-human, so the label has to
- * exist before the harness first needed it. gh failing leaves it alone.
+ * exist before the harness first needed it. `gh label create` refuses a
+ * label that exists and leaves it as it is; gh failing leaves it alone too.
  */
 function ensureLabel(gh: GhRead, label: string): void {
-  const existing = parseJson(
-    gh(["label", "list", "--search", label, "--limit", "100", "--json", "name"]),
-  );
-  if (!Array.isArray(existing) || existing.some((entry) => entry?.name === label)) return;
   gh([
     "label",
     "create",
@@ -143,7 +166,7 @@ export function collectBatchSummary(input: SummaryInput): BatchSummary {
       "--limit",
       "100",
       "--json",
-      "number,title,headRefName,labels",
+      "number,title,headRefName,headRefOid,labels",
     ]),
   );
   if (!Array.isArray(openRaw)) return { merged, waiting: undefined };
@@ -156,13 +179,8 @@ export function collectBatchSummary(input: SummaryInput): BatchSummary {
     const needsHuman = names.includes(labels.needsHuman);
     const fixRound = input.openFixRounds.get(pr.number);
     // Only the loop's PRs: its label, its branch, or a fix round it ran.
-    if (
-      !needsHuman &&
-      !names.includes(labels.agent) &&
-      pr.headRefName !== input.branch &&
-      fixRound === undefined
-    )
-      continue;
+    const own = names.includes(labels.agent) || pr.headRefName === input.branch;
+    if (!needsHuman && !own && fixRound === undefined) continue;
     const reasons: string[] = [];
     if (needsHuman) {
       const why =
@@ -170,9 +188,14 @@ export function collectBatchSummary(input: SummaryInput): BatchSummary {
         needsHumanReason(gh, pr.number, labels.needsHuman, input.trusted);
       reasons.push(why ? `${labels.needsHuman}: ${why}` : labels.needsHuman);
     }
-    const red = redRequiredChecks(gh, pr.number);
-    if (red.length > 0) reasons.push(`red required checks: ${red.join(", ")}`);
+    const failed = failedChecks(gh, pr.number, pr.headRefOid);
+    if (failed === undefined) reasons.push("checks: unknown");
+    else if (failed.length > 0) reasons.push(`failed checks: ${failed.join(", ")}`);
     if (fixRound !== undefined && !needsHuman) reasons.push(fixRound);
+    // The loop's PR with nothing else open waits for the merge, which is a
+    // human's step too.
+    if (own && !needsHuman && fixRound === undefined && failed?.length === 0)
+      reasons.push("awaiting merge");
     if (reasons.length > 0)
       waiting.push({ number: pr.number, title: String(pr.title ?? ""), reasons });
   }

@@ -1381,7 +1381,6 @@ test("the loop ends with one batch summary: what merged, what waits and on what"
         },
         { number: 12, title: "docs: by a human", headRefName: "docs", headRefOid: "b", labels: [] },
       ]);
-    if (call.startsWith("label list")) return JSON.stringify([{ name: "needs-human" }]);
     if (call.startsWith("pr checks 9"))
       throw Object.assign(new Error("exit 1"), {
         stdout: JSON.stringify([{ name: "test", bucket: "fail" }]),
@@ -1414,7 +1413,7 @@ test("the loop ends with one batch summary: what merged, what waits and on what"
       "Merged (1):",
       "- #5 fix(x): earlier batch",
       "Waiting for you (1):",
-      "- #9 feat(y): this batch: red required checks: test; fix round 1/2 not confirmed by a review",
+      "- #9 feat(y): this batch: failed checks: test; fix round 1/2 not confirmed by a review",
     ].join("\n"),
   );
 });

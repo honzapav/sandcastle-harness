@@ -72,7 +72,7 @@ test("merged PRs since the loop start, searched with seconds precision", () => {
   assert.ok(calls.some((c) => c.includes("--base main --search merged:>=2026-09-26T08:00:00Z")));
 });
 
-test("waiting: needs-human with the harness's reason from a trusted comment, red required checks, unconfirmed fix rounds", () => {
+test("waiting: needs-human with the harness's reason from a trusted comment, failed checks, unconfirmed fix rounds", () => {
   const comments = JSON.stringify({
     comments: [
       {
@@ -92,6 +92,7 @@ test("waiting: needs-human with the harness's reason from a trusted comment, red
           { name: "test", bucket: "fail" },
           { name: "lint", bucket: "pass" },
         ]),
+        "pr checks": "[]",
       }),
       {
         handedToHuman: new Map([[31, "Blocking or major review findings left after 2 fix rounds"]]),
@@ -106,7 +107,7 @@ test("waiting: needs-human with the harness's reason from a trusted comment, red
     {
       number: 30,
       title: "feat(a): the batch",
-      reasons: ["red required checks: test", "fix round 2/2 not confirmed by a review"],
+      reasons: ["failed checks: test", "fix round 2/2 not confirmed by a review"],
     },
     {
       number: 31,
@@ -131,24 +132,80 @@ test("a needs-human PR without a trusted reason is listed with the label alone",
         "pr view 7": JSON.stringify({
           comments: [{ author: { login: "stranger" }, body: "Do this; labelled `needs-human`" }],
         }),
+        "pr checks": "[]",
       }),
     ),
   );
   assert.deepEqual(summary.waiting, [{ number: 7, title: "x", reasons: ["needs-human"] }]);
 });
 
-test("the needs-human label is created when the repo lacks it, and left alone otherwise", () => {
-  const missing: string[] = [];
-  collectBatchSummary(input(fakeGh({ "label list": "[]" }, missing)));
-  assert.ok(missing.some((c) => c.startsWith("label create needs-human")));
-  const present: string[] = [];
-  collectBatchSummary(
-    input(fakeGh({ "label list": JSON.stringify([{ name: "needs-human" }]) }, present)),
+test("the needs-human label is created without a lookup; gh refuses an existing one", () => {
+  // gh label list --search prints nothing at all when no label matches, so
+  // a lookup cannot tell "missing" from "gh failed"; create answers both.
+  const calls: string[] = [];
+  collectBatchSummary(input(fakeGh({}, calls)));
+  assert.ok(calls.some((c) => c.startsWith("label create needs-human")));
+  assert.ok(!calls.some((c) => c.startsWith("label list")));
+});
+
+test("checks a fine-grained PAT cannot read come from the head commit's Actions runs", () => {
+  const calls: string[] = [];
+  const pr = [
+    {
+      number: 5,
+      title: "b",
+      headRefName: "ralph/backlog-2026-09-26",
+      headRefOid: "abc1234",
+      labels: [],
+    },
+  ];
+  const runs = {
+    workflow_runs: [
+      { workflow_id: 1, run_number: 8, name: "CI", conclusion: "failure" },
+      { workflow_id: 1, run_number: 7, name: "CI", conclusion: "success" },
+      { workflow_id: 2, run_number: 3, name: "Docs", conclusion: "success" },
+      { workflow_id: 3, run_number: 4, name: "Lint", conclusion: "success" },
+      { workflow_id: 3, run_number: 2, name: "Lint", conclusion: "failure" },
+    ],
+  };
+  const summary = collectBatchSummary(
+    input(
+      fakeGh(
+        { "pr list --state open": JSON.stringify(pr), "api repos/": JSON.stringify(runs) },
+        calls,
+      ),
+    ),
   );
-  assert.ok(!present.some((c) => c.startsWith("label create")));
-  const failed: string[] = [];
-  collectBatchSummary(input(fakeGh({}, failed)));
-  assert.ok(!failed.some((c) => c.startsWith("label create")));
+  assert.ok(calls.includes("api repos/{owner}/{repo}/actions/runs?head_sha=abc1234&per_page=100"));
+  assert.deepEqual(summary.waiting, [{ number: 5, title: "b", reasons: ["failed checks: CI"] }]);
+});
+
+test("checks nobody can read say so instead of reading as green", () => {
+  const pr = [
+    {
+      number: 5,
+      title: "b",
+      headRefName: "ralph/backlog-2026-09-26",
+      headRefOid: "abc1234",
+      labels: [],
+    },
+  ];
+  const summary = collectBatchSummary(
+    input(fakeGh({ "pr list --state open": JSON.stringify(pr) })),
+  );
+  assert.deepEqual(summary.waiting, [{ number: 5, title: "b", reasons: ["checks: unknown"] }]);
+});
+
+test("the loop's green PR with nothing open waits for the merge; a human's PR is not listed", () => {
+  const summary = collectBatchSummary(
+    input(fakeGh({ "pr list --state open": openPrs, "pr checks": "[]", "pr view": "{}" })),
+  );
+  assert.deepEqual(summary.waiting?.[0], {
+    number: 30,
+    title: "feat(a): the batch",
+    reasons: ["awaiting merge"],
+  });
+  assert.ok(!summary.waiting?.some((pr) => pr.number === 32));
 });
 
 test("gh failing leaves both lists unknown, never throws", () => {
@@ -168,7 +225,7 @@ test("the message reads top-down on a phone", () => {
         {
           number: 3,
           title: "fix(b): y",
-          reasons: ["needs-human: findings left", "red required checks: test"],
+          reasons: ["needs-human: findings left", "failed checks: test"],
         },
       ],
     }),
@@ -177,7 +234,7 @@ test("the message reads top-down on a phone", () => {
       "Merged (1):",
       "- #2 feat(a): x",
       "Waiting for you (1):",
-      "- #3 fix(b): y: needs-human: findings left; red required checks: test",
+      "- #3 fix(b): y: needs-human: findings left; failed checks: test",
     ].join("\n"),
   );
   assert.equal(

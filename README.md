@@ -58,7 +58,8 @@ with a limit message waits for the reset and resumes on the same branch).
    `CLAUDE_CONFIG_DIR` profile directory, so which profile minted the token is
    the only thing that decides what it bills.
    GitHub: a fine-grained PAT with the repo selected under *Only select
-   repositories* and Contents, Issues, Pull requests: read and write. A
+   repositories*, Contents, Issues, Pull requests: read and write, and
+   Actions: read (the batch summary reads failed CI runs with it). A
    public repo is readable by any PAT, writable only when selected. One PAT
    per repo; a PAT shared between loops silently gives every loop the same
    permissions.
@@ -397,7 +398,7 @@ Batch ralph/backlog-2026-09-26: complete, backlog empty.
 Merged (1):
 - #81 fix(review): context = the batch's closed issues only
 Waiting for you (2):
-- #82 feat(harness): 0.14.0 ...: red required checks: test
+- #82 feat(harness): 0.14.0 ...: failed checks: CI
 - #84 fix(logs): ...: needs-human: Blocking or major review findings left after 2 fix rounds
 ```
 
@@ -405,11 +406,15 @@ Waiting for you (2):
 `Waiting for you` lists the loop's open PRs (label `labels.agent`, the batch
 branch, or a fix round it ran) and every open PR labelled `labels.needsHuman`,
 each with what it waits on: the needs-human reason (from the harness's own
-comment, by a trusted author), failed required checks (`gh pr checks
---required`), or a fix round no review confirmed (the review after it
-failed). The `needs-human` label is created when the repo lacks it, so a
-human can hand a PR back with it. A gh failure turns a section into
-`unknown (gh failed)` instead of failing the loop.
+comment, by a trusted author), failed checks, a fix round no review
+confirmed (the review after it failed), or, for the loop's own PR with
+nothing else open, `awaiting merge`. Checks come from `gh pr checks`; a
+fine-grained PAT cannot read those (GitHub has no Checks permission for
+it), so the summary falls back to the GitHub Actions runs of the PR's head
+commit, which needs *Actions: read* on the PAT, and says `checks: unknown`
+when neither answers. The `needs-human` label is created when the repo
+lacks it, so a human can hand a PR back with it. A gh failure turns a
+section into `unknown (gh failed)` instead of failing the loop.
 
 Push to a phone via [ntfy.sh](https://ntfy.sh) (subscribe to the topic in the
 ntfy app; pick an unguessable topic name — whoever knows it can read and post):
