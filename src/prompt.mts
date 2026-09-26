@@ -111,18 +111,25 @@ export function assemblePrompt(config: HarnessConfig, repoRoot: string, trusted:
   return render(core, values, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
 }
 
+/** Shell words for the PRs under review; without a list, the open PR of the checked-out batch branch. */
+function reviewPrWords(prs: number[]): string {
+  if (prs.length > 0) return prs.join(" ");
+  return `$(gh pr list --head "$(git rev-parse --abbrev-ref HEAD)" --state open --json number --jq '.[].number')`;
+}
+
 /**
  * Review prompt = the packaged `prompt/review.md` (or the repo's own, via
  * `review.prompt`) plus the same project section the implementation phase
  * gets: the reviewer reads the batch against the repo's standards, so it
- * needs them in the same words.
+ * needs them in the same words. `prs` are the PRs the review covers
+ * (reviewTargets); `{{REVIEW_PRS}}` expands to them.
  */
-export function assembleReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
+export function assembleReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[] = []): string {
   const path = config.review?.prompt ? resolve(repoRoot, config.review.prompt) : REVIEW_PATH;
   if (!existsSync(path)) throw new Error(`review prompt ${config.review?.prompt} not found`);
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(path, "utf8"), optional);
-  const values = placeholderValues(config, projectSection(config, repoRoot), optional, trusted);
+  const values = { ...placeholderValues(config, projectSection(config, repoRoot), optional, trusted), REVIEW_PRS: reviewPrWords(prs) };
   return render(core, values, [REVIEW_DONE_SIGNAL]);
 }
 
@@ -135,9 +142,9 @@ export function writePrompt(config: HarnessConfig, repoRoot: string, trusted: st
 }
 
 /** Writes the review prompt next to it; returns its absolute path. */
-export function writeReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
+export function writeReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[] = []): string {
   const path = resolve(repoRoot, GENERATED_REVIEW_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, assembleReviewPrompt(config, repoRoot, trusted));
+  writeFileSync(path, assembleReviewPrompt(config, repoRoot, trusted, prs));
   return path;
 }

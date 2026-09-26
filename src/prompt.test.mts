@@ -146,6 +146,20 @@ test("the review prompt is the packaged one plus this repo's project section", (
   assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
 });
 
+test("the review reads every PR it was given, or the batch branch's PR without a list", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
+    review: { model: "claude-opus-5" },
+  });
+  const root = repoWithProjectSection("x");
+  assert.match(assembleReviewPrompt(withReview, root, TRUSTED, [10, 520]), /!`for pr in 10 520; do gh pr view "\$pr" --json [^`]*headRefName/);
+  assert.match(
+    assembleReviewPrompt(withReview, root, TRUSTED),
+    /!`for pr in \$\(gh pr list --head "\$\(git rev-parse --abbrev-ref HEAD\)" --state open --json number --jq '\.\[\]\.number'\); do gh pr view/,
+  );
+});
+
 test("a repo can bring its own review prompt", () => {
   const withReview = normalizeConfig({
     project: "demo",

@@ -862,6 +862,44 @@ test("the review phase runs as its own session on the start token, with its own 
   );
 });
 
+test("the review covers the batch PR and the side-branch PRs the agent opened or pushed to", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events);
+  let branch = "";
+  let reviewPrompt = "";
+  let listed = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput: (args) => {
+        if (args[0] !== "pr") return baseDeps.ghOutput(args);
+        listed += 1;
+        const open = [
+          { number: 3, headRefName: "feature/human", headRefOid: "h1" },
+          { number: 4, headRefName: "feature/agent-pushed", headRefOid: listed === 1 ? "p1" : "p2" },
+        ];
+        if (listed > 1) {
+          open.push({ number: 9, headRefName: branch, headRefOid: "b1" });
+          open.push({ number: 12, headRefName: "ralph/side-462", headRefOid: "s1" });
+        }
+        return JSON.stringify(open);
+      },
+      runAgent: async (options) => {
+        if (!options.promptFile?.includes("review")) {
+          branch = (options.branchStrategy as { branch: string }).branch;
+          return okResult();
+        }
+        reviewPrompt = readFileSync(options.promptFile, "utf8");
+        return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.match(reviewPrompt, /for pr in 4 9 12; do gh pr view/);
+  assert.ok(eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("PRs #4 #9 #12")));
+});
+
 test("a failed review is a missing opinion, not a failed run", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");

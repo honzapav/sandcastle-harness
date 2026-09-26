@@ -50,3 +50,42 @@ export function resolveBatchBranch(
   if (!newest || newest === dated) return { branch: dated, resumed: false };
   return { branch: newest, resumed: true };
 }
+
+// Which PRs a review phase reads. The agent sometimes opens a PR from a side
+// branch of its own; reading only the batch branch's PR left those without a
+// review. A snapshot of the open PRs at supervisor start is compared with the
+// open PRs at review time: a PR that is new, or whose head moved, was opened
+// or pushed to during the run. The batch branch's PR is always in.
+
+export interface OpenPullRequest {
+  number: number;
+  head: string;
+  headOid: string;
+}
+
+/** Open PRs into any base, from `gh pr list`; undefined when gh fails or prints no JSON array. */
+export function listOpenPullRequests(ghOutput: (args: string[]) => string): OpenPullRequest[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(ghOutput(["pr", "list", "--state", "open", "--limit", "100", "--json", "number,headRefName,headRefOid"]));
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  return parsed
+    .filter((pr): pr is { number: number; headRefName: string; headRefOid: string } => typeof pr?.number === "number" && typeof pr?.headRefName === "string")
+    .map((pr) => ({ number: pr.number, head: pr.headRefName, headOid: String(pr.headRefOid ?? "") }));
+}
+
+/**
+ * PR numbers the review covers, ascending: the batch branch's PR plus every
+ * open PR that was not open at `before`, or whose head commit changed since.
+ * Without a snapshot (gh failed at start) only the batch branch's PR is in.
+ */
+export function reviewTargets(before: OpenPullRequest[] | undefined, now: OpenPullRequest[], batchBranch: string): number[] {
+  const earlier = new Map((before ?? []).map((pr) => [pr.number, pr.headOid]));
+  return now
+    .filter((pr) => pr.head === batchBranch || (before !== undefined && earlier.get(pr.number) !== pr.headOid))
+    .map((pr) => pr.number)
+    .sort((a, b) => a - b);
+}

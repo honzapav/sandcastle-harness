@@ -6,7 +6,7 @@ import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import { resolveTrustedAuthors } from "./authors.mts";
-import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
+import { listOpenPullRequests, openPullRequestHeads, resolveBatchBranch, reviewTargets } from "./batch.mts";
 import { IterationWatcher, isStuck, nextStuckState, type IterationOutcome, type StuckState } from "./bounds.mts";
 import { CLAUDE_HOME_PATH, REVIEW_ONLY_ENV, applyEnvOverrides, type HarnessConfig } from "./config.mts";
 import { closedIssues } from "./issues.mts";
@@ -185,6 +185,10 @@ export async function runSupervisor(
   // are the account's limits, whichever phase spends them.
   const reviewPromptFile = config.review ? writeReviewPrompt(config, repoRoot, trusted.logins) : undefined;
   const reviewOnly = process.env[REVIEW_ONLY_ENV] === "1";
+  // Open PRs at start: a review covers the batch PR plus every PR opened or
+  // pushed to after this point (reviewTargets). A review-only start has no
+  // run behind it, so it reads the batch PR alone.
+  const openAtStart = config.review && !reviewOnly ? listOpenPullRequests(ghOutput) : undefined;
 
   // The tokens travel as agent environment, never via files. Docker: container
   // env. Host: process env of the agent, plus a private Claude config dir so
@@ -289,8 +293,12 @@ export async function runSupervisor(
   ): Promise<void> {
     if (!config.review || !reviewPromptFile) return;
     const review = config.review;
-    const promptFile = reviewPromptFile;
-    const startMessage = `Review phase starting (model=${review.model}, profile=${profile}, branch=${branch}).`;
+    // gh failing now leaves the prompt's own fallback: the batch branch's PR.
+    const openNow = listOpenPullRequests(ghOutput);
+    const prs = openNow ? reviewTargets(openAtStart, openNow, branch) : [];
+    const promptFile = writeReviewPrompt(config, repoRoot, trusted.logins, prs);
+    const covered = prs.length > 0 ? `, PRs ${prs.map((pr) => `#${pr}`).join(" ")}` : "";
+    const startMessage = `Review phase starting (model=${review.model}, profile=${profile}, branch=${branch}${covered}).`;
     log(startMessage);
     await notify("review-started", startMessage);
 

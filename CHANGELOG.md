@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The review phase covers every PR the run produced, not only the batch
+  branch's: open PRs are listed at supervisor start, and a review reads the
+  batch PR plus every open PR that is new or whose head moved since then
+  (a PR the agent opened from a side branch). The reviewer posts one review
+  per PR; `review-started` names the PRs. `--review-only` reads the batch PR.
 - A monthly spend limit ("You've hit your monthly spend limit") counts as a
   limit error: the review falls back to `review.fallbackModel` as it does on
   a usage limit, and the worker loop waits instead of walking the failure

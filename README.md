@@ -275,13 +275,16 @@ the review.
 
 The reviewer works from `prompt/review.md` (a repo can replace it with
 `review.prompt`) with the same project section the implementation phase gets.
-It reads the batch on two axes -- against the issues it closes and against
-the specs and repo standards -- verifies every claim in the PR body by
-running the commands it names, and then:
+It reads every PR the run produced -- the batch branch's PR plus each open
+PR that was opened or pushed to since the loop started, such as one the
+agent opened from a side branch of its own; the review-started notification
+lists their numbers -- on two axes: against the issues they close and
+against the specs and repo standards. It verifies every claim in each PR body
+by running the commands it names, and then:
 
 - gives each closed issue to its own subagent and checks each subagent's
   evidence before accepting a finding,
-- posts one PR review with findings by severity (`blocking`, `major`,
+- posts one review per PR with findings by severity (`blocking`, `major`,
   `minor`), each with the file and line, why it is wrong and how to show it
   fails, and a `Could not verify` list of what it could not check and where
   it looked,
@@ -295,7 +298,7 @@ that fails is a missing opinion, not a failed batch: the loop logs it,
 notifies `review-failed` and goes on.
 
 `sandcastle-loop start <profile> --review-only` runs only the review phase on
-the current batch branch, for re-reviewing after a fix. Usage lines and the
+the current batch branch's PR, for re-reviewing after a fix. Usage lines and the
 OTLP resource attributes carry `phase=implement|review`, so the cost of the
 two phases is separable; on the Portuni sample a review costs roughly 10-20 %
 of the implementation run it reads.
