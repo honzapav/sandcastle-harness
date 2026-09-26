@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The review context is the batch's issues only: the reviewer reads the
+  issues the PRs under review close (`Closes #N`, `Fixes #N`, `Resolves #N`
+  in a PR body or commit message, and every `## Issue #N` section of a PR
+  body) instead of the last 20 `closed-by-agent` issues repo-wide, which
+  pulled other batches into the context. A repo with its own
+  `review.prompt` gets the list through the new `{{REVIEW_ISSUES}}`
+  placeholder.
 - The review phase covers every PR the run produced, not only the batch
   branch's: open PRs are listed at supervisor start, and a review reads the
   batch PR plus every open PR that is new or whose head moved since then

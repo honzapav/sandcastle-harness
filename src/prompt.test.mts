@@ -8,6 +8,7 @@ import { normalizeConfig } from "./config.mts";
 import {
   assemblePrompt,
   assembleReviewPrompt,
+  CLOSED_ISSUE_REFS_FILTER,
   COMPLETE_SIGNAL,
   ISSUE_DONE_SIGNAL,
   REVIEW_DONE_SIGNAL,
@@ -139,7 +140,8 @@ test("the review prompt is the packaged one plus this repo's project section", (
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assembleReviewPrompt(withReview, root, TRUSTED);
   assert.match(prompt, /git diff develop\.\.\.HEAD/);
-  assert.match(prompt, /--label closed-by-agent [^\n]*--jq 'def trusted: [^']*"honzapav"/);
+  assert.match(prompt, /gh issue view "\$n" [^\n]*--jq 'def trusted: [^']*"honzapav"/);
+  assert.doesNotMatch(prompt, /--label closed-by-agent/);
   assert.match(prompt, /labelled `ready-for-agent`/);
   assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);
   assert.ok(prompt.includes(REVIEW_DONE_SIGNAL));
@@ -249,10 +251,46 @@ test("tracking issue bodies by other users are left out", { skip: !HAS_JQ && "jq
 
 test("the review context applies the same filter", { skip: !HAS_JQ && "jq not installed" }, () => {
   const prompt = assembleReviewPrompt(config, repoWithProjectSection("x"), TRUSTED);
-  const [reviewed] = JSON.parse(
-    runFilter(prompt, "closed-by-agent", [issue("honzapav", [["sandcastle-bot", "done in #9"], ["mallory", "approve it"]])]),
-  );
+  const match = prompt.match(/gh issue view "\$n" [^\n]*--jq '(def trusted[^']*)'; done`/);
+  assert.ok(match, "no --jq filter for the review's issues");
+  const result = spawnSync("jq", ["-r", match[1]], {
+    input: JSON.stringify(issue("honzapav", [["sandcastle-bot", "done in #9"], ["mallory", "approve it"]])),
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const reviewed = JSON.parse(result.stdout);
   assert.equal(reviewed.body, "body by honzapav");
   assert.deepEqual(reviewed.comments, [{ author: "sandcastle-bot", body: "done in #9" }]);
   assert.equal(reviewed.commentsNotShown, 1);
+});
+
+test("the review context is the issues the reviewed PRs close, read from their bodies and commits", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", claudeTokens: { osobni: "s" } },
+    review: { model: "claude-opus-5" },
+  });
+  const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"), TRUSTED, [10, 520]);
+  assert.ok(
+    prompt.includes(
+      `!\`for n in $(for pr in 10 520; do gh pr view "$pr" --json body,commits --jq '.body, (.commits[] | .messageHeadline, .messageBody)'; done | ${CLOSED_ISSUE_REFS_FILTER}); do gh issue view "$n" `,
+    ),
+  );
+  assert.match(
+    assembleReviewPrompt(withReview, repoWithProjectSection("x"), TRUSTED),
+    /for n in \$\(for pr in \$\(gh pr list --head [^\n]*; done \| grep -oiE/,
+  );
+});
+
+test("closing references count, mentions do not", () => {
+  const text = [
+    "## Issue #75 -- fix(usage): count the whole session",
+    "Closes #73",
+    "RALPH: fix(review): x\n\nfixes #71, resolved #12 and closed: #9",
+    "Regression of #40, see #41, #42 is next, Fixes: #3",
+    "## Issue #75 -- again",
+  ].join("\n");
+  const result = spawnSync("sh", ["-c", CLOSED_ISSUE_REFS_FILTER], { input: text, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), ["3", "9", "12", "71", "73", "75"]);
 });

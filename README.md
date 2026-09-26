@@ -279,8 +279,12 @@ It reads every PR the run produced -- the batch branch's PR plus each open
 PR that was opened or pushed to since the loop started, such as one the
 agent opened from a side branch of its own; the review-started notification
 lists their numbers -- on two axes: against the issues they close and
-against the specs and repo standards. It verifies every claim in each PR body
-by running the commands it names, and then:
+against the specs and repo standards. The issues in its context are the ones
+those PRs close and nothing else: every `Closes #N` (or `Fixes`, `Resolves`)
+in a PR body or commit message and every `## Issue #N` section of a PR body,
+so issues other batches closed do not fill the reviewer's context. It
+verifies every claim in each PR body by running the commands it names, and
+then:
 
 - gives each closed issue to its own subagent and checks each subagent's
   evidence before accepting a finding,
@@ -451,7 +455,7 @@ the repo owner) plus the login of the agent's GitHub token, logs the list in
 `loop.log`, and bakes it into the `jq` filters of the prompts' shell
 expressions: issue bodies, comments and tracking issue bodies by anyone else
 are replaced by a note (`(3 comments by other users not shown.)`), and the
-review phase's context of closed issues gets the same filter
+review phase's context of the batch's issues gets the same filter
 (`commentsNotShown`). The prompts tell both agents never to read issue text
 through `gh issue view` or the API. When no login resolves (no
 `trustedAuthors`, `gh repo view` failing), the supervisor stops instead of

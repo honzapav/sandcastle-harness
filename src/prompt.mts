@@ -118,18 +118,36 @@ function reviewPrWords(prs: number[]): string {
 }
 
 /**
+ * Shell filter over PR bodies and commit messages: the issue numbers they
+ * close, one per line, ascending. A closing keyword (`Closes #7`, `fixed #7`)
+ * or a PR body section heading of the batch template (`## Issue #7`) counts;
+ * a mention (`Regression of #7`, `see #7`) does not.
+ */
+export const CLOSED_ISSUE_REFS_FILTER = "grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?|## issue):? +#[0-9]+' | grep -oE '[0-9]+' | sort -un";
+
+/**
+ * Shell words for the issues the PRs under review close, read from each PR's
+ * body and commit messages: the review context is the batch's issues, not
+ * whatever other batches closed recently.
+ */
+function reviewIssueWords(prs: number[]): string {
+  return `$(for pr in ${reviewPrWords(prs)}; do gh pr view "$pr" --json body,commits --jq '.body, (.commits[] | .messageHeadline, .messageBody)'; done | ${CLOSED_ISSUE_REFS_FILTER})`;
+}
+
+/**
  * Review prompt = the packaged `prompt/review.md` (or the repo's own, via
  * `review.prompt`) plus the same project section the implementation phase
  * gets: the reviewer reads the batch against the repo's standards, so it
  * needs them in the same words. `prs` are the PRs the review covers
- * (reviewTargets); `{{REVIEW_PRS}}` expands to them.
+ * (reviewTargets); `{{REVIEW_PRS}}` expands to them, `{{REVIEW_ISSUES}}` to
+ * the issues they close.
  */
 export function assembleReviewPrompt(config: HarnessConfig, repoRoot: string, trusted: string[], prs: number[] = []): string {
   const path = config.review?.prompt ? resolve(repoRoot, config.review.prompt) : REVIEW_PATH;
   if (!existsSync(path)) throw new Error(`review prompt ${config.review?.prompt} not found`);
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(path, "utf8"), optional);
-  const values = { ...placeholderValues(config, projectSection(config, repoRoot), optional, trusted), REVIEW_PRS: reviewPrWords(prs) };
+  const values = { ...placeholderValues(config, projectSection(config, repoRoot), optional, trusted), REVIEW_PRS: reviewPrWords(prs), REVIEW_ISSUES: reviewIssueWords(prs) };
   return render(core, values, [REVIEW_DONE_SIGNAL]);
 }
 
