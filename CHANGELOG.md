@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
 
 - `start` and `check` update the harness before giving up on a config they
   cannot load: a field from a newer release no longer stops the loop on the
