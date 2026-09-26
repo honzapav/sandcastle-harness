@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
 
 - The worker prompt names the stops an unattended run must not make: a
   summary that names the next step without taking it, an offer to continue,
