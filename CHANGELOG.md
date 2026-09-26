@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 - New config field `harnessUpdates`, default `"latest"`: `start` and `check`
   install the newest harness release tag when it is newer than the running
