@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
@@ -32,6 +32,7 @@ import {
   effectiveAllowlist,
   egressProxyEnv,
 } from "./egress.mts";
+import { installedHarnessVersion } from "./install.mts";
 import { closedIssues } from "./issues.mts";
 import { isAuthError, isLimitError, isSpendLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
@@ -47,6 +48,7 @@ import {
   writePrompt,
   writeReviewPrompt,
 } from "./prompt.mts";
+import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
 import { secretEnvForAgent, takeNotifySecrets } from "./secrets.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
@@ -105,14 +107,10 @@ export function agentLogPath(
   loopStartedAt: Date,
   name: string,
 ): string {
-  const stamp = loopStartedAt
-    .toISOString()
-    .replace(/[-:]/g, "")
-    .replace(/\.\d+Z$/, "Z");
   return resolve(
     repoRoot,
     ".sandcastle/logs",
-    `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${stamp}-${name}.log`,
+    `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${loopId(loopStartedAt)}-${name}.log`,
   );
 }
 
@@ -207,8 +205,47 @@ function resolveFixTargets(
   };
 }
 
+/** What one iteration's captured session says; the session fields are undefined when it was not captured. */
+function iterationFacts(iteration: AgentIteration): {
+  usage: TokenUsage;
+  issue?: number;
+  durationMs?: number;
+  subagents?: number;
+} {
+  const session = readSessionText(iteration.sessionFilePath);
+  const usage = addUsage(
+    addUsage(ZERO_USAGE, iteration.usage),
+    subagentUsageOf(iteration.sessionFilePath),
+  );
+  if (session === undefined) return { usage };
+  return {
+    usage,
+    issue: issueNumberIn(session),
+    durationMs: sessionDurationMs(session),
+    subagents: subagentCountIn(session),
+  };
+}
+
+/** Sandcastle reports commits and the signal per call, not per iteration: they go on its last iteration. */
+function callEnd(
+  result: AgentRunResult,
+  index: number,
+): { completionSignal?: string; commits: string[] } {
+  if (index !== result.iterations.length - 1) return { commits: [] };
+  return {
+    completionSignal: result.completionSignal,
+    commits: result.commits.map((commit) => commit.sha),
+  };
+}
+
+/** Whether the iteration closed `issue`, as far as the stream showed. */
+function closedFor(issue: number | undefined, outcome: IterationOutcome): boolean | undefined {
+  return issue !== undefined && issue === outcome.issue ? outcome.closed : undefined;
+}
+
 /** The slice of sandcastle's per-iteration result the supervisor reads. */
 export interface AgentIteration {
+  readonly sessionId?: string;
   readonly sessionFilePath?: string;
   readonly usage?: TokenUsage;
 }
@@ -351,6 +388,8 @@ export async function runSupervisor(
   log(trusted.description);
 
   const promptFile = writePrompt(config, repoRoot, trusted.logins);
+  const runLog = createRunLog(repoRoot, loopStartedAt, log);
+  const promptHash = runLog.archivePrompt(promptFile);
   // The review phase reads the batch as its own session, without the
   // implementation phase's context, on the same account: the loop's limits
   // are the account's limits, whichever phase spends them.
@@ -387,6 +426,69 @@ export async function runSupervisor(
     log(
       `telemetry is configured but ${HEADER_ENV} is empty; the agent runs without it. Check the Keychain entry ${config.telemetry.headerKeychainService}.`,
     );
+  }
+  runLog.append({
+    type: "loop-start",
+    project: config.project,
+    branch,
+    resumed: batch.resumed,
+    harnessVersion: installedHarnessVersion(),
+    sandbox: config.sandbox,
+    profile,
+    model: config.model,
+    reviewModel: config.review?.model,
+    reviewFallbackModel: config.review?.fallbackModel,
+    maxIterations: config.maxIterations,
+    maxRuns: config.maxRuns,
+    maxHours: config.maxHours,
+    scope: process.env.SANDCASTLE_SCOPE || undefined,
+    prompt: reviewOnly ? undefined : promptHash,
+    trustedAuthors: trusted.logins,
+  });
+
+  // One record per agent session, its transcript copied out of Claude Code's
+  // store (which prunes old sessions) under the loop's id.
+  function recordSession(
+    iteration: AgentIteration | undefined,
+    fields: Omit<
+      SessionRecord,
+      "type" | "agentLog" | "sessionId" | "transcript" | "claudeCodeVersion"
+    >,
+  ): void {
+    const archived = runLog.archiveSession(iteration?.sessionFilePath, fields.name);
+    runLog.append({
+      type: "session",
+      ...fields,
+      sessionId: archived?.sessionId ?? iteration?.sessionId,
+      transcript: archived?.transcript,
+      claudeCodeVersion: archived?.claudeCodeVersion,
+      agentLog: relative(repoRoot, agentLogPath(repoRoot, branch, loopStartedAt, fields.name)),
+    });
+  }
+
+  // A review or fix round: one agent call, its sessions recorded one by one.
+  function recordCall(
+    result: AgentRunResult,
+    call: Pick<
+      SessionRecord,
+      "run" | "phase" | "name" | "iteration" | "model" | "prs" | "prompt"
+    > & {
+      callMs: number;
+    },
+  ): void {
+    const { callMs, ...fields } = call;
+    const price = resolveModelPrice(call.model, config.pricing);
+    for (const [index, iteration] of result.iterations.entries()) {
+      const facts = iterationFacts(iteration);
+      recordSession(iteration, {
+        ...fields,
+        ...callEnd(result, index),
+        durationMs: result.iterations.length === 1 ? callMs : undefined,
+        usage: facts.usage,
+        costUsd: costOf(facts.usage, price),
+        subagents: facts.subagents,
+      });
+    }
   }
 
   const claudeHome = resolve(repoRoot, CLAUDE_HOME_PATH);
@@ -486,29 +588,43 @@ export async function runSupervisor(
     result: AgentRunResult,
     callMs: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
+    call: { run: number; name: string; outcome: IterationOutcome },
   ): Promise<TokenUsage> {
     let total = ZERO_USAGE;
     for (const [index, iteration] of result.iterations.entries()) {
-      const session = readSessionText(iteration.sessionFilePath);
-      const only = result.iterations.length === 1;
-      const usage = addUsage(
-        addUsage(ZERO_USAGE, iteration.usage),
-        subagentUsageOf(iteration.sessionFilePath),
-      );
+      const facts = iterationFacts(iteration);
+      const fallback: { issue?: number; durationMs?: number } =
+        result.iterations.length === 1
+          ? { issue: issueNumberIn(result.stdout), durationMs: callMs }
+          : {};
+      const issue = facts.issue ?? fallback.issue;
+      const durationMs = facts.durationMs ?? fallback.durationMs;
+      const costUsd = costOf(facts.usage, price);
       const line = formatIterationLine({
         iteration: index + 1,
         iterations: result.iterations.length,
-        issue:
-          (session === undefined ? undefined : issueNumberIn(session)) ??
-          (only ? issueNumberIn(result.stdout) : undefined),
-        durationMs:
-          (session === undefined ? undefined : sessionDurationMs(session)) ??
-          (only ? callMs : undefined),
-        usage,
-        costUsd: costOf(usage, price),
-        subagents: session === undefined ? undefined : subagentCountIn(session),
+        issue,
+        durationMs,
+        usage: facts.usage,
+        costUsd,
+        subagents: facts.subagents,
       });
-      total = addUsage(total, usage);
+      total = addUsage(total, facts.usage);
+      recordSession(iteration, {
+        run: call.run,
+        phase: "implement",
+        name: call.name,
+        iteration: index + 1,
+        model: config.model,
+        issue,
+        closed: closedFor(issue, call.outcome),
+        ...callEnd(result, index),
+        durationMs,
+        usage: facts.usage,
+        costUsd,
+        subagents: facts.subagents,
+        prompt: promptHash,
+      });
       log(line);
       await notify("issue-done", line);
     }
@@ -609,6 +725,7 @@ export async function runSupervisor(
             .filter((pr) => pr.head === branch)
             .map((pr) => pr.number);
     const promptFile = writeReviewPrompt(config, repoRoot, trusted.logins, prs);
+    const reviewPromptHash = runLog.archivePrompt(promptFile);
     const covered = prs.length > 0 ? `, PRs ${prList(prs)}` : "";
     const reviewSignals = reviewSignalsFor(review.fixRounds);
 
@@ -618,7 +735,7 @@ export async function runSupervisor(
     const reviewPosted = (since: number): boolean =>
       reviewedSince(reviewed(), lastTrustedReviewAt, since);
 
-    async function reviewOn(model: string, name: string): Promise<AgentRunResult> {
+    async function reviewOn(model: string, name: string, round: number): Promise<AgentRunResult> {
       const startedAt = Date.now();
       const streamed = textCollector();
       const agentRun = runAgent({
@@ -648,7 +765,7 @@ export async function runSupervisor(
         },
         hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
       });
-      const result = await agentRun.catch((e: Error) => {
+      const result: AgentRunResult = await agentRun.catch((e: Error) => {
         const recovered = afterCleanupFailure(e, streamed.text(), reviewSignals, () =>
           reviewPosted(startedAt),
         );
@@ -677,6 +794,16 @@ export async function runSupervisor(
           ? undefined
           : sessions.reduce((total, session) => total + subagentCountIn(session ?? ""), 0),
       });
+      recordCall(result, {
+        run: runNumber,
+        phase: "review",
+        name,
+        iteration: round,
+        model,
+        prs: reviewed(),
+        prompt: reviewPromptHash,
+        callMs: reviewMs,
+      });
       log(`${line} model=${model}`);
       await notify("review-finished", line);
       return result;
@@ -696,10 +823,10 @@ export async function runSupervisor(
         const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
         log(fallbackMessage);
         await notify("review-started", fallbackMessage);
-        return reviewOn(review.fallbackModel, name);
+        return reviewOn(review.fallbackModel, name, round);
       };
       try {
-        return await reviewOn(review.model, name).catch(fallback);
+        return await reviewOn(review.model, name, round).catch(fallback);
       } catch (e) {
         const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
         log(message);
@@ -712,6 +839,7 @@ export async function runSupervisor(
     async function fixRound(round: number, targets: number[]): Promise<boolean> {
       const name = `fix-${runNumber}-${round}`;
       const fixPromptFile = writeFixPrompt(config, repoRoot, trusted.logins, targets, round);
+      const fixPromptHash = runLog.archivePrompt(fixPromptFile);
       const startMessage = `Fix round ${round}/${review.fixRounds} starting (model=${config.model}, branch=${branch}, PRs ${prList(targets)}).`;
       log(startMessage);
       await notify("fix-started", startMessage);
@@ -746,7 +874,7 @@ export async function runSupervisor(
         });
         // Like the review: a fix round that pushed and signalled is done,
         // whatever the worktree cleanup after it says.
-        const result = await agentRun.catch((e: Error) => {
+        const result: AgentRunResult = await agentRun.catch((e: Error) => {
           const recovered = afterCleanupFailure(e, streamed.text(), FIX_DONE_SIGNAL, () => true);
           log(
             `Worktree cleanup failed after fix round ${round} ended (${e.message.slice(0, 200)}); the round counts.`,
@@ -758,13 +886,24 @@ export async function runSupervisor(
             addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
           ZERO_USAGE,
         );
+        const fixMs = Date.now() - startedAt;
         const line = formatIterationLine({
           iteration: round,
           iterations: review.fixRounds,
           phase: "fix",
-          durationMs: Date.now() - startedAt,
+          durationMs: fixMs,
           usage,
           costUsd: costOf(usage, price),
+        });
+        recordCall(result, {
+          run: runNumber,
+          phase: "fix",
+          name,
+          iteration: round,
+          model: config.model,
+          prs: targets,
+          prompt: fixPromptHash,
+          callMs: fixMs,
         });
         // Without the signal the round still counts: the next review says
         // what is left.
@@ -835,6 +974,7 @@ export async function runSupervisor(
 
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string): Promise<void> {
+    runLog.append({ type: "loop-end", outcome });
     const summary = collectBatchSummary({
       gh: ghRead,
       mainBranch: config.mainBranch,
@@ -999,6 +1139,19 @@ export async function runSupervisor(
           log(
             `Iteration aborted after the issue was closed (${iterationId}); no usage reported for it.`,
           );
+          recordSession(undefined, {
+            run: runNumber,
+            phase: "implement",
+            name,
+            iteration: 1,
+            model: config.model,
+            issue: watcher.outcome.issue,
+            closed: watcher.outcome.closed,
+            aborted: true,
+            durationMs: Date.now() - callStartedAt,
+            commits: [],
+            prompt: promptHash,
+          });
           noteClosed(watcher.outcome, []);
           labelClosed(watcher.outcome);
           await trackStuck(watcher.outcome, iterationId);
@@ -1011,7 +1164,11 @@ export async function runSupervisor(
         budget -= Math.max(result.iterations.length, 1);
         runUsage = addUsage(
           runUsage,
-          await reportIterations(result, Date.now() - callStartedAt, notify),
+          await reportIterations(result, Date.now() - callStartedAt, notify, {
+            run: runNumber,
+            name,
+            outcome: watcher.outcome,
+          }),
         );
         noteClosed(watcher.outcome, result.commits);
         labelClosed(watcher.outcome);
@@ -1040,10 +1197,33 @@ export async function runSupervisor(
         [...closed].sort((a, b) => a - b),
       );
       log(finishMessage);
+      runLog.append({
+        type: "run-end",
+        run: runNumber,
+        outcome: completed ? "complete" : "finished",
+        iterations,
+        commits,
+        closed: [...closed].sort((a, b) => a - b),
+        durationMs: Date.now() - startedAt,
+        usage: runUsage,
+        costUsd: costOf(runUsage, price),
+      });
       await notify("run-finished", finishMessage);
       if (config.review?.when === "run") await runReviewPhase(runNumber, notify);
     } catch (e) {
       failed = e instanceof Error ? e : new Error(String(e));
+      runLog.append({
+        type: "run-end",
+        run: runNumber,
+        outcome: "failed",
+        error: failed.message.slice(0, 2000),
+        iterations,
+        commits,
+        closed: [...closed].sort((a, b) => a - b),
+        durationMs: Date.now() - startedAt,
+        usage: runUsage,
+        costUsd: costOf(runUsage, price),
+      });
       const failMessage = `Run failed: ${failed.message.slice(0, 300)}`;
       log(failMessage);
       await notify("run-failed", failMessage);
