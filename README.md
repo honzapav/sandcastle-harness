@@ -122,6 +122,7 @@ loop instead.
 | `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
+| `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
 | `egress` | `{ "enabled": true, "allow": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `enabled: false` turns the fence off — see Network egress |
 
 Unknown keys are refused at start (`unknown config key: ...`, with the known
@@ -168,6 +169,25 @@ starts a new sandbox and syncs the branch. Capacity of a loop is therefore
 budget, not the loop. Nothing is lost between iterations: the worktree and the
 batch branch stay, and an unfinished issue is simply open again on the next
 issue list.
+
+### Batch PR
+
+The harness opens the batch PR as a draft before the first iteration (label
+`labels.agent`, title `chore(sandcastle): batch <branch>`). A new batch
+branch starts on origin as one empty commit on `mainBranch`
+(`<commitPrefix>: open batch <branch>`), made through the GitHub API, since
+GitHub refuses a PR without commits; a branch that already exists is left as
+it is, and an open PR of the branch (a resumed batch) is the batch PR
+already. The agent retitles the PR and adds a section per issue. After every
+finished issue the harness appends a `Closes #<N>` line for each issue the
+batch closed that the body lacks. When the batch ends (`batch-summary`), the
+harness marks the draft ready for review if its body closes at least one
+issue; a draft that closes nothing stays a draft. A `gh` failure in any of
+these steps is logged and the loop goes on; when the draft could not be
+opened, the agent opens the PR with its first issue.
+
+Repos whose CI skips draft PRs get no checks on the batch PR until it is
+marked ready, so a review phase during the batch sees none.
 
 ### Iteration bounds
 
@@ -500,6 +520,52 @@ second PR opening beside it); with no open batch PR it starts today's branch.
 A merged or closed PR is never resumed. `start` and `status` say
 `(resumed, its PR is open)` when that happened; a failing `gh` (offline, no
 auth) falls back to today's branch.
+
+### Webhook
+
+With `webhook` set, the supervisor also POSTs every lifecycle event as JSON
+to `webhook.url`, plus a `heartbeat` every 10 minutes while the loop runs
+(limit waits and backoffs included; the timer stops when the loop ends). The
+heartbeat goes to the webhook only, never to the `notify` command. The
+secret lives in the Keychain under `webhook.secretKeychainService`; the
+launcher reads it inside the tmux command like the tokens, an empty one
+fails the start, and the agent never gets it. `check` prints the target.
+
+```sh
+security add-generic-password -U -s sandcastle.loop-webhook.secret -a "$USER" -w "<shared secret of the receiver>"
+```
+
+```json
+"webhook": {
+  "url": "https://gh-sync.tempo.ooo/hooks/loop",
+  "secretKeychainService": "sandcastle.loop-webhook.secret"
+}
+```
+
+Each request carries `X-Sandcastle-Signature: sha256=<hex>`, the
+HMAC-SHA256 of the raw body under the secret, and `Content-Type:
+application/json`. The body:
+
+| Field | Value |
+|---|---|
+| `typ` | the event: the notify event names, `stopped` sent as `stop`, and `heartbeat` |
+| `udalost` | the harness's own event name (`stopped` stays `stopped`) |
+| `zprava` | the log line, as `SANDCASTLE_MESSAGE` (empty for `heartbeat`) |
+| `beh` | `N/M`, as `SANDCASTLE_RUN` |
+| `projekt` | `project` |
+| `repo` | `owner/name`, from `gh repo view` at start |
+| `stroj` | the machine's host name without `.local` |
+| `vetev` | the batch branch |
+| `pr_url` | the batch PR, once known |
+| `znacka_behu` | `SANDCASTLE_RUN_TAG` from the loop's environment, `""` when unset |
+| `postup` | issues this start closed, `done/total` with the open `labels.ready` issues at start as the total |
+| `cena_usd` | estimated cost of this start so far, all phases; left out without a price for the model |
+| `ok` | `batch-summary` only: `true` when the backlog is done (or a `--review-only` start finished), else `false` |
+| `cas` | ISO time of the event |
+
+Posts go out one at a time in the order of the events, so a heartbeat never
+overtakes a terminal event. A post that fails or takes longer than 5 s is a
+line in `loop.log` and the loop goes on.
 
 ### How the tokens travel
 

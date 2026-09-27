@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Loop webhook. New optional config `webhook: { url, secretKeychainService }`:
+  every lifecycle event also goes out as a JSON POST to `url`, signed with
+  `X-Sandcastle-Signature: sha256=<hex HMAC-SHA256 of the raw body>`, with
+  `repo`, `stroj`, `vetev`, `pr_url`, `znacka_behu`, `postup`, `cena_usd`
+  and `cas` next to the event (`stopped` goes out as `typ: "stop"`). A
+  `heartbeat` goes to the webhook only, every 10 minutes while the loop
+  runs. The secret is read from the Keychain inside the tmux command; an
+  empty one fails the start. A failing or slow webhook (5 s) is logged and
+  never stops the loop. `check` prints the target.
+- `SANDCASTLE_RUN_TAG` in the loop's environment goes into every webhook
+  event as `znacka_behu`.
+- The batch PR opens as a draft when the batch starts, not with the first
+  issue. A new batch branch starts on origin with one empty commit on
+  `mainBranch` (`<commitPrefix>: open batch <branch>`), because GitHub
+  refuses a PR without commits. After every finished issue the harness
+  appends `Closes #<N>` to the PR body, and at the end of the batch it marks
+  the draft ready for review when the body closes an issue. The prompt tells
+  the agent the PR exists; it still opens one when the draft could not be
+  opened. Repos whose CI skips drafts get no checks on the batch PR until
+  the end. No new config.
+
 ## 0.14.0
 
 - Docker mode: the container reaches the outside only through an allowlist
