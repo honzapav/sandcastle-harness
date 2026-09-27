@@ -23,7 +23,7 @@ export interface BatchPrSpec {
 
 type Gh = (args: string[]) => string;
 
-export const BATCH_PR_BODY =
+const BATCH_PR_BODY =
   "Autonomous implementation by Sandcastle. A human reviews and merges.\n\n" +
   "Draft opened by the harness at batch start. Each finished issue adds its section and its `Closes #<N>` line.";
 

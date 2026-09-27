@@ -23,7 +23,7 @@ export interface WebhookConfig {
 export const WEBHOOK_SECRET_ENV = "SANDCASTLE_WEBHOOK_SECRET";
 /** Environment variable a launcher of the loop sets to tag the run (an Asana task GID). */
 export const RUN_TAG_ENV = "SANDCASTLE_RUN_TAG";
-export const HEARTBEAT_INTERVAL_MS = 10 * 60_000;
+const HEARTBEAT_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_TIMEOUT_MS = 5_000;
 
 export type LoopEvent = NotifyEvent | "heartbeat";

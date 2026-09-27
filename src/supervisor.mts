@@ -226,6 +226,15 @@ function resolveFixTargets(
   };
 }
 
+/** A single-iteration phase's usage: its iterations and their subagents. */
+function usageOfRun(result: AgentRunResult): TokenUsage {
+  return result.iterations.reduce(
+    (total, iteration) =>
+      addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
+    ZERO_USAGE,
+  );
+}
+
 /** The slice of sandcastle's per-iteration result the supervisor reads. */
 export interface AgentIteration {
   readonly sessionFilePath?: string;
@@ -769,11 +778,7 @@ export async function runSupervisor(
         return recovered;
       });
       const reviewMs = Date.now() - startedAt;
-      const usage = result.iterations.reduce(
-        (total, iteration) =>
-          addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
-        ZERO_USAGE,
-      );
+      const usage = usageOfRun(result);
       addCost(costOf(usage, resolveModelPrice(model, config.pricing)));
       const sessions = result.iterations.map((iteration) =>
         readSessionText(iteration.sessionFilePath),
@@ -865,11 +870,7 @@ export async function runSupervisor(
           );
           return recovered;
         });
-        const usage = result.iterations.reduce(
-          (total, iteration) =>
-            addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
-          ZERO_USAGE,
-        );
+        const usage = usageOfRun(result);
         addCost(costOf(usage, price));
         const line = formatIterationLine({
           iteration: round,

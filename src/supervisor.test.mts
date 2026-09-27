@@ -1814,25 +1814,30 @@ test("egress off leaves the container on Docker's default network, without a pro
 
 const HOOK_URL = "https://hook.test/hooks/loop";
 
+const BATCH_GH_ANSWERS: [string, string][] = [
+  ["api user", "sandcastle-bot"],
+  ["repo view --json owner", "honzapav"],
+  ["repo view --json nameWithOwner", "honzapav/portuni"],
+  ["issue list", "7"],
+  ["pr list --head", "[]"],
+  ["api repos/{owner}/{repo}/git/matching-refs", ""],
+  ["api repos/{owner}/{repo}/git/ref/heads/main", "mainsha"],
+  ["api repos/{owner}/{repo}/git/commits/", "treesha"],
+  ["api -X POST repos/{owner}/{repo}/git/commits", "emptysha"],
+  ["api -X POST", "{}"],
+  ["pr create", "https://github.com/honzapav/portuni/pull/9"],
+  ["pr view 9 --json body --jq", "Autonomous implementation"],
+  [
+    "pr view 9 --json isDraft,body",
+    '{"isDraft":true,"body":"Autonomous implementation\\n\\nCloses #3"}',
+  ],
+];
+
 function batchGh(calls: string[][]): (args: string[]) => string {
   return (args) => {
     calls.push(args);
     const joined = args.join(" ");
-    if (joined.startsWith("api user")) return "sandcastle-bot";
-    if (joined.startsWith("repo view --json owner")) return "honzapav";
-    if (joined.startsWith("repo view --json nameWithOwner")) return "honzapav/portuni";
-    if (joined.startsWith("issue list")) return "7";
-    if (joined.startsWith("pr list --head")) return "[]";
-    if (joined.includes("git/matching-refs")) return "";
-    if (joined.includes("git/ref/heads/main")) return "mainsha";
-    if (joined.startsWith("api repos/{owner}/{repo}/git/commits/")) return "treesha";
-    if (joined.startsWith("api -X POST repos/{owner}/{repo}/git/commits")) return "emptysha";
-    if (joined.startsWith("api -X POST")) return "{}";
-    if (joined.startsWith("pr create")) return "https://github.com/honzapav/portuni/pull/9";
-    if (joined.startsWith("pr view 9 --json body --jq")) return "Autonomous implementation";
-    if (joined.startsWith("pr view 9 --json isDraft,body"))
-      return '{"isDraft":true,"body":"Autonomous implementation\\n\\nCloses #3"}';
-    return "";
+    return BATCH_GH_ANSWERS.find(([prefix]) => joined.startsWith(prefix))?.[1] ?? "";
   };
 }
 
