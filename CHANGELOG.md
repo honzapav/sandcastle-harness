@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0
 
 - Run records for analysis. `.sandcastle/logs/runs.jsonl` gets one JSON
   line per loop start (harness version, models, profile, prompt hash),
