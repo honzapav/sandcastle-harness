@@ -205,6 +205,44 @@ function resolveFixTargets(
   };
 }
 
+/** What one iteration's captured session says; the session fields are undefined when it was not captured. */
+function iterationFacts(iteration: AgentIteration): {
+  usage: TokenUsage;
+  issue?: number;
+  durationMs?: number;
+  subagents?: number;
+} {
+  const session = readSessionText(iteration.sessionFilePath);
+  const usage = addUsage(
+    addUsage(ZERO_USAGE, iteration.usage),
+    subagentUsageOf(iteration.sessionFilePath),
+  );
+  if (session === undefined) return { usage };
+  return {
+    usage,
+    issue: issueNumberIn(session),
+    durationMs: sessionDurationMs(session),
+    subagents: subagentCountIn(session),
+  };
+}
+
+/** Sandcastle reports commits and the signal per call, not per iteration: they go on its last iteration. */
+function callEnd(
+  result: AgentRunResult,
+  index: number,
+): { completionSignal?: string; commits: string[] } {
+  if (index !== result.iterations.length - 1) return { commits: [] };
+  return {
+    completionSignal: result.completionSignal,
+    commits: result.commits.map((commit) => commit.sha),
+  };
+}
+
+/** Whether the iteration closed `issue`, as far as the stream showed. */
+function closedFor(issue: number | undefined, outcome: IterationOutcome): boolean | undefined {
+  return issue !== undefined && issue === outcome.issue ? outcome.closed : undefined;
+}
+
 /** The slice of sandcastle's per-iteration result the supervisor reads. */
 export interface AgentIteration {
   readonly sessionId?: string;
@@ -428,6 +466,31 @@ export async function runSupervisor(
     });
   }
 
+  // A review or fix round: one agent call, its sessions recorded one by one.
+  function recordCall(
+    result: AgentRunResult,
+    call: Pick<
+      SessionRecord,
+      "run" | "phase" | "name" | "iteration" | "model" | "prs" | "prompt"
+    > & {
+      callMs: number;
+    },
+  ): void {
+    const { callMs, ...fields } = call;
+    const price = resolveModelPrice(call.model, config.pricing);
+    for (const [index, iteration] of result.iterations.entries()) {
+      const facts = iterationFacts(iteration);
+      recordSession(iteration, {
+        ...fields,
+        ...callEnd(result, index),
+        durationMs: result.iterations.length === 1 ? callMs : undefined,
+        usage: facts.usage,
+        costUsd: costOf(facts.usage, price),
+        subagents: facts.subagents,
+      });
+    }
+  }
+
   const claudeHome = resolve(repoRoot, CLAUDE_HOME_PATH);
   // The agent's Claude Code settings are the harness's, not the machine's:
   // the close guard has to be there in both modes (container: written at
@@ -529,33 +592,24 @@ export async function runSupervisor(
   ): Promise<TokenUsage> {
     let total = ZERO_USAGE;
     for (const [index, iteration] of result.iterations.entries()) {
-      const session = readSessionText(iteration.sessionFilePath);
-      const only = result.iterations.length === 1;
-      const last = index === result.iterations.length - 1;
-      const usage = addUsage(
-        addUsage(ZERO_USAGE, iteration.usage),
-        subagentUsageOf(iteration.sessionFilePath),
-      );
-      const issue =
-        (session === undefined ? undefined : issueNumberIn(session)) ??
-        (only ? issueNumberIn(result.stdout) : undefined);
-      const durationMs =
-        (session === undefined ? undefined : sessionDurationMs(session)) ??
-        (only ? callMs : undefined);
-      const costUsd = costOf(usage, price);
-      const subagents = session === undefined ? undefined : subagentCountIn(session);
+      const facts = iterationFacts(iteration);
+      const fallback: { issue?: number; durationMs?: number } =
+        result.iterations.length === 1
+          ? { issue: issueNumberIn(result.stdout), durationMs: callMs }
+          : {};
+      const issue = facts.issue ?? fallback.issue;
+      const durationMs = facts.durationMs ?? fallback.durationMs;
+      const costUsd = costOf(facts.usage, price);
       const line = formatIterationLine({
         iteration: index + 1,
         iterations: result.iterations.length,
         issue,
         durationMs,
-        usage,
+        usage: facts.usage,
         costUsd,
-        subagents,
+        subagents: facts.subagents,
       });
-      total = addUsage(total, usage);
-      // Sandcastle reports the call's commits and signal, not the
-      // iteration's; they go on its last iteration.
+      total = addUsage(total, facts.usage);
       recordSession(iteration, {
         run: call.run,
         phase: "implement",
@@ -563,14 +617,12 @@ export async function runSupervisor(
         iteration: index + 1,
         model: config.model,
         issue,
-        closed:
-          issue !== undefined && issue === call.outcome.issue ? call.outcome.closed : undefined,
-        completionSignal: last ? result.completionSignal : undefined,
+        closed: closedFor(issue, call.outcome),
+        ...callEnd(result, index),
         durationMs,
-        usage,
+        usage: facts.usage,
         costUsd,
-        subagents,
-        commits: last ? result.commits.map((commit) => commit.sha) : [],
+        subagents: facts.subagents,
         prompt: promptHash,
       });
       log(line);
@@ -742,28 +794,16 @@ export async function runSupervisor(
           ? undefined
           : sessions.reduce((total, session) => total + subagentCountIn(session ?? ""), 0),
       });
-      for (const [index, iteration] of result.iterations.entries()) {
-        const iterationUsage = addUsage(
-          addUsage(ZERO_USAGE, iteration.usage),
-          subagentUsageOf(iteration.sessionFilePath),
-        );
-        const session = sessions[index];
-        recordSession(iteration, {
-          run: runNumber,
-          phase: "review",
-          name,
-          iteration: round,
-          model,
-          prs: reviewed(),
-          completionSignal: result.completionSignal,
-          durationMs: result.iterations.length === 1 ? reviewMs : undefined,
-          usage: iterationUsage,
-          costUsd: costOf(iterationUsage, resolveModelPrice(model, config.pricing)),
-          subagents: session === undefined ? undefined : subagentCountIn(session),
-          commits: [],
-          prompt: reviewPromptHash,
-        });
-      }
+      recordCall(result, {
+        run: runNumber,
+        phase: "review",
+        name,
+        iteration: round,
+        model,
+        prs: reviewed(),
+        prompt: reviewPromptHash,
+        callMs: reviewMs,
+      });
       log(`${line} model=${model}`);
       await notify("review-finished", line);
       return result;
@@ -855,29 +895,16 @@ export async function runSupervisor(
           usage,
           costUsd: costOf(usage, price),
         });
-        for (const [index, iteration] of result.iterations.entries()) {
-          const iterationUsage = addUsage(
-            addUsage(ZERO_USAGE, iteration.usage),
-            subagentUsageOf(iteration.sessionFilePath),
-          );
-          const session = readSessionText(iteration.sessionFilePath);
-          const last = index === result.iterations.length - 1;
-          recordSession(iteration, {
-            run: runNumber,
-            phase: "fix",
-            name,
-            iteration: round,
-            model: config.model,
-            prs: targets,
-            completionSignal: last ? result.completionSignal : undefined,
-            durationMs: result.iterations.length === 1 ? fixMs : undefined,
-            usage: iterationUsage,
-            costUsd: costOf(iterationUsage, price),
-            subagents: session === undefined ? undefined : subagentCountIn(session),
-            commits: last ? result.commits.map((commit) => commit.sha) : [],
-            prompt: fixPromptHash,
-          });
-        }
+        recordCall(result, {
+          run: runNumber,
+          phase: "fix",
+          name,
+          iteration: round,
+          model: config.model,
+          prs: targets,
+          prompt: fixPromptHash,
+          callMs: fixMs,
+        });
         // Without the signal the round still counts: the next review says
         // what is left.
         log(
