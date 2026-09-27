@@ -172,22 +172,33 @@ issue list.
 
 ### Batch PR
 
-The harness opens the batch PR as a draft before the first iteration (label
-`labels.agent`, title `chore(sandcastle): batch <branch>`). A new batch
-branch starts on origin as one empty commit on `mainBranch`
-(`<commitPrefix>: open batch <branch>`), made through the GitHub API, since
-GitHub refuses a PR without commits; a branch that already exists is left as
-it is, and an open PR of the branch (a resumed batch) is the batch PR
-already. The agent retitles the PR and adds a section per issue. After every
-finished issue the harness appends a `Closes #<N>` line for each issue the
-batch closed that the body lacks. When the batch ends (`batch-summary`), the
-harness marks the draft ready for review if its body closes at least one
-issue; a draft that closes nothing stays a draft. A `gh` failure in any of
-these steps is logged and the loop goes on; when the draft could not be
-opened, the agent opens the PR with its first issue.
+Without `webhook`, the agent opens the batch PR with its first issue. With
+`webhook` set and at least one open `labels.ready` issue at start (not
+counting `labels.humanOnly` and `labels.blocked`), the harness keeps the
+batch PR instead:
 
-Repos whose CI skips draft PRs get no checks on the batch PR until it is
-marked ready, so a review phase during the batch sees none.
+- It opens the PR as a draft before the first iteration (label
+  `labels.agent`, title `chore(sandcastle): batch <branch>`). An open PR of
+  the branch (a resumed batch) is reused and keeps its draft state.
+- A batch branch origin lacks starts there as one empty commit on
+  `mainBranch` (`<commitPrefix>: open batch <branch>`), made through the
+  GitHub API, since GitHub refuses a PR without commits. A local branch of
+  that name (in the agent's clone, or in this repo in host mode) is moved to
+  origin's; when it holds commits that are not on `origin/<mainBranch>`, or
+  a worktree has it checked out, the harness logs it and leaves the PR to
+  the agent for this start.
+- The prompt names the PR, so the agent updates it instead of opening one.
+- After every finished issue the harness appends a `Closes #<N>` line for
+  each issue the batch closed that the body lacks.
+- After a batch that ends well (`batch-summary` with `ok`: backlog done) it
+  marks the draft it opened in this start ready for review, if the body
+  closes at least one issue. A stop, a failure or a signal leaves the draft
+  a draft.
+
+Every step is bookkeeping: a `gh` or `git` failure (60 s timeout each) is
+logged with gh's error text and the agent opens the PR as it would without
+the webhook. Repos whose CI skips draft PRs get no checks on the batch PR
+until it is marked ready, so a review phase during the batch sees none.
 
 ### Iteration bounds
 
@@ -523,7 +534,8 @@ auth) falls back to today's branch.
 
 ### Webhook
 
-With `webhook` set, the supervisor also POSTs every lifecycle event as JSON
+With `webhook` set, the batch PR opens as a draft at start (see Batch PR),
+and the supervisor also POSTs every lifecycle event as JSON
 to `webhook.url`, plus a `heartbeat` every 10 minutes while the loop runs
 (limit waits and backoffs included; the timer stops when the loop ends). The
 heartbeat goes to the webhook only, never to the `notify` command. The
@@ -553,7 +565,7 @@ application/json`. The body:
 | `zprava` | the log line, as `SANDCASTLE_MESSAGE` (empty for `heartbeat`) |
 | `beh` | `N/M`, as `SANDCASTLE_RUN` |
 | `projekt` | `project` |
-| `repo` | `owner/name`, from `gh repo view` at start |
+| `repo` | `owner/name`, from `gh repo view` at start, else from the origin URL |
 | `stroj` | the machine's host name without `.local` |
 | `vetev` | the batch branch |
 | `pr_url` | the batch PR, once known |

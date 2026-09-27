@@ -13,15 +13,17 @@
   never stops the loop. `check` prints the target.
 - `SANDCASTLE_RUN_TAG` in the loop's environment goes into every webhook
   event as `znacka_behu`.
-- The batch PR opens as a draft when the batch starts, not with the first
-  issue. A new batch branch starts on origin with one empty commit on
-  `mainBranch` (`<commitPrefix>: open batch <branch>`), because GitHub
-  refuses a PR without commits. After every finished issue the harness
-  appends `Closes #<N>` to the PR body, and at the end of the batch it marks
-  the draft ready for review when the body closes an issue. The prompt tells
-  the agent the PR exists; it still opens one when the draft could not be
-  opened. Repos whose CI skips drafts get no checks on the batch PR until
-  the end. No new config.
+- With `webhook` set and a backlog at start, the batch PR opens as a draft
+  when the batch starts; without the webhook the agent opens it as before,
+  prompt unchanged. A new batch branch starts on origin with one empty
+  commit on `mainBranch` (`<commitPrefix>: open batch <branch>`), because
+  GitHub refuses a PR without commits; a stale local branch of that name is
+  moved to origin's, or, when it holds its own commits, the start leaves
+  the PR to the agent. After every finished issue the harness appends
+  `Closes #<N>` to the PR body. After a batch that ends well it marks the
+  draft it opened ready for review; a stop leaves it a draft. The prompt
+  names the PR. Repos whose CI skips drafts get no checks on the batch PR
+  until the end. No new config.
 
 ## 0.14.0
 
