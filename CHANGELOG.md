@@ -25,6 +25,18 @@
   names the PR. Repos whose CI skips drafts get no checks on the batch PR
   until the end. No new config.
 
+## 0.15.0
+
+- Run records for analysis. `.sandcastle/logs/runs.jsonl` gets one JSON
+  line per loop start (harness version, models, profile, prompt hash),
+  agent session (phase, issue, PRs, usage, cost, duration, subagents,
+  commits, Claude Code version, session id), run end and loop end. After
+  every session the supervisor copies its transcript and subagent
+  transcripts out of Claude Code's own store, which prunes old sessions, to
+  `.sandcastle/logs/sessions/<loop>/<name>/`, and every prompt an agent got
+  is stored once by content hash in `.sandcastle/logs/prompts/`. Nothing to
+  configure; `.sandcastle/logs/` is already gitignored.
+
 ## 0.14.0
 
 - Docker mode: the container reaches the outside only through an allowlist

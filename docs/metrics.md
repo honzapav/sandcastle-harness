@@ -18,6 +18,7 @@ OTLP export the loop sends with `telemetry` on (README -> Telemetry).
 | `Regression of #<PR>` / `Scope cut of #<PR>` as the first line of a follow-up issue | the agent, and humans filing bugs | `prompt/core.md`, README |
 | `run`, `iteration`, `project`, `profile` resource attributes | the supervisor | OTLP, per iteration |
 | tokens, duration, cost, subagents per iteration | the supervisor | `.sandcastle/logs/loop.log`, `issue-done` notification |
+| one record per loop start, agent session, run end and loop end, with the archived transcript and the prompt hash | the supervisor | `.sandcastle/logs/runs.jsonl`, `sessions/`, `prompts/` (README -> Run records) |
 
 The three labels have to exist in each repo before the loop runs there:
 

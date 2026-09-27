@@ -522,7 +522,9 @@ then opens a tmux session on the per-project socket whose command reads both
 tokens from the Keychain and starts the supervisor under `caffeinate`. Logs:
 `.sandcastle/logs/loop.log` (supervisor) and
 `.sandcastle/logs/<branch>-<loop start>-worker-<run>-<call>.log` (agent; review
-and fix rounds likewise, e.g. `...-20260926T081530Z-review-1.log`). The loop
+and fix rounds likewise, e.g. `...-20260926T081530Z-review-1.log`), plus
+the run records in `.sandcastle/logs/runs.jsonl`, `sessions/` and `prompts/`
+(Metrics -> Run records). The loop
 start (UTC) is in the name because run numbers restart at every `start`, so a
 restart on the same branch writes new files instead of appending to the old ones. `stop` kills the session; the worktree and the batch branch stay. The
 next `start` resumes the newest batch branch whose PR into `mainBranch` is
@@ -778,6 +780,54 @@ per batch, issues closed per run, cost per closed issue, gate reruns per
 issue) and gives the Grafana queries -- GitHub datasource for the repo side,
 the OTLP series from Telemetry for the token side, one dashboard per project
 via the `project` attribute and one across projects.
+
+### Run records
+
+`.sandcastle/logs/runs.jsonl` is the loop's record for analysis: one JSON line
+per event, appended across starts, every line with `schema`, `loop` (the loop
+start in UTC, e.g. `20260926T081530Z`, the same stamp as in the agent log
+names) and `at`.
+
+| `type` | Written | Fields |
+|---|---|---|
+| `loop-start` | once per start | `project`, `branch`, `resumed`, `harnessVersion`, `sandbox`, `profile`, `model`, `reviewModel`, `reviewFallbackModel`, `maxIterations`, `maxRuns`, `maxHours`, `scope`, `prompt`, `trustedAuthors` |
+| `session` | after every agent session: implement iteration, review, fix round | `run`, `phase` (`implement`, `review`, `fix`), `name`, `iteration`, `model`, `sessionId`, `transcript`, `agentLog`, `claudeCodeVersion`, `issue`, `closed`, `prs`, `completionSignal`, `aborted`, `durationMs`, `usage`, `costUsd`, `subagents`, `commits`, `prompt` |
+| `run-end` | after every run | `run`, `outcome` (`finished`, `complete`, `failed`), `error`, `iterations`, `commits`, `closed`, `durationMs`, `usage`, `costUsd` |
+| `loop-end` | when the loop stops, whatever stops it | `outcome` (the batch summary's first line) |
+
+A field without a value is left out. For review sessions `iteration` is the
+review round (0 before any fix round), for fix sessions the fix round.
+`commits` and `completionSignal` belong to the agent call and sit on its last
+session.
+
+- **Transcripts.** Claude Code stores each session on the loop machine under
+  `~/.claude/projects/` and prunes old ones. After every session the
+  supervisor copies it, with the subagent transcripts beside it, to
+  `.sandcastle/logs/sessions/<loop>/<name>/<sessionId>.jsonl`; `transcript`
+  points there. The layout is Claude Code's own, so tools that read Claude
+  Code sessions read the archive too.
+- **Prompts.** Every prompt an agent got is stored once under its content
+  hash in `.sandcastle/logs/prompts/<hash>.md`; `prompt` on `loop-start` and
+  `session` is that hash. Two runs with the same hash ran on the same prompt,
+  so a prompt change can be compared before and after.
+- **Gaps.** An iteration the supervisor ended after the issue close
+  (`aborted: true`) has no transcript and no usage: sandcastle reports
+  nothing for it. A session whose transcript sandcastle did not capture has
+  no `transcript` and no `claudeCodeVersion`.
+
+Nothing prunes `.sandcastle/logs/`; a transcript is a few MB at most. Writing
+the record never stops the loop: a failed write logs one line in `loop.log`.
+
+Outcomes stay on GitHub and are joined by `issue` and `prs`, and by the
+`branch` of the loop's `loop-start` (merged or not, `Regression of #<PR>`, `Scope cut of #<PR>`, `needs-human`,
+`agent-blocked`). Examples:
+
+```bash
+# Cost and duration per closed issue
+jq -c 'select(.type=="session" and .phase=="implement" and .issue) | {loop, issue, closed, costUsd, min: ((.durationMs // 0)/60000|floor), transcript}' .sandcastle/logs/runs.jsonl
+# Sessions per prompt version
+jq -r 'select(.type=="session") | [.prompt, .phase] | @tsv' .sandcastle/logs/runs.jsonl | sort | uniq -c
+```
 
 ## Upgrade
 
