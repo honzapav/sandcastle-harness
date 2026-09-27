@@ -10,6 +10,7 @@ import {
   loopEventBody,
   loopEventType,
   machineName,
+  repoFromRemoteUrl,
   startHeartbeat,
   takeWebhookSecret,
   WEBHOOK_SECRET_ENV,
@@ -343,4 +344,17 @@ test("the launcher reads the webhook secret inside the tmux command and refuses 
   );
   assert.equal(lines[3], "  exit 1");
   assert.equal(lines[4], "fi");
+});
+
+test("repo falls back to owner/name from the origin URL", () => {
+  for (const url of [
+    "https://github.com/honzapav/portuni.git",
+    "https://github.com/honzapav/portuni",
+    "https://x-access-token:abc@github.com/honzapav/portuni.git",
+    "git@github.com:honzapav/portuni.git",
+    "ssh://git@github.com/honzapav/portuni",
+  ])
+    assert.equal(repoFromRemoteUrl(url), "honzapav/portuni", url);
+  assert.equal(repoFromRemoteUrl("/local/path/repo"), "");
+  assert.equal(repoFromRemoteUrl(""), "");
 });

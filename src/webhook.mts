@@ -205,6 +205,12 @@ export function webhookExportLines(config: HarnessConfig, logPath: string): stri
   ];
 }
 
+/** `owner/name` from a GitHub remote URL (https, ssh or scp form); "" for anything else. */
+export function repoFromRemoteUrl(url: string): string {
+  const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(url.trim());
+  return match ? `${match[1]}/${match[2]}` : "";
+}
+
 /** The host name without the `.local` macOS appends. */
 export function machineName(hostname: string): string {
   return hostname.replace(/\.local$/i, "");
