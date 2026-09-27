@@ -1,12 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
-import { hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
+import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   listOpenPullRequests,
@@ -16,9 +16,14 @@ import {
 } from "./batch.mts";
 import {
   type BatchPr,
+  createBatchBranch,
+  createDraftPr,
   findBatchPr,
+  ghRunner,
+  gitRunner,
+  localBranchState,
   markBatchPrReady,
-  openDraftBatchPr,
+  remoteBranchSha,
   syncCloses,
 } from "./batchpr.mts";
 import {
@@ -81,6 +86,7 @@ import {
   loopEventBody,
   machineName,
   RUN_TAG_ENV,
+  repoFromRemoteUrl,
   startHeartbeat,
   takeWebhookSecret,
   withWebhook,
@@ -277,6 +283,8 @@ export interface SupervisorDeps {
   every?: HeartbeatOptions["every"];
   /** This machine's name for the webhook; production asks the OS. */
   hostname?: () => string;
+  /** git for the batch PR's branch bookkeeping, in `cwd`; production runs git with a 60 s timeout. */
+  batchGit?: (args: string[], cwd: string) => string;
 }
 
 export async function runSupervisor(
@@ -332,7 +340,11 @@ export async function runSupervisor(
     log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
   // The batch as the loop webhook reports it: its PR, the issues this start
   // closed (the PR gets a Closes line for each), and what it cost so far.
+  // `trackPr`: the harness keeps the batch PR (webhook on and a backlog at
+  // start); `openedDraft`: it opened the draft in this start.
   let batchPr: BatchPr | undefined;
+  let trackPr = false;
+  let openedDraft = false;
   const closedInBatch = new Set<number>();
   let batchCostUsd: number | undefined;
   let batchOk: boolean | undefined;
@@ -344,11 +356,21 @@ export async function runSupervisor(
     const done = closedInBatch.size;
     return openAtStart === undefined ? String(done) : `${done}/${Math.max(openAtStart, done)}`;
   };
+  // The gh calls of the webhook and the batch PR: stderr in the error, 60 s at most.
+  const ghBatch = deps.ghOutput ?? ghRunner(repoRoot);
+  const batchGit = deps.batchGit ?? ((args: string[], cwd: string) => gitRunner(cwd)(args));
   const ghQuiet = (args: string[]): string | undefined => {
     try {
-      return ghOutput(args) || undefined;
+      return ghBatch(args) || undefined;
     } catch {
       return undefined;
+    }
+  };
+  const originRepo = (): string => {
+    try {
+      return repoFromRemoteUrl(batchGit(["remote", "get-url", "origin"], repoRoot));
+    } catch {
+      return "";
     }
   };
   const webhookSecret = takeWebhookSecret();
@@ -366,13 +388,14 @@ export async function runSupervisor(
   const eventContext = {
     project: config.project,
     repo: webhookOn
-      ? (ghQuiet(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]) ?? "")
+      ? (ghQuiet(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]) ??
+        originRepo())
       : "",
     machine: machineName((deps.hostname ?? hostname)()),
     branch,
     runTag: process.env[RUN_TAG_ENV] ?? "",
   };
-  if (webhookOn) {
+  {
     const count = Number(
       ghQuiet([
         "issue",
@@ -469,7 +492,7 @@ export async function runSupervisor(
   }
   log(trusted.description);
 
-  const promptFile = writePrompt(config, repoRoot, trusted.logins);
+  let promptFile = writePrompt(config, repoRoot, trusted.logins);
   // The review phase reads the batch as its own session, without the
   // implementation phase's context, on the same account: the loop's limits
   // are the account's limits, whichever phase spends them.
@@ -951,12 +974,12 @@ export async function runSupervisor(
   // never thrown. An agent that opened the PR itself (the draft could not be
   // opened at start) gets it found here.
   function syncBatchCloses(): void {
-    if (closedInBatch.size === 0) return;
-    batchPr ??= findBatchPr(ghOutput, branch);
+    if (!trackPr || closedInBatch.size === 0) return;
+    batchPr ??= findBatchPr(ghBatch, branch);
     if (!batchPr) return;
     try {
       const added = syncCloses(
-        ghOutput,
+        ghBatch,
         batchPr.number,
         [...closedInBatch].sort((a, b) => a - b),
       );
@@ -967,10 +990,12 @@ export async function runSupervisor(
     }
   }
 
+  // Ready for review only after a batch that ended well, and only the draft
+  // this start opened: a stop leaves the draft, a resumed PR keeps its state.
   function readyBatchPr(): void {
-    if (!batchPr) return;
+    if (!openedDraft || !batchPr) return;
     try {
-      if (markBatchPrReady(ghOutput, batchPr.number))
+      if (markBatchPrReady(ghBatch, batchPr.number))
         log(`PR #${batchPr.number} marked ready for review.`);
     } catch (e) {
       log(`Could not mark PR #${batchPr.number} ready for review: ${(e as Error).message}`);
@@ -979,7 +1004,7 @@ export async function runSupervisor(
 
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
-    readyBatchPr();
+    if (ok) readyBatchPr();
     batchOk = ok;
     const summary = collectBatchSummary({
       gh: ghRead,
@@ -994,6 +1019,93 @@ export async function runSupervisor(
     const message = formatBatchSummary(branch, outcome, summary);
     log(message);
     await notifier.send("batch-summary", message, runId);
+  }
+
+  // The repo sandcastle checks the batch branch out of: the agent's clone
+  // (docker; undefined before its first run) or this repo (host).
+  const checkoutRepo = (): string | undefined => {
+    if (!inContainer) return repoRoot;
+    const clone = resolve(repoRoot, AGENT_REPO_PATH);
+    return existsSync(resolve(clone, ".git", "HEAD")) ? clone : undefined;
+  };
+
+  // Brings origin's batch branch into the checkout repo; true when it did.
+  const fetchBranch = (cwd: string): boolean => {
+    try {
+      batchGit(["fetch", "--quiet", "origin", branch, config.mainBranch], cwd);
+      return true;
+    } catch (e) {
+      log(`git fetch origin ${branch} failed: ${(e as Error).message}`);
+      return false;
+    }
+  };
+
+  const batchSpec = {
+    branch,
+    mainBranch: config.mainBranch,
+    label: config.labels.agent,
+    commitPrefix: config.commitPrefix,
+  };
+  const reasonOf = (e: unknown) => (e as Error).message;
+
+  // Creates the batch branch on origin; a reason when the draft path is off
+  // for this start. A local branch of that name would be checked out instead
+  // of the new one and its push refused: it moves to origin's, unless it
+  // holds work.
+  function newBatchBranch(cwd: string | undefined): string | undefined {
+    let local: ReturnType<typeof localBranchState> = { kind: "absent" };
+    if (cwd) {
+      fetchBranch(cwd);
+      try {
+        local = localBranchState((args) => batchGit(args, cwd), branch, config.mainBranch);
+      } catch (e) {
+        return `local branch ${branch} unreadable: ${reasonOf(e)}`;
+      }
+      if (local.kind === "unsafe") return `local branch ${branch} in ${cwd}: ${local.reason}`;
+    }
+    try {
+      createBatchBranch(ghBatch, batchSpec);
+    } catch (e) {
+      return reasonOf(e);
+    }
+    if (cwd && fetchBranch(cwd) && local.kind === "safe") moveLocalBranch(cwd);
+    return undefined;
+  }
+
+  function moveLocalBranch(cwd: string): void {
+    try {
+      batchGit(["branch", "--force", branch, `refs/remotes/origin/${branch}`], cwd);
+      log(`Local branch ${branch} in ${cwd} moved to origin/${branch}.`);
+    } catch (e) {
+      log(`Could not move local branch ${branch} to origin/${branch}: ${reasonOf(e)}`);
+    }
+  }
+
+  // The batch branch on origin, fetched into the checkout repo; a reason when it is not there.
+  function batchBranchOnOrigin(cwd: string | undefined): string | undefined {
+    let onOrigin: string;
+    try {
+      onOrigin = remoteBranchSha(ghBatch, branch);
+    } catch (e) {
+      return reasonOf(e);
+    }
+    if (!onOrigin) return newBatchBranch(cwd);
+    if (cwd) fetchBranch(cwd);
+    return undefined;
+  }
+
+  function openBatchDraft(): void {
+    const skipped = batchBranchOnOrigin(checkoutRepo());
+    try {
+      if (skipped) throw new Error(skipped);
+      batchPr = createDraftPr(ghBatch, batchSpec);
+      openedDraft = true;
+      log(`Opened draft PR #${batchPr.number} for ${branch}: ${batchPr.url}`);
+    } catch (e) {
+      log(
+        `No draft PR for ${branch} (${reasonOf(e).slice(0, 300)}); the agent opens the PR with its first issue.`,
+      );
+    }
   }
 
   // The webhook hears from a running loop at least every 10 minutes, limit
@@ -1030,33 +1142,21 @@ export async function runSupervisor(
     exit(signal === "SIGINT" ? 130 : 143);
   });
 
-  // The batch PR opens as a draft now, not with the first issue: the
-  // webhook reports it from the first event on. An open PR of the branch
-  // (a resumed batch) is the batch PR already. Opening it is bookkeeping:
-  // when it fails, the agent opens the PR with its first issue, as before.
-  batchPr = findBatchPr(ghOutput, branch);
-  if (!batchPr) {
-    try {
-      batchPr = openDraftBatchPr(ghOutput, {
-        branch,
-        mainBranch: config.mainBranch,
-        label: config.labels.agent,
-        commitPrefix: config.commitPrefix,
+  // With the webhook on and a backlog at start, the harness keeps the batch
+  // PR: a draft opens now, so the webhook reports it from the first event
+  // on. An open PR of the branch (a resumed batch) is the batch PR already.
+  // Without the webhook the agent opens the PR with its first issue, as it
+  // always did. Every step is bookkeeping: a failure is logged, and the
+  // agent opens the PR instead.
+  if (config.webhook && openAtStart !== undefined && openAtStart > 0) {
+    trackPr = true;
+    batchPr = findBatchPr(ghBatch, branch);
+    if (!batchPr) openBatchDraft();
+    if (batchPr)
+      promptFile = writePrompt(config, repoRoot, trusted.logins, {
+        pr: batchPr.number,
+        opened: openedDraft,
       });
-      log(`Opened draft PR #${batchPr.number} for ${branch}: ${batchPr.url}`);
-    } catch (e) {
-      log(
-        `Could not open the draft PR for ${branch} (${(e as Error).message.slice(0, 300)}); the agent opens the PR with its first issue.`,
-      );
-    }
-  }
-  // Host mode checks the branch out of this repo: it needs origin's copy.
-  if (batchPr && !inContainer) {
-    try {
-      git(["fetch", "--quiet", "origin", branch], repoRoot);
-    } catch (e) {
-      log(`git fetch origin ${branch} failed: ${(e as Error).message}`);
-    }
   }
 
   let otherFailures = 0;

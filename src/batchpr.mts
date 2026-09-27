@@ -1,12 +1,14 @@
-// The batch PR is the harness's, not the agent's first issue's: a draft
-// opens when the batch starts, so the PR and its URL exist from the first
-// event on (the loop webhook carries it), every finished issue adds its
-// `Closes #<n>` line, and at the end of the batch the draft is marked ready
-// for review, which is where an agent-opened PR used to start. GitHub
-// refuses a PR without commits, so a new batch branch starts with an empty
-// commit on mainBranch, made through the API. Every call goes through `gh`,
-// which throws on failure; the supervisor logs and carries on, and the
-// prompt still tells the agent to open the PR when none exists.
+import { execFileSync } from "node:child_process";
+
+// With the loop webhook on and a backlog at start, the batch PR is the
+// harness's, not the agent's first issue's: a draft opens when the batch
+// starts, so the PR and its URL exist from the first event on (the webhook
+// carries it), every finished issue adds its `Closes #<n>` line, and after a
+// batch that ended well the draft this start opened is marked ready for
+// review. GitHub refuses a PR without commits, so a new batch branch starts
+// with an empty commit on mainBranch, made through the API. Every call goes
+// through `gh` (or git), which throws on failure with its stderr; the
+// supervisor logs and carries on, and the agent opens the PR as before.
 
 export interface BatchPr {
   number: number;
@@ -22,6 +24,10 @@ export interface BatchPrSpec {
 }
 
 type Gh = (args: string[]) => string;
+type Git = (args: string[]) => string;
+
+/** Every gh and git call of the batch PR stops after this long. */
+const GH_TIMEOUT_MS = 60_000;
 
 const BATCH_PR_BODY =
   "Autonomous implementation by Sandcastle. A human reviews and merges.\n\n" +
@@ -59,16 +65,18 @@ export function findBatchPr(gh: Gh, branch: string): BatchPr | undefined {
   return { number: pr.number, url: pr.url };
 }
 
-/** Creates `branch` on origin as one empty commit on mainBranch, unless it exists. */
-function ensureBranch(gh: Gh, spec: BatchPrSpec): void {
-  const ref = `refs/heads/${spec.branch}`;
-  const existing = gh([
+/** Sha of `branch` on origin; "" when origin has no such branch. */
+export function remoteBranchSha(gh: Gh, branch: string): string {
+  return gh([
     "api",
-    `repos/{owner}/{repo}/git/matching-refs/heads/${spec.branch}`,
+    `repos/{owner}/{repo}/git/matching-refs/heads/${branch}`,
     "--jq",
-    `.[] | select(.ref == "${ref}") | .object.sha`,
-  ]);
-  if (existing.trim()) return;
+    `.[] | select(.ref == "refs/heads/${branch}") | .object.sha`,
+  ]).trim();
+}
+
+/** Creates `branch` on origin as one empty commit on mainBranch; origin must not have it yet. */
+export function createBatchBranch(gh: Gh, spec: BatchPrSpec): void {
   const base = gh([
     "api",
     `repos/{owner}/{repo}/git/ref/heads/${spec.mainBranch}`,
@@ -96,15 +104,18 @@ function ensureBranch(gh: Gh, spec: BatchPrSpec): void {
     "POST",
     "repos/{owner}/{repo}/git/refs",
     "-f",
-    `ref=${ref}`,
+    `ref=refs/heads/${spec.branch}`,
     "-f",
     `sha=${commit}`,
   ]);
 }
 
-/** Opens the batch's draft PR; throws when gh fails. */
-export function openDraftBatchPr(gh: Gh, spec: BatchPrSpec): BatchPr {
-  ensureBranch(gh, spec);
+// gh's own wording when a PR is created with a label the repo lacks; gh
+// then refuses the whole PR, not just the label.
+const MISSING_LABEL = /could not add label: .* not found/i;
+
+/** Opens the batch's draft PR from a branch origin has; throws when gh fails. */
+export function createDraftPr(gh: Gh, spec: BatchPrSpec): BatchPr {
   const create = (label: boolean) =>
     gh([
       "pr",
@@ -124,12 +135,78 @@ export function openDraftBatchPr(gh: Gh, spec: BatchPrSpec): BatchPr {
   try {
     url = create(true);
   } catch (e) {
-    // A repo without the label: gh refuses the whole PR, not just the label.
-    if (!/label/i.test((e as Error).message)) throw e;
+    if (!MISSING_LABEL.test((e as Error).message)) throw e;
     url = create(false);
   }
   return prFromUrl(url);
 }
+
+export type LocalBranchState =
+  | { kind: "absent" }
+  | { kind: "safe" }
+  | { kind: "unsafe"; reason: string };
+
+/**
+ * A local branch named like a batch branch the harness is about to create
+ * on origin: absent, safe to move to origin's (no commit that is not on
+ * origin/<mainBranch>, the new branch's base, and not checked out in a
+ * worktree), or holding work the move would drop.
+ */
+export function localBranchState(git: Git, branch: string, mainBranch: string): LocalBranchState {
+  try {
+    if (!git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).trim())
+      return { kind: "absent" };
+  } catch {
+    return { kind: "absent" };
+  }
+  const worktrees = git(["worktree", "list", "--porcelain"]).split("\n\n");
+  const holder = worktrees.find((entry) =>
+    entry.split("\n").includes(`branch refs/heads/${branch}`),
+  );
+  if (holder)
+    return {
+      kind: "unsafe",
+      reason: `checked out in ${holder.split("\n")[0].replace(/^worktree /, "")}`,
+    };
+  const ahead = Number(
+    git([
+      "rev-list",
+      "--count",
+      `refs/heads/${branch}`,
+      "--not",
+      `refs/remotes/origin/${mainBranch}`,
+    ]).trim(),
+  );
+  if (ahead > 0) return { kind: "unsafe", reason: `${ahead} commits not on origin/${mainBranch}` };
+  return { kind: "safe" };
+}
+
+function runner(command: "gh" | "git", cwd: string, timeoutMs: number): Gh {
+  return (args) => {
+    try {
+      return execFileSync(command, args, {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: timeoutMs,
+        killSignal: "SIGKILL",
+      }).trim();
+    } catch (e) {
+      const stderr = String((e as { stderr?: unknown }).stderr ?? "").trim();
+      throw new Error(
+        `${command} ${args.slice(0, 2).join(" ")} failed: ${stderr || (e as Error).message}`,
+      );
+    }
+  };
+}
+
+/** Runs gh in `cwd` with a timeout; a failure carries gh's stderr in its message. */
+export const ghRunner = (cwd: string, timeoutMs = GH_TIMEOUT_MS): Gh =>
+  runner("gh", cwd, timeoutMs);
+
+/** Runs git in `cwd` with a timeout, like ghRunner. */
+export const gitRunner = (cwd: string, timeoutMs = GH_TIMEOUT_MS): Git =>
+  runner("git", cwd, timeoutMs);
 
 const hasCloses = (body: string, issue: number) =>
   new RegExp(`\\bcloses\\s+#${issue}(?!\\d)`, "i").test(body);
