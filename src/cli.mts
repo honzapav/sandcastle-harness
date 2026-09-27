@@ -46,6 +46,7 @@ import {
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
+import { webhookExportLines } from "./webhook.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -130,6 +131,7 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   if (config.telemetry) services.push(config.telemetry.headerKeychainService);
   services.push(...Object.values(config.keychain.sandboxSecrets));
   services.push(...Object.values(config.keychain.notifySecrets));
+  if (config.webhook) services.push(config.webhook.secretKeychainService);
   if (services.every(keychainReadable)) return;
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
@@ -426,6 +428,7 @@ function loopCommand(
     `fi`,
     ...secretGuardLines(config.keychain.sandboxSecrets, LOOP_LOG_PATH),
     ...secretGuardLines(config.keychain.notifySecrets, LOOP_LOG_PATH, "notifySecrets"),
+    ...webhookExportLines(config, LOOP_LOG_PATH),
     `caffeinate -is '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
   ].join("\n");
 }

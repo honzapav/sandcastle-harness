@@ -4,6 +4,7 @@ import { EGRESS_LOG_PATH, effectiveAllowlist } from "./egress.mts";
 import { SANDCASTLE_PACKAGE_PATH } from "./install.mts";
 import { notifyLine } from "./notify.mts";
 import { resolveModelPrice } from "./pricing.mts";
+import { webhookLine } from "./webhook.mts";
 
 // What `sandcastle-loop check` prints after the preflight passed: one line
 // per concern, each saying what is on and where it comes from.
@@ -89,6 +90,7 @@ export function checkLines(config: HarnessConfig, ctx: CheckContext): string[] {
     egressLine(config),
     sandboxSecretsLine(config),
     notifyLine(config),
+    webhookLine(config),
     timeCapLine(config),
     `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
     costLine(config),

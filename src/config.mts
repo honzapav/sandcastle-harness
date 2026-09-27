@@ -6,6 +6,7 @@ import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
 import type { TelemetryConfig } from "./telemetry.mts";
+import type { WebhookConfig } from "./webhook.mts";
 
 // Per-repo behaviour of the loop. Everything else (launcher, supervisor,
 // prompt core) is shared and versioned in this package.
@@ -165,6 +166,13 @@ export interface HarnessConfig {
    */
   notify?: string;
   /**
+   * Second event target next to `notify`: every lifecycle event and a
+   * heartbeat every 10 minutes, POSTed as JSON to `url` and signed with
+   * HMAC-SHA256 (`X-Sandcastle-Signature`). The secret comes from the
+   * Keychain, never from config.json. Unset: no webhook.
+   */
+  webhook?: WebhookConfig;
+  /**
    * Docker mode: the agent container reaches the outside only through an
    * allowlist proxy (egress.mts). `enabled` defaults to true; `allow` adds
    * hosts to the defaults.
@@ -259,6 +267,7 @@ export const KNOWN_KEYS = {
     "review",
     "telemetry",
     "notify",
+    "webhook",
     "egress",
   ],
   keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets", "notifySecrets"],
@@ -267,6 +276,7 @@ export const KNOWN_KEYS = {
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
   review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
+  webhook: ["url", "secretKeychainService"],
   egress: ["enabled", "allow"],
 } as const;
 
@@ -443,6 +453,27 @@ function review(value: unknown): HarnessConfig["review"] {
       : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
     when,
     fixRounds,
+  };
+}
+
+function webhook(value: unknown): WebhookConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value))
+    throw new ConfigError("webhook must be an object with url and secretKeychainService");
+  if (value.secret !== undefined) {
+    throw new ConfigError(
+      "webhook secrets are read from the Keychain (webhook.secretKeychainService), never from config.json",
+    );
+  }
+  rejectUnknownKeys(value, KNOWN_KEYS.webhook, "webhook");
+  const url = nonEmptyString(value.url, "webhook.url");
+  if (!/^https?:\/\//.test(url)) throw new ConfigError("webhook.url must be an http(s) URL");
+  return {
+    url,
+    secretKeychainService: nonEmptyString(
+      value.secretKeychainService,
+      "webhook.secretKeychainService",
+    ),
   };
 }
 
@@ -642,6 +673,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     review: review(raw.review),
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
+    webhook: webhook(raw.webhook),
     egress: egress(raw.egress),
   };
 }
