@@ -1,0 +1,245 @@
+import { execFileSync } from "node:child_process";
+
+// With the loop webhook on and a backlog at start, the batch PR is the
+// harness's, not the agent's first issue's: a draft opens when the batch
+// starts, so the PR and its URL exist from the first event on (the webhook
+// carries it), every finished issue adds its `Closes #<n>` line, and after a
+// batch that ended well the draft this start opened is marked ready for
+// review. GitHub refuses a PR without commits, so a new batch branch starts
+// with an empty commit on mainBranch, made through the API. Every call goes
+// through `gh` (or git), which throws on failure with its stderr; the
+// supervisor logs and carries on, and the agent opens the PR as before.
+
+export interface BatchPr {
+  number: number;
+  url: string;
+}
+
+export interface BatchPrSpec {
+  branch: string;
+  mainBranch: string;
+  /** labels.agent. */
+  label: string;
+  commitPrefix: string;
+}
+
+type Gh = (args: string[]) => string;
+type Git = (args: string[]) => string;
+
+/** Every gh and git call of the batch PR stops after this long. */
+const GH_TIMEOUT_MS = 60_000;
+
+const BATCH_PR_BODY =
+  "Autonomous implementation by Sandcastle. A human reviews and merges.\n\n" +
+  "Draft opened by the harness at batch start. Each finished issue adds its section and its `Closes #<N>` line.";
+
+function prFromUrl(url: string): BatchPr {
+  const match = /\/pull\/(\d+)\s*$/.exec(url.trim());
+  if (!match) throw new Error(`gh pr create printed no PR URL: ${url.slice(0, 200)}`);
+  return { number: Number(match[1]), url: url.trim() };
+}
+
+/** The open PR of `branch`; undefined when there is none or gh gave no list. */
+export function findBatchPr(gh: Gh, branch: string): BatchPr | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      gh([
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "open",
+        "--limit",
+        "1",
+        "--json",
+        "number,url",
+      ]),
+    );
+  } catch {
+    return undefined;
+  }
+  const pr = Array.isArray(parsed) ? parsed[0] : undefined;
+  if (typeof pr?.number !== "number" || typeof pr?.url !== "string") return undefined;
+  return { number: pr.number, url: pr.url };
+}
+
+/** Sha of `branch` on origin; "" when origin has no such branch. */
+export function remoteBranchSha(gh: Gh, branch: string): string {
+  return gh([
+    "api",
+    `repos/{owner}/{repo}/git/matching-refs/heads/${branch}`,
+    "--jq",
+    `.[] | select(.ref == "refs/heads/${branch}") | .object.sha`,
+  ]).trim();
+}
+
+/** Creates `branch` on origin as one empty commit on mainBranch; origin must not have it yet. */
+export function createBatchBranch(gh: Gh, spec: BatchPrSpec): void {
+  const base = gh([
+    "api",
+    `repos/{owner}/{repo}/git/ref/heads/${spec.mainBranch}`,
+    "--jq",
+    ".object.sha",
+  ]).trim();
+  const tree = gh(["api", `repos/{owner}/{repo}/git/commits/${base}`, "--jq", ".tree.sha"]).trim();
+  const commit = gh([
+    "api",
+    "-X",
+    "POST",
+    "repos/{owner}/{repo}/git/commits",
+    "-f",
+    `message=${spec.commitPrefix}: open batch ${spec.branch}`,
+    "-f",
+    `tree=${tree}`,
+    "-f",
+    `parents[]=${base}`,
+    "--jq",
+    ".sha",
+  ]).trim();
+  gh([
+    "api",
+    "-X",
+    "POST",
+    "repos/{owner}/{repo}/git/refs",
+    "-f",
+    `ref=refs/heads/${spec.branch}`,
+    "-f",
+    `sha=${commit}`,
+  ]);
+}
+
+// gh's own wording when a PR is created with a label the repo lacks; gh
+// then refuses the whole PR, not just the label.
+const MISSING_LABEL = /could not add label: .* not found/i;
+
+/** Opens the batch's draft PR from a branch origin has; throws when gh fails. */
+export function createDraftPr(gh: Gh, spec: BatchPrSpec): BatchPr {
+  const create = (label: boolean) =>
+    gh([
+      "pr",
+      "create",
+      "--draft",
+      "--base",
+      spec.mainBranch,
+      "--head",
+      spec.branch,
+      ...(label ? ["--label", spec.label] : []),
+      "--title",
+      `chore(sandcastle): batch ${spec.branch}`,
+      "--body",
+      BATCH_PR_BODY,
+    ]);
+  let url: string;
+  try {
+    url = create(true);
+  } catch (e) {
+    if (!MISSING_LABEL.test((e as Error).message)) throw e;
+    url = create(false);
+  }
+  return prFromUrl(url);
+}
+
+export type LocalBranchState =
+  | { kind: "absent" }
+  | { kind: "safe" }
+  | { kind: "unsafe"; reason: string };
+
+/**
+ * A local branch named like a batch branch the harness is about to create
+ * on origin: absent, safe to move to origin's (no commit that is not on
+ * origin/<mainBranch>, the new branch's base, and not checked out in a
+ * worktree), or holding work the move would drop.
+ */
+export function localBranchState(git: Git, branch: string, mainBranch: string): LocalBranchState {
+  try {
+    if (!git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).trim())
+      return { kind: "absent" };
+  } catch {
+    return { kind: "absent" };
+  }
+  const worktrees = git(["worktree", "list", "--porcelain"]).split("\n\n");
+  const holder = worktrees.find((entry) =>
+    entry.split("\n").includes(`branch refs/heads/${branch}`),
+  );
+  if (holder)
+    return {
+      kind: "unsafe",
+      reason: `checked out in ${holder.split("\n")[0].replace(/^worktree /, "")}`,
+    };
+  const ahead = Number(
+    git([
+      "rev-list",
+      "--count",
+      `refs/heads/${branch}`,
+      "--not",
+      `refs/remotes/origin/${mainBranch}`,
+    ]).trim(),
+  );
+  if (ahead > 0) return { kind: "unsafe", reason: `${ahead} commits not on origin/${mainBranch}` };
+  return { kind: "safe" };
+}
+
+function runner(command: "gh" | "git", cwd: string, timeoutMs: number): Gh {
+  return (args) => {
+    try {
+      return execFileSync(command, args, {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: timeoutMs,
+        killSignal: "SIGKILL",
+      }).trim();
+    } catch (e) {
+      const stderr = String((e as { stderr?: unknown }).stderr ?? "").trim();
+      throw new Error(
+        `${command} ${args.slice(0, 2).join(" ")} failed: ${stderr || (e as Error).message}`,
+      );
+    }
+  };
+}
+
+/** Runs gh in `cwd` with a timeout; a failure carries gh's stderr in its message. */
+export const ghRunner = (cwd: string, timeoutMs = GH_TIMEOUT_MS): Gh =>
+  runner("gh", cwd, timeoutMs);
+
+/** Runs git in `cwd` with a timeout, like ghRunner. */
+export const gitRunner = (cwd: string, timeoutMs = GH_TIMEOUT_MS): Git =>
+  runner("git", cwd, timeoutMs);
+
+const hasCloses = (body: string, issue: number) =>
+  new RegExp(`\\bcloses\\s+#${issue}(?!\\d)`, "i").test(body);
+
+/** `body` with a `Closes #<n>` line for each issue it lacks; undefined when none is missing. */
+export function withCloses(body: string, issues: number[]): string | undefined {
+  const missing = issues.filter((issue) => !hasCloses(body, issue));
+  if (missing.length === 0) return undefined;
+  const lines = missing.map((issue) => `Closes #${issue}`).join("\n");
+  const kept = body.trimEnd();
+  return kept ? `${kept}\n\n${lines}` : lines;
+}
+
+/**
+ * Adds the missing `Closes #<n>` lines to the PR body; returns the issues
+ * added. Run after every finished issue, for every issue the batch closed:
+ * an agent that rewrote the body in between loses no line.
+ */
+export function syncCloses(gh: Gh, pr: number, issues: number[]): number[] {
+  const body = gh(["pr", "view", String(pr), "--json", "body", "--jq", ".body"]);
+  const next = withCloses(body, issues);
+  if (next === undefined) return [];
+  gh(["pr", "edit", String(pr), "--body", next]);
+  return issues.filter((issue) => !hasCloses(body, issue));
+}
+
+/** Marks a draft that closes at least one issue ready for review; true when it did. */
+export function markBatchPrReady(gh: Gh, pr: number): boolean {
+  const view = JSON.parse(gh(["pr", "view", String(pr), "--json", "isDraft,body"])) as {
+    isDraft?: boolean;
+    body?: string;
+  };
+  if (!view.isDraft || !/\bcloses\s+#\d+/i.test(view.body ?? "")) return false;
+  gh(["pr", "ready", String(pr)]);
+  return true;
+}

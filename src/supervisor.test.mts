@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1906,4 +1907,543 @@ test("egress off leaves the container on Docker's default network, without a pro
   );
   const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
   assert.equal(sandbox.env.HTTPS_PROXY, undefined);
+});
+
+// The loop webhook and the batch PR: gh answers from a table, fetch is
+// captured, the heartbeat timer is driven by hand.
+
+const HOOK_URL = "https://hook.test/hooks/loop";
+
+const BATCH_GH_ANSWERS: [string, string][] = [
+  ["api user", "sandcastle-bot"],
+  ["repo view --json owner", "honzapav"],
+  ["repo view --json nameWithOwner", "honzapav/portuni"],
+  ["issue list", "7"],
+  ["pr list --head", "[]"],
+  ["api repos/{owner}/{repo}/git/matching-refs", ""],
+  ["api repos/{owner}/{repo}/git/ref/heads/main", "mainsha"],
+  ["api repos/{owner}/{repo}/git/commits/", "treesha"],
+  ["api -X POST repos/{owner}/{repo}/git/commits", "emptysha"],
+  ["api -X POST", "{}"],
+  ["pr create", "https://github.com/honzapav/portuni/pull/9"],
+  ["pr view 9 --json body --jq", "Autonomous implementation"],
+  [
+    "pr view 9 --json isDraft,body",
+    '{"isDraft":true,"body":"Autonomous implementation\\n\\nCloses #3"}',
+  ],
+];
+
+function batchGh(calls: string[][]): (args: string[]) => string {
+  return (args) => {
+    calls.push(args);
+    const joined = args.join(" ");
+    return BATCH_GH_ANSWERS.find(([prefix]) => joined.startsWith(prefix))?.[1] ?? "";
+  };
+}
+
+interface Posted {
+  url: string;
+  body: Record<string, unknown>;
+  raw: string;
+  signature: string | null;
+}
+
+function captureFetch(posted: Posted[], fail?: Error): typeof fetch {
+  return (async (url: string | URL | Request, init?: RequestInit) => {
+    if (fail) throw fail;
+    const raw = String(init?.body);
+    posted.push({
+      url: String(url),
+      body: JSON.parse(raw),
+      raw,
+      signature: new Headers(init?.headers).get("X-Sandcastle-Signature"),
+    });
+    return new Response("ok");
+  }) as typeof fetch;
+}
+
+function webhookConfig(root: string) {
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "hookproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    notify: `printf '%s\\n' "$SANDCASTLE_EVENT" >> ${events}`,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+  });
+  return { config, events };
+}
+
+test("the webhook gets every event with the loop's fields, signed, and a heartbeat until the end", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = webhookConfig(root);
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  process.env.SANDCASTLE_RUN_TAG = "1218000000000001";
+  const posted: Posted[] = [];
+  let beat: (() => void) | undefined;
+  let heartbeatMs = 0;
+  let stopped = false;
+  let calls = 0;
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        gh: () => {},
+        ghOutput: batchGh([]),
+        fetch: captureFetch(posted),
+        hostname: () => "Honzas-MacBook-Pro.local",
+        every: (ms, fn) => {
+          heartbeatMs = ms;
+          beat = fn;
+          return () => {
+            stopped = true;
+          };
+        },
+        commitMessage: () => "RALPH: x\n\nCloses #3",
+        runAgent: async () => {
+          calls++;
+          // Ten minutes pass while the agent works.
+          beat?.();
+          return calls === 1 ? { ...issueDoneResult(), commits: [{ sha: "a1" }] } : okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+    delete process.env.SANDCASTLE_RUN_TAG;
+  }
+  assert.equal(heartbeatMs, 10 * 60_000);
+  assert.equal(stopped, true, "the heartbeat stops when the loop ends");
+  assert.deepEqual(
+    posted.map((p) => p.body.typ),
+    [
+      "run-started",
+      "heartbeat",
+      "issue-done",
+      "heartbeat",
+      "issue-done",
+      "run-finished",
+      "complete",
+      "batch-summary",
+    ],
+  );
+  for (const p of posted) {
+    assert.equal(p.url, HOOK_URL);
+    assert.equal(
+      p.signature,
+      `sha256=${createHmac("sha256", "hook-secret").update(p.raw).digest("hex")}`,
+    );
+    assert.equal(p.body.repo, "honzapav/portuni");
+    assert.equal(p.body.stroj, "Honzas-MacBook-Pro");
+    assert.equal(p.body.vetev, "test/supervisor-batch");
+    assert.equal(p.body.znacka_behu, "1218000000000001");
+    assert.equal(p.body.pr_url, "https://github.com/honzapav/portuni/pull/9");
+    assert.ok(!Number.isNaN(Date.parse(String(p.body.cas))));
+  }
+  assert.equal(posted[0].body.postup, "0/7");
+  assert.equal(posted[2].body.postup, "1/7");
+  assert.equal(typeof posted[2].body.cena_usd, "number");
+  assert.equal(posted.at(-1)?.body.ok, true);
+  // The notify command never sees a heartbeat.
+  assert.ok(!eventLines(events).includes("heartbeat"));
+  assert.equal(eventLines(events).length, posted.length - 2);
+});
+
+test("a stop reaches the webhook as stop and the batch summary as not ok", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  const posted: Posted[] = [];
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: batchGh([]),
+        fetch: captureFetch(posted),
+        every: () => () => {},
+        runAgent: async () => incompleteResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+  }
+  const tail = posted.slice(-2).map((p) => [p.body.typ, p.body.udalost, p.body.ok]);
+  assert.deepEqual(tail, [
+    ["stop", "stopped", undefined],
+    ["batch-summary", "batch-summary", false],
+  ]);
+  assert.equal(posted[0].body.znacka_behu, "");
+});
+
+test("a webhook that fails never breaks the loop", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = webhookConfig(root);
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: batchGh([]),
+        fetch: captureFetch([], new Error("ECONNREFUSED")),
+        every: () => () => {},
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+  }
+  assert.deepEqual(eventLines(events), [
+    "run-started",
+    "issue-done",
+    "run-finished",
+    "complete",
+    "batch-summary",
+  ]);
+});
+
+test("without a webhook nothing is posted and no heartbeat runs", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const posted: Posted[] = [];
+  let heartbeats = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      fetch: captureFetch(posted),
+      every: () => {
+        heartbeats++;
+        return () => {};
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(posted, []);
+  assert.equal(heartbeats, 0);
+});
+
+// The draft path needs the webhook; its secret arrives like in production.
+async function withHookSecret<T>(fn: () => Promise<T>): Promise<T> {
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  try {
+    return await fn();
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+  }
+}
+
+const hookDeps = {
+  fetch: captureFetch([]),
+  every: () => () => {},
+};
+
+/** A git fake: answers by argv prefix, records `[cwd, ...args]`. */
+function fakeGit(calls: string[][], answers: [string, string | Error][] = []) {
+  return (args: string[], cwd: string): string => {
+    calls.push([cwd, ...args]);
+    const answer = answers.find(([prefix]) => args.join(" ").startsWith(prefix))?.[1] ?? "";
+    if (answer instanceof Error) throw answer;
+    return answer;
+  };
+}
+
+const isPrCall = (verb: string) => (c: string[]) => c[0] === "pr" && c[1] === verb;
+const writesToGitHub = (calls: string[][]) =>
+  calls.some(
+    (c) => c.includes("-X") || isPrCall("create")(c) || isPrCall("ready")(c) || isPrCall("edit")(c),
+  );
+
+test("the draft PR opens before the first iteration, gets each Closes line, and is marked ready after a good end", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  let createdBeforeAgent = false;
+  let calls = 0;
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ...hookDeps,
+        gh: () => {},
+        ghOutput: batchGh(ghCalls),
+        commitMessage: (sha) =>
+          ({ a1: "RALPH: x\n\nCloses #3", b2: "RALPH: y\n\nCloses #4" })[sha] ?? "",
+        runAgent: async () => {
+          calls++;
+          if (calls === 1) {
+            createdBeforeAgent = ghCalls.some(isPrCall("create"));
+            return { ...issueDoneResult(), commits: [{ sha: "a1" }] };
+          }
+          return { ...okResult(), commits: [{ sha: "b2" }] };
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.equal(createdBeforeAgent, true);
+  const create = ghCalls.find(isPrCall("create")) ?? [];
+  assert.ok(create.includes("--draft"));
+  assert.ok(create.includes("test/supervisor-batch"));
+  const edits = ghCalls.filter(isPrCall("edit")).map((c) => c.at(-1));
+  assert.deepEqual(edits, [
+    "Autonomous implementation\n\nCloses #3",
+    "Autonomous implementation\n\nCloses #3\nCloses #4",
+  ]);
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), [["pr", "ready", "9"]]);
+  const prompt = readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8");
+  assert.match(prompt, /The harness opened this branch's PR #9 as a draft/);
+});
+
+test("without a webhook, or without a backlog, no branch, commit or PR is made and the prompt is the old one", async () => {
+  const noHook = makeRepoRoot();
+  const noHookCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(makeConfig(noHook, 1).config, noHook, {
+      ...baseDeps,
+      gh: () => {},
+      ghOutput: batchGh(noHookCalls),
+      commitMessage: () => "RALPH: x\n\nCloses #3",
+      runAgent: async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(writesToGitHub(noHookCalls), false);
+  assert.ok(!noHookCalls.some((c) => c.join(" ").startsWith("pr list --head")));
+  const oldPrompt = readFileSync(join(noHook, ".sandcastle/prompt.generated.md"), "utf8");
+  assert.ok(oldPrompt.includes("   - If no open PR exists for this branch, create one"));
+  assert.doesNotMatch(oldPrompt, /The harness (opened|tracks)/);
+
+  const empty = makeRepoRoot();
+  const emptyCalls: string[][] = [];
+  const base = batchGh(emptyCalls);
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(webhookConfig(empty).config, empty, {
+        ...baseDeps,
+        ...hookDeps,
+        gh: () => {},
+        ghOutput: (args) => (args[0] === "issue" ? "0" : base(args)),
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.equal(writesToGitHub(emptyCalls), false);
+  assert.doesNotMatch(
+    readFileSync(join(empty, ".sandcastle/prompt.generated.md"), "utf8"),
+    /The harness (opened|tracks)/,
+  );
+});
+
+test("a stop leaves the draft a draft", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ...hookDeps,
+        gh: () => {},
+        ghOutput: batchGh(ghCalls),
+        commitMessage: () => "RALPH: x\n\nCloses #3",
+        runAgent: async () => ({ ...incompleteResult(), commits: [{ sha: "a1" }] }),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    ),
+  );
+  assert.ok(ghCalls.some(isPrCall("create")));
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), []);
+});
+
+test("an open PR of the batch branch is reused, gets its Closes lines, and keeps its draft state", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  const base = batchGh(ghCalls);
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ...hookDeps,
+        gh: () => {},
+        ghOutput: (args) => {
+          if (!args.join(" ").startsWith("pr list --head")) return base(args);
+          ghCalls.push(args);
+          return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]';
+        },
+        commitMessage: () => "RALPH: x\n\nCloses #3",
+        runAgent: async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.ok(!ghCalls.some(isPrCall("create")));
+  assert.ok(!ghCalls.some((c) => c.includes("-X")));
+  assert.equal(ghCalls.filter(isPrCall("edit")).length, 1);
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), []);
+  assert.match(
+    readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8"),
+    /The harness tracks this branch's PR #9\./,
+  );
+});
+
+function hostWebhookConfig() {
+  return normalizeConfig({
+    review: false,
+    project: "hookhost",
+    sandbox: "host",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+  });
+}
+
+test("a branch the harness created is fetched even when the draft PR then fails", async () => {
+  const root = makeRepoRoot();
+  const ghCalls: string[][] = [];
+  const base = batchGh(ghCalls);
+  const gitCalls: string[][] = [];
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(hostWebhookConfig(), root, {
+        ...baseDeps,
+        ...hookDeps,
+        ghOutput: (args) => {
+          if (args[0] === "pr" && args[1] === "create") {
+            ghCalls.push(args);
+            throw new Error("gh pr create failed: HTTP 502");
+          }
+          return base(args);
+        },
+        batchGit: fakeGit(gitCalls, [["rev-parse", new Error("no such ref")]]),
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  const refCreated = ghCalls.findIndex((c) => c.join(" ").includes("git/refs"));
+  assert.ok(refCreated >= 0);
+  const fetches = gitCalls.filter((c) => c[1] === "fetch");
+  assert.ok(fetches.length >= 2, "fetched before the check and after the ref was created");
+  assert.deepEqual(fetches.at(-1), [
+    root,
+    "fetch",
+    "--quiet",
+    "origin",
+    "test/supervisor-batch",
+    "main",
+  ]);
+  assert.match(
+    readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8"),
+    / {3}- If no open PR exists for this branch/,
+  );
+  assert.doesNotMatch(
+    readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8"),
+    /The harness/,
+  );
+});
+
+test("a stale local batch branch without own work moves to origin's", async () => {
+  const root = makeRepoRoot();
+  const gitCalls: string[][] = [];
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(hostWebhookConfig(), root, {
+        ...baseDeps,
+        ...hookDeps,
+        ghOutput: batchGh([]),
+        batchGit: fakeGit(gitCalls, [
+          ["rev-parse", "stalesha"],
+          ["worktree list", "worktree /elsewhere\nHEAD x\nbranch refs/heads/main\n"],
+          ["rev-list", "0"],
+        ]),
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.ok(
+    gitCalls.some(
+      (c) =>
+        c.join(" ") ===
+        `${root} branch --force test/supervisor-batch refs/remotes/origin/test/supervisor-batch`,
+    ),
+  );
+});
+
+test("a stale local batch branch with its own commits skips the draft path", async () => {
+  const root = makeRepoRoot();
+  const ghCalls: string[][] = [];
+  const gitCalls: string[][] = [];
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(hostWebhookConfig(), root, {
+        ...baseDeps,
+        ...hookDeps,
+        ghOutput: batchGh(ghCalls),
+        batchGit: fakeGit(gitCalls, [
+          ["rev-parse", "stalesha"],
+          ["worktree list", ""],
+          ["rev-list", "3"],
+        ]),
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.equal(writesToGitHub(ghCalls), false);
+  assert.ok(!gitCalls.some((c) => c[1] === "branch"));
+});
+
+test("repo comes from the origin URL when gh repo view fails", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const posted: Posted[] = [];
+  const base = batchGh([]);
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ...hookDeps,
+        fetch: captureFetch(posted),
+        ghOutput: (args) => {
+          if (args.join(" ").startsWith("repo view --json nameWithOwner"))
+            throw new Error("gh repo view failed: HTTP 502");
+          return base(args);
+        },
+        batchGit: fakeGit([], [["remote get-url origin", "git@github.com:honzapav/portuni.git"]]),
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.equal(posted[0].body.repo, "honzapav/portuni");
+});
+
+test("the run record names the prompt with the draft PR note that the agent got", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ...hookDeps,
+        gh: () => {},
+        ghOutput: batchGh([]),
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  const session = runRecords(root).find((r) => r.type === "session");
+  const archived = readFileSync(
+    join(root, ".sandcastle/logs/prompts", `${session?.prompt}.md`),
+    "utf8",
+  );
+  assert.match(archived, /The harness opened this branch's PR #9 as a draft/);
 });

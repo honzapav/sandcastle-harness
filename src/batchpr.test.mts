@@ -1,0 +1,247 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  createBatchBranch,
+  createDraftPr,
+  findBatchPr,
+  ghRunner,
+  localBranchState,
+  markBatchPrReady,
+  remoteBranchSha,
+  syncCloses,
+  withCloses,
+} from "./batchpr.mts";
+
+// gh is faked by a table of answers keyed on the start of its argv; every
+// call is recorded so the tests assert what the harness asked GitHub for.
+
+type Answer = string | Error | ((args: string[]) => string);
+
+function fakeGh(answers: [string, Answer][]): {
+  gh: (args: string[]) => string;
+  calls: string[][];
+} {
+  const calls: string[][] = [];
+  const gh = (args: string[]): string => {
+    calls.push(args);
+    const joined = args.join(" ");
+    const hit = answers.find(([prefix]) => joined.startsWith(prefix));
+    if (!hit) throw new Error(`unexpected gh ${joined}`);
+    const answer = hit[1];
+    if (answer instanceof Error) throw answer;
+    return typeof answer === "function" ? answer(args) : answer;
+  };
+  return { gh, calls };
+}
+
+const batch = {
+  branch: "ralph/backlog-2026-09-27",
+  mainBranch: "main",
+  label: "agent",
+  commitPrefix: "RALPH",
+};
+
+test("finds the open PR of the batch branch", () => {
+  const { gh, calls } = fakeGh([
+    ["pr list", '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isDraft":true}]'],
+  ]);
+  assert.deepEqual(findBatchPr(gh, batch.branch), {
+    number: 9,
+    url: "https://github.com/honzapav/portuni/pull/9",
+  });
+  assert.deepEqual(calls[0], [
+    "pr",
+    "list",
+    "--head",
+    batch.branch,
+    "--state",
+    "open",
+    "--limit",
+    "1",
+    "--json",
+    "number,url",
+  ]);
+  assert.equal(findBatchPr(fakeGh([["pr list", "[]"]]).gh, batch.branch), undefined);
+  assert.equal(findBatchPr(fakeGh([["pr list", "not json"]]).gh, batch.branch), undefined);
+});
+
+test("a new batch branch is one empty commit on main, made through the API", () => {
+  const { gh, calls } = fakeGh([
+    ["api repos/{owner}/{repo}/git/ref/heads/main", "mainsha"],
+    ["api repos/{owner}/{repo}/git/commits/mainsha", "treesha"],
+    ["api -X POST repos/{owner}/{repo}/git/commits", "emptysha"],
+    ["api -X POST repos/{owner}/{repo}/git/refs", "{}"],
+  ]);
+  createBatchBranch(gh, batch);
+  const commit = calls.find((c) =>
+    c.join(" ").startsWith("api -X POST repos/{owner}/{repo}/git/commits"),
+  );
+  assert.ok(commit?.includes("tree=treesha"));
+  assert.ok(commit?.includes("parents[]=mainsha"));
+  assert.ok(commit?.includes(`message=RALPH: open batch ${batch.branch}`));
+  const ref = calls.find((c) =>
+    c.join(" ").startsWith("api -X POST repos/{owner}/{repo}/git/refs"),
+  );
+  assert.ok(ref?.includes(`ref=refs/heads/${batch.branch}`));
+  assert.ok(ref?.includes("sha=emptysha"));
+});
+
+test("the remote branch is read exactly, empty when origin lacks it", () => {
+  const { gh, calls } = fakeGh([
+    ["api repos/{owner}/{repo}/git/matching-refs/heads/", "branchsha\n"],
+  ]);
+  assert.equal(remoteBranchSha(gh, batch.branch), "branchsha");
+  assert.match(
+    calls[0].at(-1) ?? "",
+    /select\(\.ref == "refs\/heads\/ralph\/backlog-2026-09-27"\)/,
+  );
+  assert.equal(remoteBranchSha(fakeGh([["api", ""]]).gh, batch.branch), "");
+});
+
+test("the draft PR is opened from the batch branch with the agent label", () => {
+  const { gh, calls } = fakeGh([["pr create", "https://github.com/honzapav/portuni/pull/12\n"]]);
+  assert.deepEqual(createDraftPr(gh, batch), {
+    number: 12,
+    url: "https://github.com/honzapav/portuni/pull/12",
+  });
+  const create = calls[0];
+  assert.ok(create.includes("--draft"));
+  const after = (flag: string) => create[create.indexOf(flag) + 1];
+  assert.equal(after("--base"), "main");
+  assert.equal(after("--head"), batch.branch);
+  assert.equal(after("--label"), "agent");
+  assert.match(after("--body"), /^Autonomous implementation by Sandcastle/);
+});
+
+test("only a missing label makes the draft PR retry unlabelled", () => {
+  let creates = 0;
+  const missing = fakeGh([
+    [
+      "pr create",
+      (args) => {
+        creates++;
+        if (args.includes("--label"))
+          throw new Error("gh pr create failed: could not add label: 'agent' not found");
+        return "https://github.com/honzapav/portuni/pull/14";
+      },
+    ],
+  ]);
+  assert.equal(createDraftPr(missing.gh, batch).number, 14);
+  assert.equal(creates, 2);
+  assert.ok(!(missing.calls.at(-1) ?? []).includes("--label"));
+
+  const other = fakeGh([
+    ["pr create", new Error("gh pr create failed: GraphQL: Head sha can't be blank (label)")],
+  ]);
+  assert.throws(() => createDraftPr(other.gh, batch), /Head sha can't be blank/);
+  assert.equal(other.calls.length, 1);
+});
+
+test("a gh failure throws for the caller to log", () => {
+  const { gh } = fakeGh([["api", new Error("HTTP 401")]]);
+  assert.throws(() => createBatchBranch(gh, batch), /HTTP 401/);
+});
+
+test("a local batch branch is absent, safe to move, or holds work", () => {
+  const git = (answers: Record<string, Answer>) => fakeGh(Object.entries(answers)).gh;
+  const branch = batch.branch;
+  assert.deepEqual(localBranchState(git({ "rev-parse": new Error("no ref") }), branch, "main"), {
+    kind: "absent",
+  });
+  const exists = {
+    "rev-parse": "localsha",
+    "worktree list": "worktree /repo\nHEAD x\nbranch refs/heads/main\n",
+  };
+  assert.deepEqual(localBranchState(git({ ...exists, "rev-list": "0" }), branch, "main"), {
+    kind: "safe",
+  });
+  const ahead = localBranchState(git({ ...exists, "rev-list": "2" }), branch, "main");
+  assert.equal(ahead.kind, "unsafe");
+  assert.match(ahead.kind === "unsafe" ? ahead.reason : "", /2 commits not on origin\/main/);
+  const checkedOut = localBranchState(
+    git({
+      ...exists,
+      "worktree list": `worktree /repo/.sandcastle/worktrees/x\nHEAD y\nbranch refs/heads/${branch}\n`,
+      "rev-list": "0",
+    }),
+    branch,
+    "main",
+  );
+  assert.equal(checkedOut.kind, "unsafe");
+  assert.match(
+    checkedOut.kind === "unsafe" ? checkedOut.reason : "",
+    /checked out in \/repo\/\.sandcastle\/worktrees\/x/,
+  );
+});
+
+test("the production gh runner puts gh's stderr into the error and stops at the timeout", () => {
+  const bin = mkdtempSync(join(tmpdir(), "fake-gh-"));
+  writeFileSync(
+    join(bin, "gh"),
+    '#!/bin/sh\nif [ "$1" = "slow" ]; then sleep 5; fi\necho "could not add label: \'agent\' not found" >&2\nexit 1\n',
+  );
+  chmodSync(join(bin, "gh"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    assert.throws(
+      () => ghRunner(bin)(["pr", "create"]),
+      /gh pr create failed: could not add label: 'agent' not found/,
+    );
+    const started = Date.now();
+    assert.throws(() => ghRunner(bin, 200)(["slow"]), /gh slow failed/);
+    assert.ok(Date.now() - started < 3000, "the runner stops gh at its timeout");
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
+test("withCloses appends the missing Closes lines only", () => {
+  assert.equal(withCloses("Body\n", [3, 5]), "Body\n\nCloses #3\nCloses #5");
+  assert.equal(withCloses("Body\n\nCloses #3", [3, 5]), "Body\n\nCloses #3\n\nCloses #5");
+  assert.equal(withCloses("Body\ncloses #3\nCloses #5", [3, 5]), undefined);
+  // #30 is not #3.
+  assert.equal(withCloses("Closes #30", [3]), "Closes #30\n\nCloses #3");
+  assert.equal(withCloses("", [7]), "Closes #7");
+  assert.equal(withCloses("Body", []), undefined);
+});
+
+test("syncCloses edits the PR body only when a Closes line is missing", () => {
+  const { gh, calls } = fakeGh([
+    ["pr view 9", "## Issue #3 -- x\n\nCloses #3"],
+    ["pr edit 9", ""],
+  ]);
+  assert.deepEqual(syncCloses(gh, 9, [3, 4]), [4]);
+  const edit = calls.find((c) => c[0] === "pr" && c[1] === "edit") ?? [];
+  assert.deepEqual(edit, [
+    "pr",
+    "edit",
+    "9",
+    "--body",
+    "## Issue #3 -- x\n\nCloses #3\n\nCloses #4",
+  ]);
+
+  const unchanged = fakeGh([["pr view 9", "Closes #3"]]);
+  assert.deepEqual(syncCloses(unchanged.gh, 9, [3]), []);
+  assert.ok(!unchanged.calls.some((c) => c[1] === "edit"));
+});
+
+test("the draft is marked ready at the end when it closes an issue", () => {
+  const ready = fakeGh([
+    ["pr view 9", '{"isDraft":true,"body":"x\\n\\nCloses #3"}'],
+    ["pr ready 9", ""],
+  ]);
+  assert.equal(markBatchPrReady(ready.gh, 9), true);
+  assert.deepEqual(ready.calls.at(-1), ["pr", "ready", "9"]);
+
+  const empty = fakeGh([["pr view 9", '{"isDraft":true,"body":"Autonomous implementation"}']]);
+  assert.equal(markBatchPrReady(empty.gh, 9), false);
+  assert.ok(!empty.calls.some((c) => c[1] === "ready"));
+
+  const already = fakeGh([["pr view 9", '{"isDraft":false,"body":"Closes #3"}']]);
+  assert.equal(markBatchPrReady(already.gh, 9), false);
+  assert.ok(!already.calls.some((c) => c[1] === "ready"));
+});
