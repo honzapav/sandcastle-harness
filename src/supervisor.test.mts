@@ -11,6 +11,7 @@ import {
   ISSUE_DONE_SIGNAL,
   REVIEW_DONE_SIGNAL,
 } from "./prompt.mts";
+import { RUNS_LOG_PATH } from "./runlog.mts";
 import {
   type AgentRunResult,
   agentLogPath,
@@ -50,6 +51,13 @@ function makeConfig(root: string, maxRuns: number) {
     notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_PROJECT" >> ${events}`,
   });
   return { config, events };
+}
+
+function runRecords(root: string): Record<string, unknown>[] {
+  return readFileSync(join(root, RUNS_LOG_PATH), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
 }
 
 function eventLines(path: string): string[] {
@@ -508,6 +516,80 @@ test("logs one usage line per iteration and totals the run", async () => {
   );
 });
 
+test("runs.jsonl records the loop, each session with its archived transcript, the run and the loop end", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    project: "recordproj",
+    keychain: { githubToken: "test.github" },
+    model: "claude-sonnet-5",
+    maxRuns: 1,
+  });
+  // Claude Code's store: the session and its subagent transcripts beside it.
+  const store = mkdtempSync(join(tmpdir(), "claude-projects-"));
+  const session = join(store, "sess-1.jsonl");
+  writeFileSync(
+    session,
+    [
+      '{"type":"user","version":"2.1.283","timestamp":"2026-09-19T08:00:00.000Z"}',
+      '{"type":"assistant","version":"2.1.283","timestamp":"2026-09-19T08:10:00.000Z","command":"gh issue close 17"}',
+    ].join("\n"),
+  );
+  mkdirSync(join(store, "sess-1", "subagents"), { recursive: true });
+  writeFileSync(join(store, "sess-1", "subagents", "agent-a.jsonl"), '{"type":"user"}\n');
+  const usage = {
+    inputTokens: 10,
+    cacheCreationInputTokens: 20,
+    cacheReadInputTokens: 30,
+    outputTokens: 40,
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      now: () => Date.parse("2026-09-19T07:59:00.000Z"),
+      runAgent: async () => ({
+        stdout: "",
+        completionSignal: COMPLETE_SIGNAL,
+        iterations: [{ sessionId: "sess-1", sessionFilePath: session, usage }],
+        commits: [{ sha: "abc" }],
+      }),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const records = runRecords(root);
+  assert.deepEqual(
+    records.map((r) => r.type),
+    ["loop-start", "session", "run-end", "loop-end"],
+  );
+  for (const r of records) {
+    assert.equal(r.schema, 1);
+    assert.equal(r.loop, "20260919T075900Z");
+  }
+  const [start, rec, end, loopEnd] = records;
+  assert.equal(start.project, "recordproj");
+  assert.equal(start.model, "claude-sonnet-5");
+  assert.match(String(start.harnessVersion), /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(start.trustedAuthors, ["honzapav", "sandcastle-bot"]);
+  assert.ok(existsSync(join(root, ".sandcastle/logs/prompts", `${start.prompt}.md`)));
+  const dir = ".sandcastle/logs/sessions/20260919T075900Z/worker-1-1";
+  assert.equal(rec.phase, "implement");
+  assert.equal(rec.run, 1);
+  assert.equal(rec.sessionId, "sess-1");
+  assert.equal(rec.transcript, `${dir}/sess-1.jsonl`);
+  assert.equal(rec.claudeCodeVersion, "2.1.283");
+  assert.equal(rec.issue, 17);
+  assert.equal(rec.durationMs, 600_000);
+  assert.deepEqual(rec.usage, usage);
+  assert.deepEqual(rec.commits, ["abc"]);
+  assert.equal(rec.completionSignal, COMPLETE_SIGNAL);
+  assert.equal(rec.prompt, start.prompt);
+  assert.match(String(rec.agentLog), /-20260919T075900Z-worker-1-1\.log$/);
+  assert.ok(existsSync(join(root, dir, "sess-1", "subagents", "agent-a.jsonl")));
+  assert.equal(end.outcome, "complete");
+  assert.equal(end.iterations, 1);
+  assert.equal(loopEnd.outcome, "complete, backlog empty");
+});
+
 test("ISSUE_DONE starts the next iteration inside the same run, COMPLETE ends the loop", async () => {
   const root = makeRepoRoot();
   const { config, events } = makeConfig(root, 2);
@@ -670,6 +752,10 @@ test("an agent that keeps working after closing its issue is aborted, and the lo
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.equal(calls, 2);
+  const aborted = runRecords(root).find((r) => r.type === "session" && r.aborted === true);
+  assert.equal(aborted?.issue, 17);
+  assert.equal(aborted?.closed, true);
+  assert.equal(aborted?.transcript, undefined);
   // The abort is an ended iteration, not a failed run.
   assert.deepEqual(eventLines(events), [
     "run-started 1/1 testproj",
@@ -1257,6 +1343,20 @@ test("blocking or major findings start a fix round on the same branch, then a ne
   ]);
   assert.ok(eventLines(events).some((l) => l.startsWith("fix-finished|Iteration 1/2 phase=fix")));
   assert.deepEqual(ghCalls, []);
+  const sessions = runRecords(root).filter((r) => r.type === "session");
+  assert.deepEqual(
+    sessions.map((r) => [r.phase, r.name, r.iteration]),
+    [
+      ["implement", "worker-1-1", 1],
+      ["review", "review-1", 0],
+      ["fix", "fix-1-1", 1],
+      ["review", "review-1-after-fix-1", 1],
+    ],
+  );
+  assert.deepEqual(sessions[2].prs, [9]);
+  // Each phase's prompt is stored, and the record names it.
+  for (const r of sessions)
+    assert.ok(existsSync(join(root, ".sandcastle/logs/prompts", `${r.prompt}.md`)));
 });
 
 test("findings left after the last fix round label the PR needs-human with the open findings", async () => {
