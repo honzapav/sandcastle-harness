@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1806,4 +1807,297 @@ test("egress off leaves the container on Docker's default network, without a pro
   );
   const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
   assert.equal(sandbox.env.HTTPS_PROXY, undefined);
+});
+
+// The loop webhook and the batch PR: gh answers from a table, fetch is
+// captured, the heartbeat timer is driven by hand.
+
+const HOOK_URL = "https://hook.test/hooks/loop";
+
+function batchGh(calls: string[][]): (args: string[]) => string {
+  return (args) => {
+    calls.push(args);
+    const joined = args.join(" ");
+    if (joined.startsWith("api user")) return "sandcastle-bot";
+    if (joined.startsWith("repo view --json owner")) return "honzapav";
+    if (joined.startsWith("repo view --json nameWithOwner")) return "honzapav/portuni";
+    if (joined.startsWith("issue list")) return "7";
+    if (joined.startsWith("pr list --head")) return "[]";
+    if (joined.includes("git/matching-refs")) return "";
+    if (joined.includes("git/ref/heads/main")) return "mainsha";
+    if (joined.startsWith("api repos/{owner}/{repo}/git/commits/")) return "treesha";
+    if (joined.startsWith("api -X POST repos/{owner}/{repo}/git/commits")) return "emptysha";
+    if (joined.startsWith("api -X POST")) return "{}";
+    if (joined.startsWith("pr create")) return "https://github.com/honzapav/portuni/pull/9";
+    if (joined.startsWith("pr view 9 --json body --jq")) return "Autonomous implementation";
+    if (joined.startsWith("pr view 9 --json isDraft,body"))
+      return '{"isDraft":true,"body":"Autonomous implementation\\n\\nCloses #3"}';
+    return "";
+  };
+}
+
+interface Posted {
+  url: string;
+  body: Record<string, unknown>;
+  raw: string;
+  signature: string | null;
+}
+
+function captureFetch(posted: Posted[], fail?: Error): typeof fetch {
+  return (async (url: string | URL | Request, init?: RequestInit) => {
+    if (fail) throw fail;
+    const raw = String(init?.body);
+    posted.push({
+      url: String(url),
+      body: JSON.parse(raw),
+      raw,
+      signature: new Headers(init?.headers).get("X-Sandcastle-Signature"),
+    });
+    return new Response("ok");
+  }) as typeof fetch;
+}
+
+function webhookConfig(root: string) {
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "hookproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    notify: `printf '%s\\n' "$SANDCASTLE_EVENT" >> ${events}`,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+  });
+  return { config, events };
+}
+
+test("the webhook gets every event with the loop's fields, signed, and a heartbeat until the end", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = webhookConfig(root);
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  process.env.SANDCASTLE_RUN_TAG = "1218000000000001";
+  const posted: Posted[] = [];
+  let beat: (() => void) | undefined;
+  let heartbeatMs = 0;
+  let stopped = false;
+  let calls = 0;
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        gh: () => {},
+        ghOutput: batchGh([]),
+        fetch: captureFetch(posted),
+        hostname: () => "Honzas-MacBook-Pro.local",
+        every: (ms, fn) => {
+          heartbeatMs = ms;
+          beat = fn;
+          return () => {
+            stopped = true;
+          };
+        },
+        commitMessage: () => "RALPH: x\n\nCloses #3",
+        runAgent: async () => {
+          calls++;
+          // Ten minutes pass while the agent works.
+          beat?.();
+          return calls === 1 ? { ...issueDoneResult(), commits: [{ sha: "a1" }] } : okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+    delete process.env.SANDCASTLE_RUN_TAG;
+  }
+  assert.equal(heartbeatMs, 10 * 60_000);
+  assert.equal(stopped, true, "the heartbeat stops when the loop ends");
+  assert.deepEqual(
+    posted.map((p) => p.body.typ),
+    [
+      "run-started",
+      "heartbeat",
+      "issue-done",
+      "heartbeat",
+      "issue-done",
+      "run-finished",
+      "complete",
+      "batch-summary",
+    ],
+  );
+  for (const p of posted) {
+    assert.equal(p.url, HOOK_URL);
+    assert.equal(
+      p.signature,
+      `sha256=${createHmac("sha256", "hook-secret").update(p.raw).digest("hex")}`,
+    );
+    assert.equal(p.body.repo, "honzapav/portuni");
+    assert.equal(p.body.stroj, "Honzas-MacBook-Pro");
+    assert.equal(p.body.vetev, "test/supervisor-batch");
+    assert.equal(p.body.znacka_behu, "1218000000000001");
+    assert.equal(p.body.pr_url, "https://github.com/honzapav/portuni/pull/9");
+    assert.ok(!Number.isNaN(Date.parse(String(p.body.cas))));
+  }
+  assert.equal(posted[0].body.postup, "0/7");
+  assert.equal(posted[2].body.postup, "1/7");
+  assert.equal(typeof posted[2].body.cena_usd, "number");
+  assert.equal(posted.at(-1)?.body.ok, true);
+  // The notify command never sees a heartbeat.
+  assert.ok(!eventLines(events).includes("heartbeat"));
+  assert.equal(eventLines(events).length, posted.length - 2);
+});
+
+test("a stop reaches the webhook as stop and the batch summary as not ok", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  const posted: Posted[] = [];
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: batchGh([]),
+        fetch: captureFetch(posted),
+        every: () => () => {},
+        runAgent: async () => incompleteResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+  }
+  const tail = posted.slice(-2).map((p) => [p.body.typ, p.body.udalost, p.body.ok]);
+  assert.deepEqual(tail, [
+    ["stop", "stopped", undefined],
+    ["batch-summary", "batch-summary", false],
+  ]);
+  assert.equal(posted[0].body.znacka_behu, "");
+});
+
+test("a webhook that fails never breaks the loop", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = webhookConfig(root);
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: batchGh([]),
+        fetch: captureFetch([], new Error("ECONNREFUSED")),
+        every: () => () => {},
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+  }
+  assert.deepEqual(eventLines(events), [
+    "run-started",
+    "issue-done",
+    "run-finished",
+    "complete",
+    "batch-summary",
+  ]);
+});
+
+test("without a webhook nothing is posted and no heartbeat runs", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const posted: Posted[] = [];
+  let heartbeats = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      fetch: captureFetch(posted),
+      every: () => {
+        heartbeats++;
+        return () => {};
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(posted, []);
+  assert.equal(heartbeats, 0);
+});
+
+test("the draft PR opens before the first iteration, gets each Closes line, and is marked ready at the end", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const ghCalls: string[][] = [];
+  let createdBeforeAgent = false;
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: () => {},
+      ghOutput: batchGh(ghCalls),
+      commitMessage: (sha) =>
+        ({ a1: "RALPH: x\n\nCloses #3", b2: "RALPH: y\n\nCloses #4" })[sha] ?? "",
+      runAgent: async () => {
+        calls++;
+        if (calls === 1) {
+          createdBeforeAgent = ghCalls.some((c) => c[0] === "pr" && c[1] === "create");
+          return { ...issueDoneResult(), commits: [{ sha: "a1" }] };
+        }
+        return { ...okResult(), commits: [{ sha: "b2" }] };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(createdBeforeAgent, true);
+  const create = ghCalls.find((c) => c[0] === "pr" && c[1] === "create") ?? [];
+  assert.ok(create.includes("--draft"));
+  assert.ok(create.includes("test/supervisor-batch"));
+  const edits = ghCalls.filter((c) => c[0] === "pr" && c[1] === "edit").map((c) => c.at(-1));
+  assert.deepEqual(edits, [
+    "Autonomous implementation\n\nCloses #3",
+    "Autonomous implementation\n\nCloses #3\nCloses #4",
+  ]);
+  assert.deepEqual(
+    ghCalls.filter((c) => c[0] === "pr" && c[1] === "ready"),
+    [["pr", "ready", "9"]],
+  );
+});
+
+test("an open PR of the batch branch is reused, not opened again", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const ghCalls: string[][] = [];
+  const base = batchGh(ghCalls);
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput: (args) => {
+        if (!args.join(" ").startsWith("pr list --head")) return base(args);
+        ghCalls.push(args);
+        return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]';
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.ok(!ghCalls.some((c) => c[0] === "pr" && c[1] === "create"));
+  assert.ok(!ghCalls.some((c) => c.includes("-X")));
+});
+
+test("a draft PR that cannot be opened leaves the PR to the agent and the loop runs on", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 1);
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      ghOutput: (args) => {
+        if (args[0] === "api" && args[1] === "user") return "sandcastle-bot";
+        if (args[0] === "repo") return "honzapav";
+        throw new Error("gh: HTTP 403");
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(
+    eventLines(events).map((l) => l.split(" ")[0]),
+    ["run-started", "issue-done", "run-finished", "complete", "batch-summary"],
+  );
 });

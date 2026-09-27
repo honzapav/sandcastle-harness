@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
+import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
@@ -13,6 +14,13 @@ import {
   resolveBatchBranch,
   reviewTargets,
 } from "./batch.mts";
+import {
+  type BatchPr,
+  findBatchPr,
+  markBatchPrReady,
+  openDraftBatchPr,
+  syncCloses,
+} from "./batchpr.mts";
 import {
   type IterationOutcome,
   IterationWatcher,
@@ -66,6 +74,17 @@ import {
   withSessionUsage,
   ZERO_USAGE,
 } from "./usage.mts";
+import {
+  createWebhook,
+  type HeartbeatOptions,
+  type LoopEvent,
+  loopEventBody,
+  machineName,
+  RUN_TAG_ENV,
+  startHeartbeat,
+  takeWebhookSecret,
+  withWebhook,
+} from "./webhook.mts";
 
 // Supervisor: run() in a limit-survival loop. A Claude subscription usage
 // limit aborts the run; the supervisor waits for the reset and continues on
@@ -243,6 +262,12 @@ export interface SupervisorDeps {
   onStopSignal?: (handler: (signal: string) => Promise<void>) => void;
   /** Docker mode with egress on: the allowlist proxy; production starts it with docker. */
   egress?: EgressRuntime;
+  /** The webhook's HTTP client; production uses the global fetch. */
+  fetch?: typeof fetch;
+  /** The heartbeat's timer; production uses an unref'd setInterval. */
+  every?: HeartbeatOptions["every"];
+  /** This machine's name for the webhook; production asks the OS. */
+  hostname?: () => string;
 }
 
 export async function runSupervisor(
@@ -251,7 +276,13 @@ export async function runSupervisor(
   deps: SupervisorDeps = {},
 ): Promise<never> {
   const baseRunAgent = deps.runAgent ?? run;
-  const exit: (code: number) => never = deps.exit ?? process.exit;
+  const baseExit: (code: number) => never = deps.exit ?? process.exit;
+  // Whatever ends the loop ends the heartbeat with it.
+  let stopHeartbeat = (): void => {};
+  const exit: (code: number) => never = (code) => {
+    stopHeartbeat();
+    return baseExit(code);
+  };
   const wait = deps.sleep ?? ((ms: number) => sleep(ms));
   const gh = deps.gh ?? ((args: string[]) => void execFileSync("gh", args, { stdio: "ignore" }));
   const commitMessage =
@@ -290,10 +321,89 @@ export async function runSupervisor(
   const branch = batch.branch;
   if (batch.resumed)
     log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
-  const notifier = createNotifier(
-    config.notify,
-    { project: config.project, branch },
-    { warn: log, env: takeNotifySecrets(config) },
+  // The batch as the loop webhook reports it: its PR, the issues this start
+  // closed (the PR gets a Closes line for each), and what it cost so far.
+  let batchPr: BatchPr | undefined;
+  const closedInBatch = new Set<number>();
+  let batchCostUsd: number | undefined;
+  let batchOk: boolean | undefined;
+  let openAtStart: number | undefined;
+  const addCost = (usd: number | undefined): void => {
+    if (usd !== undefined) batchCostUsd = (batchCostUsd ?? 0) + usd;
+  };
+  const progress = (): string => {
+    const done = closedInBatch.size;
+    return openAtStart === undefined ? String(done) : `${done}/${Math.max(openAtStart, done)}`;
+  };
+  const ghQuiet = (args: string[]): string | undefined => {
+    try {
+      return ghOutput(args) || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const webhookSecret = takeWebhookSecret();
+  if (config.webhook && !webhookSecret)
+    log(
+      `webhook is configured but its secret is empty; the loop runs without it. Check the Keychain entry ${config.webhook.secretKeychainService}.`,
+    );
+  const webhookOn = config.webhook !== undefined && webhookSecret !== undefined;
+  const webhook = createWebhook(
+    webhookOn && config.webhook
+      ? { url: config.webhook.url, secret: webhookSecret ?? "" }
+      : undefined,
+    { warn: log, fetch: deps.fetch },
+  );
+  const eventContext = {
+    project: config.project,
+    repo: webhookOn
+      ? (ghQuiet(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]) ?? "")
+      : "",
+    machine: machineName((deps.hostname ?? hostname)()),
+    branch,
+    runTag: process.env[RUN_TAG_ENV] ?? "",
+  };
+  if (webhookOn) {
+    const count = Number(
+      ghQuiet([
+        "issue",
+        "list",
+        "--state",
+        "open",
+        "--label",
+        config.labels.ready,
+        "--search",
+        `-label:"${config.labels.humanOnly}" -label:"${config.labels.blocked}"`,
+        "--limit",
+        "500",
+        "--json",
+        "number",
+        "--jq",
+        "length",
+      ]),
+    );
+    openAtStart = Number.isInteger(count) ? count : undefined;
+  }
+  const postEvent = (event: LoopEvent, message: string, run: string): Promise<void> =>
+    webhook.post(
+      loopEventBody(
+        { event, message, run, ...(event === "batch-summary" ? { ok: batchOk } : {}) },
+        eventContext,
+        {
+          prUrl: batchPr?.url,
+          progress: progress(),
+          costUsd: batchCostUsd === undefined ? undefined : Math.round(batchCostUsd * 1e4) / 1e4,
+        },
+        new Date(now()),
+      ),
+    );
+  const notifier = withWebhook(
+    createNotifier(
+      config.notify,
+      { project: config.project, branch },
+      { warn: log, env: takeNotifySecrets(config) },
+    ),
+    webhookOn ? postEvent : async () => {},
   );
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
   // stretched by limit waits and backoffs cannot run for days unnoticed.
@@ -508,6 +618,7 @@ export async function runSupervisor(
         costUsd: costOf(usage, price),
         subagents: session === undefined ? undefined : subagentCountIn(session),
       });
+      addCost(costOf(usage, price));
       total = addUsage(total, usage);
       log(line);
       await notify("issue-done", line);
@@ -663,6 +774,7 @@ export async function runSupervisor(
           addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
         ZERO_USAGE,
       );
+      addCost(costOf(usage, resolveModelPrice(model, config.pricing)));
       const sessions = result.iterations.map((iteration) =>
         readSessionText(iteration.sessionFilePath),
       );
@@ -758,6 +870,7 @@ export async function runSupervisor(
             addUsage(addUsage(total, iteration.usage), subagentUsageOf(iteration.sessionFilePath)),
           ZERO_USAGE,
         );
+        addCost(costOf(usage, price));
         const line = formatIterationLine({
           iteration: round,
           iterations: review.fixRounds,
@@ -833,8 +946,40 @@ export async function runSupervisor(
     }
   };
 
+  // The batch PR's bookkeeping. Like markBlocked: a gh failure is logged,
+  // never thrown. An agent that opened the PR itself (the draft could not be
+  // opened at start) gets it found here.
+  function syncBatchCloses(): void {
+    if (closedInBatch.size === 0) return;
+    batchPr ??= findBatchPr(ghOutput, branch);
+    if (!batchPr) return;
+    try {
+      const added = syncCloses(
+        ghOutput,
+        batchPr.number,
+        [...closedInBatch].sort((a, b) => a - b),
+      );
+      if (added.length > 0)
+        log(`PR #${batchPr.number}: added ${added.map((issue) => `Closes #${issue}`).join(", ")}.`);
+    } catch (e) {
+      log(`Could not add the Closes lines to PR #${batchPr.number}: ${(e as Error).message}`);
+    }
+  }
+
+  function readyBatchPr(): void {
+    if (!batchPr) return;
+    try {
+      if (markBatchPrReady(ghOutput, batchPr.number))
+        log(`PR #${batchPr.number} marked ready for review.`);
+    } catch (e) {
+      log(`Could not mark PR #${batchPr.number} ready for review: ${(e as Error).message}`);
+    }
+  }
+
   // One message at the end of the loop: what merged, what waits and on what.
-  async function sendBatchSummary(outcome: string, runId: string): Promise<void> {
+  async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
+    readyBatchPr();
+    batchOk = ok;
     const summary = collectBatchSummary({
       gh: ghRead,
       mainBranch: config.mainBranch,
@@ -850,6 +995,13 @@ export async function runSupervisor(
     await notifier.send("batch-summary", message, runId);
   }
 
+  // The webhook hears from a running loop at least every 10 minutes, limit
+  // waits and backoffs included; the notify command never does.
+  if (webhookOn)
+    stopHeartbeat = startHeartbeat(() => void postEvent("heartbeat", "", lastRunId), {
+      every: deps.every,
+    });
+
   if (reviewOnly) {
     if (!config.review) {
       log("--review-only was given but the config has no 'review' block.");
@@ -857,7 +1009,7 @@ export async function runSupervisor(
     }
     if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
     await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
-    await sendBatchSummary("review-only start finished", "review");
+    await sendBatchSummary("review-only start finished", "review", true);
     exit(0);
   }
 
@@ -876,6 +1028,35 @@ export async function runSupervisor(
     await sendBatchSummary(`stopped by ${signal}`, lastRunId);
     exit(signal === "SIGINT" ? 130 : 143);
   });
+
+  // The batch PR opens as a draft now, not with the first issue: the
+  // webhook reports it from the first event on. An open PR of the branch
+  // (a resumed batch) is the batch PR already. Opening it is bookkeeping:
+  // when it fails, the agent opens the PR with its first issue, as before.
+  batchPr = findBatchPr(ghOutput, branch);
+  if (!batchPr) {
+    try {
+      batchPr = openDraftBatchPr(ghOutput, {
+        branch,
+        mainBranch: config.mainBranch,
+        label: config.labels.agent,
+        commitPrefix: config.commitPrefix,
+      });
+      log(`Opened draft PR #${batchPr.number} for ${branch}: ${batchPr.url}`);
+    } catch (e) {
+      log(
+        `Could not open the draft PR for ${branch} (${(e as Error).message.slice(0, 300)}); the agent opens the PR with its first issue.`,
+      );
+    }
+  }
+  // Host mode checks the branch out of this repo: it needs origin's copy.
+  if (batchPr && !inContainer) {
+    try {
+      git(["fetch", "--quiet", "origin", branch], repoRoot);
+    } catch (e) {
+      log(`git fetch origin ${branch} failed: ${(e as Error).message}`);
+    }
+  }
 
   let otherFailures = 0;
   let limitWaits = 0;
@@ -918,12 +1099,15 @@ export async function runSupervisor(
     // of the iteration's commits say so.
     const closed = new Set<number>();
     const noteClosed = (outcome: IterationOutcome, iterationCommits: { sha: string }[]): void => {
-      if (outcome.closed && outcome.issue !== undefined) {
-        closed.add(outcome.issue);
-        return;
-      }
-      for (const issue of closedIssues(iterationCommits.map((commit) => commitMessage(commit.sha))))
+      const issues =
+        outcome.closed && outcome.issue !== undefined
+          ? [outcome.issue]
+          : closedIssues(iterationCommits.map((commit) => commitMessage(commit.sha)));
+      for (const issue of issues) {
         closed.add(issue);
+        closedInBatch.add(issue);
+      }
+      syncBatchCloses();
     };
     const startedAt = Date.now();
     let tipBefore = branchTip(branch, agentRepo);
@@ -1009,11 +1193,12 @@ export async function runSupervisor(
         // A call that somehow reports no iteration still costs one, otherwise
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);
+        // Closed first, so the issue-done event carries the progress.
+        noteClosed(watcher.outcome, result.commits);
         runUsage = addUsage(
           runUsage,
           await reportIterations(result, Date.now() - callStartedAt, notify),
         );
-        noteClosed(watcher.outcome, result.commits);
         labelClosed(watcher.outcome);
         await trackStuck(watcher.outcome, iterationId);
         if (result.completionSignal === COMPLETE_SIGNAL) {
@@ -1053,7 +1238,7 @@ export async function runSupervisor(
       const completeMessage = `Agent reported COMPLETE, backlog empty. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
       log(completeMessage);
       await notify("complete", completeMessage);
-      await sendBatchSummary("complete, backlog empty", runId);
+      await sendBatchSummary("complete, backlog empty", runId, true);
       exit(0);
     }
 
