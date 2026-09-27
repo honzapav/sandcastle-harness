@@ -456,3 +456,34 @@ test("closing references count, mentions do not", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split("\n"), ["3", "9", "12", "71", "73", "75"]);
 });
+
+test("without a harness draft PR the publish step is the agent's own, word for word", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
+  assert.ok(
+    prompt.includes(
+      "   - `git push -u origin <current branch>`\n   - If no open PR exists for this branch, create one with the label `agent`",
+    ),
+  );
+  assert.doesNotMatch(prompt, /The harness (opened|tracks)/);
+});
+
+test("a draft PR the harness opened is named in the publish step", () => {
+  const opened = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED, {
+    pr: 12,
+    opened: true,
+  });
+  assert.match(
+    opened,
+    / {3}- The harness opened this branch's PR #12 as a draft at batch start and marks it ready for review when the batch ends; leave its draft state alone\. After each issue it adds `Closes #<N>` lines at the end of the body: keep them\. If no open PR exists/,
+  );
+  const tracked = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED, {
+    pr: 12,
+    opened: false,
+  });
+  assert.match(
+    tracked,
+    / {3}- The harness tracks this branch's PR #12\. After each issue it adds `Closes #<N>` lines at the end of the body: keep them\. If no open PR exists/,
+  );
+  const path = writePrompt(config, repoWithProjectSection("x"), TRUSTED, { pr: 12, opened: true });
+  assert.match(readFileSync(path, "utf8"), /PR #12 as a draft/);
+});

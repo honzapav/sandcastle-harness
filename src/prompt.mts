@@ -87,13 +87,30 @@ function instructionsNote(file: string): string {
   return `Read \`${file}\` once, at the start of the iteration: it is the repo's instruction file (dev loop, conventions, security rules, gotchas) and nothing puts it in your context for you.`;
 }
 
+/** The batch PR the harness keeps, when it keeps one: `opened` when it opened the draft this start. */
+export interface BatchPrNote {
+  pr: number;
+  opened: boolean;
+}
+
+/** Sentences in front of the publish step's PR bullet; empty without a harness batch PR. */
+function batchPrNote(note: BatchPrNote | undefined): string {
+  if (!note) return "";
+  const who = note.opened
+    ? `The harness opened this branch's PR #${note.pr} as a draft at batch start and marks it ready for review when the batch ends; leave its draft state alone.`
+    : `The harness tracks this branch's PR #${note.pr}.`;
+  return `${who} After each issue it adds \`Closes #<N>\` lines at the end of the body: keep them. `;
+}
+
 function placeholderValues(
   config: HarnessConfig,
   project: string,
   optional: Record<string, string | undefined>,
   trusted: string[],
+  note?: BatchPrNote,
 ): Record<string, string> {
   return {
+    BATCH_PR_NOTE: batchPrNote(note),
     TRUSTED_JQ: trustedJqDef(trusted),
     INSTRUCTIONS_NOTE: instructionsNote(config.instructionsFile),
     LABEL_READY: config.labels.ready,
@@ -131,10 +148,21 @@ function render(core: string, values: Record<string, string>, signals: string[])
  * `trusted` are the logins whose issue text the expressions let through
  * (resolveTrustedAuthors); an empty list shows no issue text at all.
  */
-export function assemblePrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
+export function assemblePrompt(
+  config: HarnessConfig,
+  repoRoot: string,
+  trusted: string[],
+  note?: BatchPrNote,
+): string {
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(CORE_PATH, "utf8"), optional);
-  const values = placeholderValues(config, projectSection(config, repoRoot), optional, trusted);
+  const values = placeholderValues(
+    config,
+    projectSection(config, repoRoot),
+    optional,
+    trusted,
+    note,
+  );
   return render(core, values, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
 }
 
@@ -254,10 +282,15 @@ export function assembleFixPrompt(
 }
 
 /** Writes the assembled prompt to `.sandcastle/prompt.generated.md`; returns its absolute path. */
-export function writePrompt(config: HarnessConfig, repoRoot: string, trusted: string[]): string {
+export function writePrompt(
+  config: HarnessConfig,
+  repoRoot: string,
+  trusted: string[],
+  note?: BatchPrNote,
+): string {
   const path = resolve(repoRoot, GENERATED_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, assemblePrompt(config, repoRoot, trusted));
+  writeFileSync(path, assemblePrompt(config, repoRoot, trusted, note));
   return path;
 }
 
