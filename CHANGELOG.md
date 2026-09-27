@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0
 
 - Loop webhook. New optional config `webhook: { url, secretKeychainService }`:
   every lifecycle event also goes out as a JSON POST to `url`, signed with
