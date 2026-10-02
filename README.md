@@ -21,7 +21,7 @@ loop instead.
 
    | File | Source |
    |---|---|
-   | `package.json` | `templates/package.json` — pins this harness by tag over `git+https` (the loop machine's git credentials must read this private repo); with `harnessUpdates: "latest"` the pin is the lowest version the loop runs, see Upgrade |
+   | `package.json` | `templates/package.json` — names this harness over `git+https` as `#semver:*`, the newest release (the loop machine's git credentials must read this private repo). No version to maintain and no lockfile; a version tag and a committed lockfile belong only to a repo held on one version, see Upgrade |
    | `config.json` | `templates/config.json` — see Config |
    | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
    | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |
@@ -836,19 +836,23 @@ Tag a release here (`git tag v0.2.0 && git push --tags`). With
 `check` in each repo lists the harness repo's release tags, installs the
 newest one into `.sandcastle/node_modules` with `npm install --no-save` when
 it is newer than the running version, and restarts on it. The repo's
-`package.json` and lockfile stay as they are; the pin in them is the floor a
-fresh `npm ci` installs, and `check` prints the running version. A running
+`package.json` stays as it is: it names `#semver:*`, so a fresh clone
+installs the newest release too (`bootstrap.sh`, `npm install
+--no-package-lock`), and there is no pin to bump. `check` prints the running
+version. A repo that still carries a version tag and a lockfile from before
+0.17 treats the tag as the floor a fresh `npm ci` installs; replace the tag
+with `#semver:*` and delete `.sandcastle/package-lock.json`. A running
 loop keeps its version until its next `start`. A config with a field the
 running version does not know makes `start` and `check` update first and read
 it again on the newer version; when no release knows the field, the config
 error stands. When the tags cannot be listed
 or the install fails, the loop starts on the version it has. An install
-older than 0.13.0 does not look for releases yet: bump its pin to 0.13.0 or
-later once, as below.
+older than 0.13.0 does not look for releases yet: reinstall it once
+(`rm -rf .sandcastle/node_modules && ./.sandcastle/bootstrap.sh check`).
 
 To hold a repo on one version or roll back after a bad release, set
 `"harnessUpdates": "pin"` and pin the version you want: in the repo
-bump the tag in `.sandcastle/package.json`, regenerate the lockfile
+write the tag into `.sandcastle/package.json` (`...sandcastle-harness.git#v0.16.0`), regenerate the lockfile
 (`cd .sandcastle && rm -rf package-lock.json node_modules && npm install`;
 a plain `npm install` keeps the old commit sha in `package-lock.json` and
 `npm ci` on the loop machine then installs the old version) and commit

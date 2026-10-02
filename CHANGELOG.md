@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- No harness pin in a repo. `templates/package.json` names the harness as
+  `#semver:*` (the newest release) and `templates/bootstrap.sh` installs
+  without writing a lockfile, so a fresh clone starts on the newest release
+  and no repo carries a version to bump. A version tag plus a committed
+  lockfile remain the way to hold a repo on one version
+  (`harnessUpdates: "pin"`). Existing repos: replace the tag with
+  `#semver:*`, delete `.sandcastle/package-lock.json` and copy the new
+  `bootstrap.sh`.
+
 ## 0.16.0
 
 - Loop webhook. New optional config `webhook: { url, secretKeychainService }`:

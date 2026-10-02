@@ -78,11 +78,11 @@ test("without the harness it installs from the lockfile, then hands over", () =>
   assert.equal(lines[1], "launcher check");
 });
 
-test("without a lockfile it installs from package.json", () => {
+test("without a lockfile it installs from package.json and writes no lockfile", () => {
   const fixture = repo({ installs: true });
   const result = run(fixture, ["status"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(logLines(fixture.log)[0], /^npm install --prefix /);
+  assert.match(logLines(fixture.log)[0], /^npm install --prefix .* --no-package-lock$/);
 });
 
 test("an install that leaves no launcher behind fails with an explanation", () => {
