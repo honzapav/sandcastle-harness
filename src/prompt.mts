@@ -12,6 +12,12 @@ import {
 const CORE_PATH = fileURLToPath(new URL("../prompt/core.md", import.meta.url));
 const REVIEW_PATH = fileURLToPath(new URL("../prompt/review.md", import.meta.url));
 const FIX_PATH = fileURLToPath(new URL("../prompt/fix.md", import.meta.url));
+/**
+ * How a decision left to a human is written. One file, filled into
+ * `{{DECISIONS}}` of the implementation and the fix prompt, so both say it in
+ * the same words and a project section never restates it.
+ */
+const DECISIONS_PATH = fileURLToPath(new URL("../prompt/decisions.md", import.meta.url));
 
 /** Must match the "Done" section of prompt/core.md. */
 export const COMPLETE_SIGNAL = "<promise>COMPLETE</promise>";
@@ -123,6 +129,7 @@ function placeholderValues(
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
     PROJECT_SECTION: project,
+    DECISIONS: readFileSync(DECISIONS_PATH, "utf8").trim(),
     ...(Object.fromEntries(
       Object.entries(optional).filter(([, value]) => value !== undefined),
     ) as Record<string, string>),

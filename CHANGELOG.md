@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Decision format. A decision the agent leaves to a human (the PR body's
+  `Needs from the reviewer`, an issue comment when blocked, a `not fixed`
+  finding of a fix round that ends in `needs-human`) is written as a
+  decision, not a question: what and why now, options A, B, C with pros, cons
+  and consequences, the reversibility of each, a recommendation, and for
+  technical decisions first- to third-order consequences instead of
+  implementation detail. The format lives once in `prompt/decisions.md` and
+  is filled into a new `# Decisions` section of the implementation and the
+  fix prompt. Project sections do not restate it.
 - No harness pin in a repo. `templates/package.json` names the harness as
   `#semver:*` (the newest release) and `templates/bootstrap.sh` installs
   without writing a lockfile, so a fresh clone starts on the newest release

@@ -20,3 +20,5 @@ The gate prints summary lines and failures only and writes its full log to `.san
 - UI strings in Czech with diacritics.
 - Never add secrets to webview code; the webview reaches the host only through Tauri commands.
 - macOS-only verification (signed builds, end-to-end desktop tests) is not yours: describe the fix and how to verify it in a comment on the issue and leave it open.
+
+<!-- Decisions left to a human (options, reversibility, recommendation) follow the harness's shared format in prompt/decisions.md. Do not restate it here; name only what is a human's decision in this repo. -->

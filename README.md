@@ -697,8 +697,16 @@ PR and issue close stay with the main agent), issue selection, workflow,
 rules, done. The repo's
 `prompt.project.md` is inserted under `# Project` and holds what differs per
 repo: the gate command, test locations, what counts as documentation, repo
-rules (UI language, security boundaries, what only a human can verify). The
-assembled prompt is written to `.sandcastle/prompt.generated.md` at each
+rules (UI language, security boundaries, what only a human can verify).
+`prompt/decisions.md` is the one place that says how a decision left to a
+human is written (the PR body's `Needs from the reviewer`, an issue comment
+when the agent is blocked, a `not fixed` finding that ends in `needs-human`):
+what and why now, options A, B, C with pros, cons and consequences, the
+reversibility of each, a recommendation, first- to third-order consequences
+instead of implementation detail for technical decisions, several decisions
+numbered so the answer can be `1 A, 2 C`. It is filled into the `# Decisions`
+section of `prompt/core.md` and `prompt/fix.md`; a project section does not
+restate it. The assembled prompt is written to `.sandcastle/prompt.generated.md` at each
 supervisor start; do not edit it.
 
 Issue text reaches the agent only from trusted authors. A public repo lets
