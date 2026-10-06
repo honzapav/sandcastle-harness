@@ -152,10 +152,10 @@ test("maxHours is optional and must be a positive number", () => {
 test("batch branch is dated unless pinned", () => {
   const c = normalizeConfig(minimal);
   const now = new Date(2026, 7, 30, 12);
-  assert.equal(batchBranch(c, {}, now), "ralph/backlog-2026-08-30");
+  assert.equal(batchBranch(c, {}, now), "backlog/2026-08-30");
   assert.equal(
-    batchBranch(c, { SANDCASTLE_BRANCH: "ralph/backlog-2026-08-28" }, now),
-    "ralph/backlog-2026-08-28",
+    batchBranch(c, { SANDCASTLE_BRANCH: "backlog/2026-08-28" }, now),
+    "backlog/2026-08-28",
   );
 });
 

@@ -312,7 +312,7 @@ test("resumes the batch branch whose PR is still open", async () => {
     await assert.rejects(
       runSupervisor(config, root, {
         ...baseDeps,
-        openPullRequestHeads: () => ["ralph/backlog-2000-01-01", "feature/x"],
+        openPullRequestHeads: () => ["backlog/2000-01-01", "feature/x"],
         runAgent: async (options) => {
           seen = options;
           return okResult();
@@ -323,8 +323,8 @@ test("resumes the batch branch whose PR is still open", async () => {
   } finally {
     process.env.SANDCASTLE_BRANCH = pinned;
   }
-  assert.deepEqual(eventLines(out), ["ralph/backlog-2000-01-01"]);
-  assert.deepEqual(seen?.branchStrategy, { type: "branch", branch: "ralph/backlog-2000-01-01" });
+  assert.deepEqual(eventLines(out), ["backlog/2000-01-01"]);
+  assert.deepEqual(seen?.branchStrategy, { type: "branch", branch: "backlog/2000-01-01" });
 });
 
 test("without notify in config the supervisor behaves as before", async () => {
@@ -681,13 +681,8 @@ test("both signals are handed to the agent run", async () => {
 
 test("agent log names carry the loop start, so a restart on the same branch opens new files", async () => {
   assert.equal(
-    agentLogPath(
-      "/repo",
-      "ralph/backlog-2026-09-26",
-      new Date("2026-09-26T08:15:30.123Z"),
-      "worker-1-1",
-    ),
-    "/repo/.sandcastle/logs/ralph-backlog-2026-09-26-20260926T081530Z-worker-1-1.log",
+    agentLogPath("/repo", "backlog/2026-09-26", new Date("2026-09-26T08:15:30.123Z"), "worker-1-1"),
+    "/repo/.sandcastle/logs/backlog-2026-09-26-20260926T081530Z-worker-1-1.log",
   );
   const root = makeRepoRoot();
   const config = normalizeConfig({
@@ -1099,7 +1094,7 @@ test("the review covers the batch PR and the side-branch PRs the agent opened or
         ];
         if (listed > 1) {
           open.push({ number: 9, headRefName: branch, headRefOid: "b1" });
-          open.push({ number: 12, headRefName: "ralph/side-462", headRefOid: "s1" });
+          open.push({ number: 12, headRefName: "agent/side-462", headRefOid: "s1" });
         }
         return JSON.stringify(open);
       },

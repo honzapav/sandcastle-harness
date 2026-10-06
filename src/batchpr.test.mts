@@ -38,7 +38,7 @@ function fakeGh(answers: [string, Answer][]): {
 }
 
 const batch = {
-  branch: "ralph/backlog-2026-09-27",
+  branch: "backlog/2026-09-27",
   mainBranch: "main",
   label: "agent",
   commitPrefix: "RALPH",
@@ -94,10 +94,7 @@ test("the remote branch is read exactly, empty when origin lacks it", () => {
     ["api repos/{owner}/{repo}/git/matching-refs/heads/", "branchsha\n"],
   ]);
   assert.equal(remoteBranchSha(gh, batch.branch), "branchsha");
-  assert.match(
-    calls[0].at(-1) ?? "",
-    /select\(\.ref == "refs\/heads\/ralph\/backlog-2026-09-27"\)/,
-  );
+  assert.match(calls[0].at(-1) ?? "", /select\(\.ref == "refs\/heads\/backlog\/2026-09-27"\)/);
   assert.equal(remoteBranchSha(fakeGh([["api", ""]]).gh, batch.branch), "");
 });
 

@@ -13,7 +13,7 @@
     "sandboxSecrets": {},
     "notifySecrets": { "NTFY_TOPIC": "sandcastle.ntfy.topic" }
   },
-  "branchPrefix": "ralph/backlog",
+  "branchPrefix": "backlog",
   "maxIterations": 10,
   "maxRuns": 24,
   "maxHours": 12,

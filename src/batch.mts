@@ -50,7 +50,7 @@ export function resolveBatchBranch(
   const dated = batchBranch(config, env, now);
   if (env.SANDCASTLE_BRANCH) return { branch: dated, resumed: false };
   const pattern = new RegExp(
-    `^${config.branchPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{4}-\\d{2}-\\d{2}$`,
+    `^${config.branchPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/\\d{4}-\\d{2}-\\d{2}$`,
   );
   let heads: string[];
   try {
