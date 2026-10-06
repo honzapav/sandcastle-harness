@@ -142,6 +142,44 @@ test("the core carries the conventions the loop metrics are counted from", () =>
   assert.match(prompt, /starts its body with `Regression of #<PR>`.*`Scope cut of #<PR>`/);
 });
 
+test("decisions left to a human follow one shared format in the core and the fix prompt", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g" },
+    review: { model: "claude-opus-5" },
+  });
+  const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
+  const decisions = readFileSync(new URL("../prompt/decisions.md", import.meta.url), "utf8").trim();
+  const core = assemblePrompt(withReview, root, TRUSTED);
+  const fix = assembleFixPrompt(withReview, root, TRUSTED, [9], 1);
+  for (const prompt of [core, fix]) {
+    // The section sits once, right before the project section.
+    assert.equal(prompt.split("# Decisions\n").length, 2);
+    assert.ok(prompt.includes(`# Decisions\n\n${decisions}\n\n# Project\n`));
+  }
+  // The format itself: options, reversibility, recommendation, numbering.
+  assert.match(decisions, /labelled A, B, C/);
+  assert.match(
+    decisions,
+    /\*\*Reversibility\*\* of each option: easily reversible, reversible with work/,
+  );
+  assert.match(decisions, /\*\*Recommendation\*\*: the option you pick/);
+  assert.match(decisions, /first order .*second order .*third order/);
+  assert.match(decisions, /`1 A, 2 C`/);
+  assert.match(decisions, /never options without a recommendation/);
+  // Every place a human decides points to the section instead of restating it.
+  assert.match(
+    core,
+    /`Needs from the reviewer` is what the human acts on[^\n]*follows "Decisions" below/,
+  );
+  assert.match(core, /- If blocked [^\n]*follows "Decisions" below/);
+  assert.match(
+    fix,
+    /`not fixed: needs a human decision`, followed by the decision written as "Decisions" below asks/,
+  );
+  assert.match(fix, /after the last round gets `needs-human`/);
+});
+
 test("the review prompt is the packaged one plus this repo's project section", () => {
   const withReview = normalizeConfig({
     project: "demo",
