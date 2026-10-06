@@ -47,7 +47,7 @@ export interface HarnessConfig {
   };
   /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
   model: string;
-  /** Batch branch is `<branchPrefix>-YYYY-MM-DD`. `SANDCASTLE_BRANCH` overrides. */
+  /** Batch branch is `<branchPrefix>/YYYY-MM-DD`. `SANDCASTLE_BRANCH` overrides. */
   branchPrefix: string;
   /** Iterations per run. `SANDCASTLE_MAX_ITERATIONS` overrides. */
   maxIterations: number;
@@ -195,7 +195,7 @@ export class ConfigError extends Error {}
 const DEFAULTS = {
   sandbox: "docker" as const,
   model: "claude-opus-5-5",
-  branchPrefix: "ralph/backlog",
+  branchPrefix: "backlog",
   maxIterations: 10,
   maxRuns: 24,
   idleTimeoutSeconds: 1800,
@@ -741,7 +741,7 @@ export function batchBranch(
 ): string {
   if (env.SANDCASTLE_BRANCH) return env.SANDCASTLE_BRANCH;
   const today = now.toLocaleDateString("sv-SE"); // YYYY-MM-DD
-  return `${config.branchPrefix}-${today}`;
+  return `${config.branchPrefix}/${today}`;
 }
 
 /**

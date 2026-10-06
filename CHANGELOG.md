@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Batch branch `backlog/YYYY-MM-DD` instead of `ralph/backlog-YYYY-MM-DD`.
+  The batch branch is now `<branchPrefix>/YYYY-MM-DD` and `branchPrefix`
+  defaults to `backlog`; a start resumes only an open PR whose head has that
+  form. No compatibility with the old names: an open `ralph/backlog-*` batch
+  PR is not resumed, finish or close it before upgrading. Existing repos:
+  set `branchPrefix` to `backlog` in `.sandcastle/config.json` or remove it.
+
 - Decision format. A decision the agent leaves to a human (the PR body's
   `Needs from the reviewer`, an issue comment when blocked, a `not fixed`
   finding of a fix round that ends in `needs-human`) is written as a

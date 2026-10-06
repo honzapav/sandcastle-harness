@@ -12,7 +12,7 @@
     "githubToken": "sandcastle.harness.github-pat",
     "notifySecrets": { "NTFY_TOPIC": "sandcastle.ntfy.topic" }
   },
-  "branchPrefix": "ralph/backlog",
+  "branchPrefix": "backlog",
   "maxIterations": 10,
   "maxRuns": 24,
   "idleTimeoutSeconds": 1200,

@@ -285,7 +285,7 @@ test("the fix prompt shows only reviews by trusted authors", {
       number: 9,
       title: "batch",
       url: "u",
-      headRefName: "ralph/backlog",
+      headRefName: "backlog",
       baseRefName: "main",
       reviews: [
         { author: { login: "sandcastle-bot" }, body: "blocking: a.ts:3" },

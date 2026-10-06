@@ -13,7 +13,7 @@ function input(gh: GhRead, overrides: Partial<SummaryInput> = {}): SummaryInput 
   return {
     gh,
     mainBranch: "main",
-    branch: "ralph/backlog-2026-09-26",
+    branch: "backlog/2026-09-26",
     since: new Date("2026-09-26T08:00:00.123Z"),
     labels,
     trusted: ["honzapav", "sandcastle-bot"],
@@ -34,7 +34,7 @@ function fakeGh(answers: Record<string, string | undefined>, calls: string[] = [
 }
 
 const openPrs = JSON.stringify([
-  { number: 30, title: "feat(a): the batch", headRefName: "ralph/backlog-2026-09-26", labels: [] },
+  { number: 30, title: "feat(a): the batch", headRefName: "backlog/2026-09-26", labels: [] },
   {
     number: 31,
     title: "fix(b): side branch",
@@ -154,7 +154,7 @@ test("checks a fine-grained PAT cannot read come from the head commit's Actions 
     {
       number: 5,
       title: "b",
-      headRefName: "ralph/backlog-2026-09-26",
+      headRefName: "backlog/2026-09-26",
       headRefOid: "abc1234",
       labels: [],
     },
@@ -185,7 +185,7 @@ test("checks nobody can read say so instead of reading as green", () => {
     {
       number: 5,
       title: "b",
-      headRefName: "ralph/backlog-2026-09-26",
+      headRefName: "backlog/2026-09-26",
       headRefOid: "abc1234",
       labels: [],
     },

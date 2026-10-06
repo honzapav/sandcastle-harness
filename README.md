@@ -9,7 +9,7 @@ Built on [`@ai-hero/sandcastle`](https://github.com/mattpocock/sandcastle):
 the agent (Claude Code, subscription auth) runs in a Docker container over a
 bind-mounted git worktree, works through GitHub issues labelled
 `ready-for-agent` one per iteration, commits to a batch branch
-`ralph/backlog-YYYY-MM-DD` (continued across days while its PR is open),
+`backlog/YYYY-MM-DD` (continued across days while its PR is open),
 pushes, opens or updates one PR per batch and never merges. The supervisor survives Claude usage limits (a run that fails
 with a limit message waits for the reset and resumes on the same branch); a
 monthly spend limit, which resets only with the billing period, stops the
@@ -100,7 +100,7 @@ loop instead.
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
 | `keychain.notifySecrets` | `{}` | Secrets of the `notify` command, `ENV_NAME` -> Keychain service (`{ "NTFY_TOPIC": "sandcastle.ntfy.topic" }`). Read like the tokens, handed to the notify command's environment only, never the agent's; `check` lists the names. `SANDCASTLE_*` and the two token names are refused |
 | `model` | `claude-opus-5-5` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
-| `branchPrefix` | `ralph/backlog` | Batch branch `<prefix>-YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
+| `branchPrefix` | `backlog` | Batch branch `<prefix>/YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
 | `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (limit waits and backoffs count). The loop stops with a `stopped` notification before a run or a wait that would end past the deadline. `SANDCASTLE_MAX_HOURS` overrides |
@@ -442,7 +442,7 @@ The `batch-summary` message spans several lines, so the phone shows the whole
 state of the batch in one notification:
 
 ```
-Batch ralph/backlog-2026-09-26: complete, backlog empty.
+Batch backlog/2026-09-26: complete, backlog empty.
 Merged (1):
 - #81 fix(review): context = the batch's closed issues only
 Waiting for you (2):

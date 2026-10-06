@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
 import { createNotifier, notifyLine } from "./notify.mts";
 
-const ctx = { project: "portuni", branch: "ralph/backlog-2026-09-01" };
+const ctx = { project: "portuni", branch: "backlog/2026-09-01" };
 
 test("runs the command with the event environment", async () => {
   const out = join(mkdtempSync(join(tmpdir(), "notify-")), "env.txt");
@@ -17,7 +17,7 @@ test("runs the command with the event environment", async () => {
   await notifier.send("run-started", "Run 1/24 starting", "1/24");
   assert.equal(
     readFileSync(out, "utf8"),
-    "run-started|Run 1/24 starting|portuni|ralph/backlog-2026-09-01|1/24",
+    "run-started|Run 1/24 starting|portuni|backlog/2026-09-01|1/24",
   );
 });
 
