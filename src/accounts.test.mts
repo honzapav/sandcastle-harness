@@ -159,6 +159,8 @@ test("accounts come from the launcher's list; an empty token is skipped", () => 
   );
   assert.deepEqual(skipped, ["osobni"]);
   assert.equal(accountTokenEnv("jrd-x"), "SANDCASTLE_CLAUDE_TOKEN_JRD_X");
+  // Taken out of the environment a host-mode agent would inherit.
+  assert.deepEqual(env, {});
 });
 
 test("without the list the single start token is the one account", () => {

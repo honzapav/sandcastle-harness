@@ -47,6 +47,7 @@ export interface Account {
  * The accounts the launcher handed over. An account whose token came back
  * empty is skipped (the start account is guarded by the launcher already).
  * Without the list (an older launcher), the single CLAUDE_CODE_OAUTH_TOKEN.
+ * The account variables are removed from `env` once read.
  */
 export function accountsFromEnv(
   env: NodeJS.ProcessEnv,
@@ -64,9 +65,13 @@ export function accountsFromEnv(
   const skipped: string[] = [];
   for (const name of names) {
     const token = env[accountTokenEnv(name)];
+    // Taken, not read: a host-mode agent inherits the supervisor's
+    // environment and must see no other account's token.
+    delete env[accountTokenEnv(name)];
     if (token) accounts.push({ name, token, exhaustedUntil: 0 });
     else skipped.push(name);
   }
+  delete env[ACCOUNTS_ENV];
   return { accounts, skipped };
 }
 
