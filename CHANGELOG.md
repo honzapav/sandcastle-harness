@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0
 
 - The loop never runs on extra usage and never stops on a Claude limit. The
   supervisor reads Claude Code's `rate_limit_event` from the agent stream: a
