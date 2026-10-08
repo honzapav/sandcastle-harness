@@ -8,6 +8,7 @@ import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import {
   type Account,
+  type Pick as AccountPick,
   AccountPool,
   accountsFromEnv,
   LimitGuard,
@@ -782,57 +783,72 @@ export async function runSupervisor(
    * waits in a row, and when no account is left.
    */
   async function ensureAccount(notify: Notify): Promise<Account> {
-    const current = pool.current;
-    const near =
-      current.info && !current.disabled && current.exhaustedUntil <= now()
-        ? nearLimit(current.info, config.switchAccountAt, now())
-        : undefined;
-    if (near)
-      setAside(current, {
-        reason: `${near.window.name} window at ${Math.round(near.window.utilization * 100)}% (switchAccountAt ${switchPercentFor(near.window, config.switchAccountAt)}%)`,
-        until: near.until,
-      });
+    setAsideNearLimit(pool.current);
     for (;;) {
       const pick = pool.pick();
       if (pick.kind === "ready") {
-        if (pick.switchedFrom) {
-          const message = `Switching Claude account ${pick.switchedFrom.name} -> ${pick.account.name}: ${pick.switchedFrom.reason ?? "set aside"}.`;
-          log(message);
-          await notify("account-switch", message);
-        }
+        await announceSwitch(pick, notify);
         return pick.account;
       }
-      if (pick.kind === "none") {
-        const message = "No Claude account left: every token was rejected; stopping.";
-        log(message);
-        await notify("stopped", message);
-        await sendBatchSummary("stopped, no Claude account left", lastRunId);
-        exit(1);
-      }
-      limitWaits++;
-      if (limitWaits > 6) {
-        const message =
-          "Seventh consecutive limit wait without an agent call finishing: false limit detection or a stuck state; stopping.";
-        log(message);
-        await notify("stopped", message);
-        await sendBatchSummary("stopped after seven limit waits in a row", lastRunId);
-        exit(1);
-      }
-      const waitMs = Math.max(pick.until - now(), 0);
-      if (await deadlineReached(waitMs)) exit(1);
-      const out = pool.accounts
-        .filter((account) => !account.disabled)
-        .map((account) => `${account.name}: ${account.reason ?? "out"}`)
-        .join("; ");
-      const waitMessage =
-        pool.size > 1
-          ? `Every Claude account is out (${out}); waiting ${Math.round(waitMs / 60_000)} minutes for ${pick.account.name}'s reset.`
-          : `Usage limit (${out}), waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`;
-      log(waitMessage);
-      await notify("limit-wait", waitMessage);
-      await wait(waitMs);
-      pool.release(pick.account);
+      if (pick.kind === "none") return stopWithoutAccount(notify);
+      await waitForReset(pick, notify);
     }
+  }
+
+  /** An account with a window at its switchAccountAt gets no new call. */
+  function setAsideNearLimit(account: Account): void {
+    if (!account.info || account.disabled || account.exhaustedUntil > now()) return;
+    const near = nearLimit(account.info, config.switchAccountAt, now());
+    if (!near) return;
+    setAside(account, {
+      reason: `${near.window.name} window at ${Math.round(near.window.utilization * 100)}% (switchAccountAt ${switchPercentFor(near.window, config.switchAccountAt)}%)`,
+      until: near.until,
+    });
+  }
+
+  async function announceSwitch(
+    pick: AccountPick & { kind: "ready" },
+    notify: Notify,
+  ): Promise<void> {
+    if (!pick.switchedFrom) return;
+    const message = `Switching Claude account ${pick.switchedFrom.name} -> ${pick.account.name}: ${pick.switchedFrom.reason ?? "set aside"}.`;
+    log(message);
+    await notify("account-switch", message);
+  }
+
+  async function stopWithoutAccount(notify: Notify): Promise<never> {
+    const message = "No Claude account left: every token was rejected; stopping.";
+    log(message);
+    await notify("stopped", message);
+    await sendBatchSummary("stopped, no Claude account left", lastRunId);
+    return exit(1);
+  }
+
+  /** Every account is out: waits for the earliest reset, after which the loop picks again. */
+  async function waitForReset(pick: AccountPick & { kind: "wait" }, notify: Notify): Promise<void> {
+    limitWaits++;
+    if (limitWaits > 6) {
+      const message =
+        "Seventh consecutive limit wait without an agent call finishing: false limit detection or a stuck state; stopping.";
+      log(message);
+      await notify("stopped", message);
+      await sendBatchSummary("stopped after seven limit waits in a row", lastRunId);
+      exit(1);
+    }
+    const waitMs = Math.max(pick.until - now(), 0);
+    if (await deadlineReached(waitMs)) exit(1);
+    const out = pool.accounts
+      .filter((account) => !account.disabled)
+      .map((account) => `${account.name}: ${account.reason ?? "out"}`)
+      .join("; ");
+    const waitMessage =
+      pool.size > 1
+        ? `Every Claude account is out (${out}); waiting ${Math.round(waitMs / 60_000)} minutes for ${pick.account.name}'s reset.`
+        : `Usage limit (${out}), waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`;
+    log(waitMessage);
+    await notify("limit-wait", waitMessage);
+    await wait(waitMs);
+    pool.release(pick.account);
   }
 
   /**

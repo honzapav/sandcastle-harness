@@ -98,29 +98,35 @@ const num = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 
-/** The rate-limit state of a stream-json line; undefined for any other line. */
-export function parseRateLimitEvent(line: string): RateLimitInfo | undefined {
-  if (!line.includes("rate_limit_event")) return undefined;
-  let event: unknown;
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+
+function parseJson(line: string): unknown {
   try {
-    event = JSON.parse(line);
+    return JSON.parse(line);
   } catch {
     return undefined;
   }
-  if (typeof event !== "object" || event === null) return undefined;
-  const { type, rate_limit_info: info } = event as { type?: unknown; rate_limit_info?: unknown };
-  if (type !== "rate_limit_event" || typeof info !== "object" || info === null) return undefined;
-  const raw = info as Record<string, unknown>;
+}
+
+/** The windows with a utilization; any other entry is skipped. */
+function windowsOf(value: unknown): RateLimitWindow[] {
   const windows: RateLimitWindow[] = [];
-  if (typeof raw.unifiedWindows === "object" && raw.unifiedWindows !== null) {
-    for (const [name, value] of Object.entries(raw.unifiedWindows as Record<string, unknown>)) {
-      if (typeof value !== "object" || value === null) continue;
-      const window = value as Record<string, unknown>;
-      const utilization = num(window.utilization);
-      if (utilization === undefined) continue;
-      windows.push({ name, utilization, resetsAt: num(window.resetsAt) });
-    }
+  for (const [name, entry] of Object.entries(record(value) ?? {})) {
+    const utilization = num(record(entry)?.utilization);
+    if (utilization !== undefined)
+      windows.push({ name, utilization, resetsAt: num(record(entry)?.resetsAt) });
   }
+  return windows;
+}
+
+/** The rate-limit state of a stream-json line; undefined for any other line. */
+export function parseRateLimitEvent(line: string): RateLimitInfo | undefined {
+  if (!line.includes("rate_limit_event")) return undefined;
+  const event = record(parseJson(line));
+  const raw = record(event?.rate_limit_info);
+  if (event?.type !== "rate_limit_event" || !raw) return undefined;
+  const windows = windowsOf(raw.unifiedWindows);
   return {
     status: str(raw.status),
     resetsAt: num(raw.resetsAt),
@@ -256,15 +262,21 @@ export class LimitGuard {
     onTrip: (reason: string) => void = () => {},
   ): (event: { type: string; line?: string }) => void {
     return (event) => {
-      if (event.type !== "raw" || event.line === undefined) return;
-      const info = parseRateLimitEvent(event.line);
-      if (!info) return;
-      this.account.info = info;
-      const reason = limitTrip(info);
-      if (!reason || this.tripped) return;
-      this.tripped = { reason, until: resetOf(info, this.now()) };
+      const reason = event.type === "raw" ? this.see(event.line ?? "") : undefined;
+      if (!reason) return;
       onTrip(reason);
       controller.abort(new Error(`sandcastle-loop: ${reason}`));
     };
+  }
+
+  /** Records a line's rate-limit state; the reason to abort, the first time only. */
+  private see(line: string): string | undefined {
+    const info = parseRateLimitEvent(line);
+    if (!info) return undefined;
+    this.account.info = info;
+    const reason = limitTrip(info);
+    if (!reason || this.tripped) return undefined;
+    this.tripped = { reason, until: resetOf(info, this.now()) };
+    return reason;
   }
 }

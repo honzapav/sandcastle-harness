@@ -123,14 +123,20 @@ test("the pool takes the first usable account, back to the start one once it res
   );
   assert.deepEqual(pool.pick(), { kind: "ready", account: pool.accounts[0] });
   pool.exhaust(pool.accounts[0], NOW + 1000, "out");
-  const switched = pool.pick();
-  assert.equal(switched.kind === "ready" && switched.account.name, "osobni");
-  assert.equal(switched.kind === "ready" && switched.switchedFrom?.name, "tempo");
+  assert.deepEqual(pool.pick(), {
+    kind: "ready",
+    account: pool.accounts[1],
+    switchedFrom: pool.accounts[0],
+  });
   pool.exhaust(pool.accounts[1], NOW + 500, "out");
   assert.deepEqual(pool.pick(), { kind: "wait", account: pool.accounts[1], until: NOW + 500 });
   now = NOW + 2000;
-  const back = pool.pick();
-  assert.equal(back.kind === "ready" && back.account.name, "tempo");
+  assert.equal(pool.current.name, "osobni");
+  assert.deepEqual(pool.pick(), {
+    kind: "ready",
+    account: pool.accounts[0],
+    switchedFrom: pool.accounts[1],
+  });
   pool.disable(pool.accounts[0], "token rejected");
   pool.disable(pool.accounts[1], "token rejected");
   assert.deepEqual(pool.pick(), { kind: "none" });
