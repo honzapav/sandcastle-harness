@@ -1,5 +1,5 @@
 import { AGENT_REPO_PATH } from "./agentrepo.mts";
-import { CONFIG_PATH, type HarnessConfig } from "./config.mts";
+import { CONFIG_PATH, claudeAccountOrder, type HarnessConfig } from "./config.mts";
 import { EGRESS_LOG_PATH, effectiveAllowlist } from "./egress.mts";
 import { SANDCASTLE_PACKAGE_PATH } from "./install.mts";
 import { notifyLine } from "./notify.mts";
@@ -37,7 +37,7 @@ function reviewLine(config: HarnessConfig, profile: string | undefined): string 
     review.fixRounds > 0
       ? `blocking and major findings get up to ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"} on ${config.model}, then the PR is labelled ${config.labels.needsHuman}.`
       : "blocking findings become issues (fixRounds 0).";
-  return `Review phase: on, ${review.model} on the start profile (${profile ?? "default"}), after every ${review.when}; ${findings}`;
+  return `Review phase: on, ${review.model} on the account the loop is on (start: ${profile ?? "default"}), after every ${review.when}; ${findings}`;
 }
 
 function issueTextLine(config: HarnessConfig): string {
@@ -72,6 +72,17 @@ function timeCapLine(config: HarnessConfig): string {
     : `Time cap: maxHours=${config.maxHours}, the loop stops at the deadline instead of starting or waiting for another run.`;
 }
 
+function accountsLine(config: HarnessConfig, ctx: CheckContext): string {
+  const order = claudeAccountOrder(config, ctx.profile, ctx.claudeService).map(
+    (account) => account.name,
+  );
+  const then =
+    order.length > 1
+      ? `switches to ${order.slice(1).join(", then ")} and waits for the earliest reset only when every account is out`
+      : "waits for its reset (add keychain.claudeTokens for accounts to switch to)";
+  return `Claude accounts: ${order.join(" > ")}. Never on extra usage: a call that bills as extra usage or hits a limit is aborted, an account at ${config.switchAccountAt}% of a window gets no new call; the loop ${then}.`;
+}
+
 function costLine(config: HarnessConfig): string {
   const overrides = Object.keys(config.pricing).length;
   const price = resolveModelPrice(config.model, config.pricing);
@@ -92,6 +103,7 @@ export function checkLines(config: HarnessConfig, ctx: CheckContext): string[] {
     notifyLine(config),
     webhookLine(config),
     timeCapLine(config),
+    accountsLine(config, ctx),
     `Iteration bounds: the sandbox gets the close-guard hook, an agent that keeps working after 'gh issue close' is aborted, and an issue two consecutive iterations leave open is labelled ${config.labels.blocked}.`,
     costLine(config),
   ];

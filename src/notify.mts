@@ -22,6 +22,7 @@ export type NotifyEvent =
   | "complete"
   | "run-failed"
   | "limit-wait"
+  | "account-switch"
   | "stopped"
   | "batch-summary";
 

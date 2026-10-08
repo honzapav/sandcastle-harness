@@ -6,6 +6,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeCode, run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
+import {
+  type Account,
+  AccountPool,
+  accountsFromEnv,
+  LimitGuard,
+  nearLimit,
+  resetOf,
+} from "./accounts.mts";
 import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
@@ -47,7 +55,7 @@ import {
 } from "./egress.mts";
 import { installedHarnessVersion } from "./install.mts";
 import { closedIssues } from "./issues.mts";
-import { isAuthError, isLimitError, isSpendLimitError, parseResetWaitMs } from "./limit.mts";
+import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import {
@@ -94,9 +102,11 @@ import {
   withWebhook,
 } from "./webhook.mts";
 
-// Supervisor: run() in a limit-survival loop. A Claude subscription usage
-// limit aborts the run; the supervisor waits for the reset and continues on
-// the same branch. Started by the launcher inside tmux (`sandcastle-loop run`).
+// Supervisor: run() in a limit-survival loop. The loop never runs on extra
+// usage: a call that bills as extra usage or hits a Claude subscription limit
+// is aborted, its account is set aside until the reset, and the loop goes on
+// on the next account, waiting only when every account is out. Started by
+// the launcher inside tmux (`sandcastle-loop run`).
 
 const LIMIT_FALLBACK_MS = 30 * 60_000;
 // Exponential backoff for non-limit failures, ~5 h in total.
@@ -333,7 +343,11 @@ export async function runSupervisor(
   const baseExit: (code: number) => never = deps.exit ?? process.exit;
   // Whatever ends the loop ends the heartbeat with it.
   let stopHeartbeat = (): void => {};
+  // Set once the loop exits: a failure handler that catches the exit (an
+  // injected exit throws) passes it on instead of taking it for a failure.
+  let exiting = false;
   const exit: (code: number) => never = (code) => {
+    exiting = true;
     stopHeartbeat();
     return baseExit(code);
   };
@@ -490,7 +504,8 @@ export async function runSupervisor(
     return true;
   };
   const price = resolveModelPrice(config.model, config.pricing);
-  const claudeToken = requireToken("CLAUDE_CODE_OAUTH_TOKEN");
+  // The launcher's guard: the start account's token is never empty.
+  requireToken("CLAUDE_CODE_OAUTH_TOKEN");
   const githubToken = requireToken("GH_TOKEN");
   // Repo-declared secrets arrive the same way, under launcher-private names.
   const sandboxSecrets = secretEnvForAgent(config);
@@ -533,8 +548,8 @@ export async function runSupervisor(
   const runLog = createRunLog(repoRoot, loopStartedAt, log);
   let promptHash = runLog.archivePrompt(promptFile);
   // The review phase reads the batch as its own session, without the
-  // implementation phase's context, on the same account: the loop's limits
-  // are the account's limits, whichever phase spends them.
+  // implementation phase's context, on the account the loop is on: the
+  // loop's limits are the account's limits, whichever phase spends them.
   const reviewPromptFile = config.review
     ? writeReviewPrompt(config, repoRoot, trusted.logins)
     : undefined;
@@ -553,8 +568,8 @@ export async function runSupervisor(
   // The tokens travel as agent environment, never via files. Docker: container
   // env. Host: process env of the agent, plus a private Claude config dir so
   // the agent inherits none of the machine's MCP servers, hooks or skills.
+  // The Claude token is the current account's, set per sandbox (makeSandbox).
   const agentEnv = {
-    CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
     GH_TOKEN: githubToken,
     ...config.sandboxEnv,
     ...sandboxSecrets,
@@ -564,6 +579,15 @@ export async function runSupervisor(
   // from config, and a missing one turns telemetry off instead of the loop.
   const otlpHeader = process.env[HEADER_ENV];
   const profile = process.env[PROFILE_ENV] ?? "default";
+  const fromEnv = accountsFromEnv(process.env, profile);
+  for (const name of fromEnv.skipped)
+    log(
+      `Claude account ${name}: its token came back empty from the Keychain; the loop runs without it.`,
+    );
+  const pool = new AccountPool(fromEnv.accounts, now);
+  log(
+    `Claude accounts: ${pool.accounts.map((account) => account.name).join(" > ")} (never on extra usage; switch at ${config.switchAccountAt}% of a window).`,
+  );
   if (config.telemetry && !otlpHeader) {
     log(
       `telemetry is configured but ${HEADER_ENV} is empty; the agent runs without it. Check the Keychain entry ${config.telemetry.headerKeychainService}.`,
@@ -668,10 +692,22 @@ export async function runSupervisor(
   };
   const makeSandbox = (extraEnv: Record<string, string>) =>
     config.sandbox === "host"
-      ? noSandbox({ env: { ...agentEnv, ...extraEnv, CLAUDE_CONFIG_DIR: claudeHome } })
+      ? noSandbox({
+          env: {
+            ...agentEnv,
+            CLAUDE_CODE_OAUTH_TOKEN: pool.current.token,
+            ...extraEnv,
+            CLAUDE_CONFIG_DIR: claudeHome,
+          },
+        })
       : docker({
           imageName: config.image,
-          env: { ...agentEnv, ...(egress ? egressProxyEnv() : {}), ...extraEnv },
+          env: {
+            ...agentEnv,
+            CLAUDE_CODE_OAUTH_TOKEN: pool.current.token,
+            ...(egress ? egressProxyEnv() : {}),
+            ...extraEnv,
+          },
           ...(egress ? { network: egress.network } : {}),
         });
   // gh auth setup-git wires GH_TOKEN into git inside the container (branch
@@ -692,6 +728,141 @@ export async function runSupervisor(
     ...setupCommands,
     ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
   ];
+
+  type Notify = (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>;
+  // Consecutive waits with no agent call finishing in between. A real limit
+  // resets and the next call finishes; seven waits in a row mean a failure
+  // the limit detection mistakes for a limit, or a stuck state.
+  let limitWaits = 0;
+  const at = (ms: number) => new Date(ms).toISOString();
+
+  /**
+   * What a failed call says about its account: the limit and until when the
+   * account is out, or undefined for any other failure. The stream's state
+   * (the guard) wins; the error text is the fallback, then the account's last
+   * reported reset, then 30 minutes.
+   */
+  function limitOf(error: Error, guard: LimitGuard): { reason: string; until: number } | undefined {
+    const textUntil = (): number => {
+      const waitMs = parseResetWaitMs(error.message, new Date(now()));
+      if (waitMs !== null) return now() + waitMs;
+      const info = guard.account.info;
+      return (info && resetOf(info, now())) ?? now() + LIMIT_FALLBACK_MS;
+    };
+    if (guard.tripped)
+      return { reason: guard.tripped.reason, until: guard.tripped.until ?? textUntil() };
+    if (!isLimitError(error.message)) return undefined;
+    const line =
+      error.message
+        .split("\n")
+        .map((part) => part.trim())
+        .find((part) => part && !/exited with code/i.test(part)) ?? "usage limit";
+    return { reason: line.slice(0, 200), until: textUntil() };
+  }
+
+  function setAside(account: Account, limit: { reason: string; until: number }): void {
+    pool.exhaust(account, limit.until, limit.reason);
+    log(`Claude account ${account.name}: ${limit.reason}; set aside until ${at(limit.until)}.`);
+  }
+
+  /** A token Claude rejects: the account is dropped, the loop goes on without it. */
+  function dropAccount(account: Account, error: Error): void {
+    pool.disable(account, "token rejected");
+    log(
+      `Claude account ${account.name}: authentication failed, dropped for this loop: ${error.message.slice(0, 200)}`,
+    );
+  }
+
+  /**
+   * The account the next agent call runs on. The current one unless a window
+   * is at switchAccountAt or it is set aside; then the next account in order,
+   * and when every account is out, a wait for the earliest reset. Never
+   * returns on an account that is out. Exits at the deadline, after seven
+   * waits in a row, and when no account is left.
+   */
+  async function ensureAccount(notify: Notify): Promise<Account> {
+    const current = pool.current;
+    const near =
+      current.info && !current.disabled && current.exhaustedUntil <= now()
+        ? nearLimit(current.info, config.switchAccountAt, now())
+        : undefined;
+    if (near)
+      setAside(current, {
+        reason: `${near.window.name} window at ${Math.round(near.window.utilization * 100)}% (switchAccountAt ${config.switchAccountAt}%)`,
+        until: near.until,
+      });
+    for (;;) {
+      const pick = pool.pick();
+      if (pick.kind === "ready") {
+        if (pick.switchedFrom) {
+          const message = `Switching Claude account ${pick.switchedFrom.name} -> ${pick.account.name}: ${pick.switchedFrom.reason ?? "set aside"}.`;
+          log(message);
+          await notify("account-switch", message);
+        }
+        return pick.account;
+      }
+      if (pick.kind === "none") {
+        const message = "No Claude account left: every token was rejected; stopping.";
+        log(message);
+        await notify("stopped", message);
+        await sendBatchSummary("stopped, no Claude account left", lastRunId);
+        exit(1);
+      }
+      limitWaits++;
+      if (limitWaits > 6) {
+        const message =
+          "Seventh consecutive limit wait without an agent call finishing: false limit detection or a stuck state; stopping.";
+        log(message);
+        await notify("stopped", message);
+        await sendBatchSummary("stopped after seven limit waits in a row", lastRunId);
+        exit(1);
+      }
+      const waitMs = Math.max(pick.until - now(), 0);
+      if (await deadlineReached(waitMs)) exit(1);
+      const out = pool.accounts
+        .filter((account) => !account.disabled)
+        .map((account) => `${account.name}: ${account.reason ?? "out"}`)
+        .join("; ");
+      const waitMessage =
+        pool.size > 1
+          ? `Every Claude account is out (${out}); waiting ${Math.round(waitMs / 60_000)} minutes for ${pick.account.name}'s reset.`
+          : `Usage limit (${out}), waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`;
+      log(waitMessage);
+      await notify("limit-wait", waitMessage);
+      await wait(waitMs);
+      pool.release(pick.account);
+    }
+  }
+
+  /**
+   * One agent call of a phase that can simply be repeated (a review, a fix
+   * round): on a limit its account is set aside and the call runs again on
+   * the account ensureAccount gives, as often as it takes. Any other failure
+   * is the caller's.
+   */
+  async function onAccount<T>(notify: Notify, call: (guard: LimitGuard) => Promise<T>): Promise<T> {
+    for (;;) {
+      const account = await ensureAccount(notify);
+      const guard = new LimitGuard(account, now);
+      try {
+        const result = await call(guard);
+        limitWaits = 0;
+        return result;
+      } catch (e) {
+        const error = e instanceof Error ? e : new Error(String(e));
+        const limit = limitOf(error, guard);
+        if (limit) {
+          setAside(account, limit);
+          continue;
+        }
+        if (isAuthError(error.message) && pool.size > 1) {
+          dropAccount(account, error);
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
 
   // Labelling a stuck issue is bookkeeping: it must never take the loop down.
   function markBlocked(state: StuckState): boolean {
@@ -827,7 +998,8 @@ export async function runSupervisor(
   // The reviewer never edits code, so a failed review is a missing opinion,
   // not a failed batch: it is logged and the loop goes on. A usage limit on
   // the review model hands the review to review.fallbackModel on the same
-  // account, once. Blocking and major findings and red checks start a fix
+  // account, once; a limit of the account moves the review to the next one.
+  // Blocking and major findings and red checks start a fix
   // round on the implementation model, on the same branch, and a new review
   // after it, review.fixRounds times at most; a PR with findings left after
   // that gets labels.needsHuman.
@@ -878,23 +1050,32 @@ export async function runSupervisor(
     const reviewPosted = (since: number): boolean =>
       reviewedSince(reviewed(), lastTrustedReviewAt, since);
 
-    async function reviewOn(model: string, name: string, round: number): Promise<AgentRunResult> {
+    async function reviewOn(
+      model: string,
+      name: string,
+      round: number,
+      guard: LimitGuard,
+    ): Promise<AgentRunResult> {
       const startedAt = Date.now();
       const streamed = textCollector();
+      const controller = new AbortController();
+      const limitWatch = guard.watch(controller, (reason) =>
+        log(`Review on account ${guard.account.name} aborted: ${reason}.`),
+      );
       const agentRun = runAgent({
         name,
         cwd: agentRepo,
-        sandbox: makeSandbox({
-          CLAUDE_CODE_OAUTH_TOKEN: claudeToken,
-          ...telemetryEnv(config.telemetry, {
+        signal: controller.signal,
+        sandbox: makeSandbox(
+          telemetryEnv(config.telemetry, {
             project: config.project,
             run: runNumber,
             iteration: 1,
-            profile,
+            profile: guard.account.name,
             phase: "review",
             header: otlpHeader,
           }),
-        }),
+        ),
         agent: withSessionUsage(claudeCode(model)),
         promptFile,
         maxIterations: 1,
@@ -904,11 +1085,15 @@ export async function runSupervisor(
         logging: {
           type: "file",
           path: agentLogPath(repoRoot, branch, loopStartedAt, name),
-          onAgentStreamEvent: streamed.onAgentStreamEvent,
+          onAgentStreamEvent: (event) => {
+            streamed.onAgentStreamEvent(event);
+            limitWatch(event);
+          },
         },
         hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
       });
       const result: AgentRunResult = await agentRun.catch((e: Error) => {
+        if (guard.tripped) throw e;
         const recovered = afterCleanupFailure(e, streamed.text(), reviewSignals, () =>
           reviewPosted(startedAt),
         );
@@ -954,20 +1139,26 @@ export async function runSupervisor(
       const name = round === 0 ? `review-${runNumber}` : `review-${runNumber}-after-fix-${round}`;
       const startMessage =
         round === 0
-          ? `Review phase starting (model=${review.model}, profile=${profile}, branch=${branch}${covered}).`
+          ? `Review phase starting (model=${review.model}, account=${pool.current.name}, branch=${branch}${covered}).`
           : `Review after fix round ${round}/${review.fixRounds} starting (model=${review.model}, branch=${branch}${covered}).`;
       log(startMessage);
       await notify("review-started", startMessage);
-      const fallback = async (e: Error): Promise<AgentRunResult> => {
-        if (!review.fallbackModel || !isLimitError(e.message)) throw e;
-        const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
-        log(fallbackMessage);
-        await notify("review-started", fallbackMessage);
-        return reviewOn(review.fallbackModel, name, round);
-      };
+      // A limit the error text reports may be the review model's own: the
+      // fallback model gets a try on the same account first. A limit the
+      // stream reports is the account's, and so is one the fallback hits:
+      // onAccount sets the account aside and reviews again on the next.
+      const reviewOnAccount = (guard: LimitGuard): Promise<AgentRunResult> =>
+        reviewOn(review.model, name, round, guard).catch(async (e: Error) => {
+          if (guard.tripped || !review.fallbackModel || !isLimitError(e.message)) throw e;
+          const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
+          log(fallbackMessage);
+          await notify("review-started", fallbackMessage);
+          return reviewOn(review.fallbackModel, name, round, guard);
+        });
       try {
-        return await reviewOn(review.model, name, round).catch(fallback);
+        return await onAccount(notify, reviewOnAccount);
       } catch (e) {
+        if (exiting) throw e;
         const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
         log(message);
         await notify("review-failed", message);
@@ -985,41 +1176,52 @@ export async function runSupervisor(
       await notify("fix-started", startMessage);
       try {
         const startedAt = Date.now();
-        const streamed = textCollector();
-        const agentRun = runAgent({
-          name,
-          cwd: agentRepo,
-          sandbox: makeSandbox(
-            telemetryEnv(config.telemetry, {
-              project: config.project,
-              run: runNumber,
-              iteration: round,
-              profile,
-              phase: "fix",
-              header: otlpHeader,
-            }),
-          ),
-          agent: withSessionUsage(claudeCode(config.model)),
-          promptFile: fixPromptFile,
-          maxIterations: 1,
-          idleTimeoutSeconds: config.idleTimeoutSeconds,
-          completionSignal: FIX_DONE_SIGNAL,
-          branchStrategy: { type: "branch", branch },
-          logging: {
-            type: "file",
-            path: agentLogPath(repoRoot, branch, loopStartedAt, name),
-            onAgentStreamEvent: streamed.onAgentStreamEvent,
-          },
-          hooks: { sandbox: { onSandboxReady: implementSetup } },
-        });
-        // Like the review: a fix round that pushed and signalled is done,
-        // whatever the worktree cleanup after it says.
-        const result: AgentRunResult = await agentRun.catch((e: Error) => {
-          const recovered = afterCleanupFailure(e, streamed.text(), FIX_DONE_SIGNAL, () => true);
-          log(
-            `Worktree cleanup failed after fix round ${round} ended (${e.message.slice(0, 200)}); the round counts.`,
+        const result = await onAccount(notify, async (guard) => {
+          const streamed = textCollector();
+          const controller = new AbortController();
+          const limitWatch = guard.watch(controller, (reason) =>
+            log(`Fix round ${round} on account ${guard.account.name} aborted: ${reason}.`),
           );
-          return recovered;
+          const agentRun = runAgent({
+            name,
+            cwd: agentRepo,
+            signal: controller.signal,
+            sandbox: makeSandbox(
+              telemetryEnv(config.telemetry, {
+                project: config.project,
+                run: runNumber,
+                iteration: round,
+                profile: guard.account.name,
+                phase: "fix",
+                header: otlpHeader,
+              }),
+            ),
+            agent: withSessionUsage(claudeCode(config.model)),
+            promptFile: fixPromptFile,
+            maxIterations: 1,
+            idleTimeoutSeconds: config.idleTimeoutSeconds,
+            completionSignal: FIX_DONE_SIGNAL,
+            branchStrategy: { type: "branch", branch },
+            logging: {
+              type: "file",
+              path: agentLogPath(repoRoot, branch, loopStartedAt, name),
+              onAgentStreamEvent: (event) => {
+                streamed.onAgentStreamEvent(event);
+                limitWatch(event);
+              },
+            },
+            hooks: { sandbox: { onSandboxReady: implementSetup } },
+          });
+          // Like the review: a fix round that pushed and signalled is done,
+          // whatever the worktree cleanup after it says.
+          return agentRun.catch((e: Error): AgentRunResult => {
+            if (guard.tripped) throw e;
+            const recovered = afterCleanupFailure(e, streamed.text(), FIX_DONE_SIGNAL, () => true);
+            log(
+              `Worktree cleanup failed after fix round ${round} ended (${e.message.slice(0, 200)}); the round counts.`,
+            );
+            return recovered;
+          });
         });
         const usage = usageOfRun(result);
         addCost(costOf(usage, price));
@@ -1052,6 +1254,7 @@ export async function runSupervisor(
         await notify("fix-finished", line);
         return true;
       } catch (e) {
+        if (exiting) throw e;
         const message = `Fix round ${round} failed: ${(e as Error).message.slice(0, 300)}`;
         log(message);
         await notify("fix-failed", message);
@@ -1302,7 +1505,6 @@ export async function runSupervisor(
   }
 
   let otherFailures = 0;
-  let limitWaits = 0;
   let stuck: StuckState | undefined;
 
   for (let runNumber = 1; runNumber <= config.maxRuns; runNumber++) {
@@ -1333,6 +1535,8 @@ export async function runSupervisor(
     };
 
     let failed: Error | null = null;
+    // The limit guard of the call that is running, for the failure handling below.
+    let callGuard: LimitGuard | undefined;
     let completed = false;
     let runUsage = ZERO_USAGE;
     let iterations = 0;
@@ -1379,6 +1583,14 @@ export async function runSupervisor(
         // work afterwards. The last is a hard stop, not a request.
         const watcher = new IterationWatcher();
         const controller = new AbortController();
+        // The account is checked before every call: a window at
+        // switchAccountAt moves the run to the next account mid-run.
+        const account = await ensureAccount(notify);
+        const guard = new LimitGuard(account, now);
+        callGuard = guard;
+        const limitWatch = guard.watch(controller, (reason) =>
+          log(`${iterationId} on account ${account.name} aborted: ${reason}.`),
+        );
         let result: AgentRunResult;
         try {
           result = await runAgent({
@@ -1389,7 +1601,8 @@ export async function runSupervisor(
               type: "file",
               path: agentLogPath(repoRoot, branch, loopStartedAt, name),
               onAgentStreamEvent: (event) => {
-                if (!watcher.see(event)) return;
+                limitWatch(event);
+                if (guard.tripped || !watcher.see(event)) return;
                 log(
                   `Issue #${watcher.outcome.issue ?? "?"} is closed and the agent started new work; ending the iteration.`,
                 );
@@ -1401,7 +1614,7 @@ export async function runSupervisor(
                 project: config.project,
                 run: runNumber,
                 iteration: call,
-                profile,
+                profile: account.name,
                 header: otlpHeader,
               }),
             ),
@@ -1417,7 +1630,7 @@ export async function runSupervisor(
             hooks: { sandbox: { onSandboxReady: implementSetup } },
           });
         } catch (e) {
-          if (!controller.signal.aborted) throw e;
+          if (!controller.signal.aborted || guard.tripped) throw e;
           // Everything the iteration had to produce is pushed before the
           // close, so the abort costs only the tail of the turn. Sandcastle
           // reports nothing for an aborted run, hence no usage line.
@@ -1444,6 +1657,7 @@ export async function runSupervisor(
           await trackStuck(watcher.outcome, iterationId);
           continue;
         }
+        limitWaits = 0;
         iterations += result.iterations.length;
         commits += result.commits.length;
         // A call that somehow reports no iteration still costs one, otherwise
@@ -1499,6 +1713,7 @@ export async function runSupervisor(
       await notify("run-finished", finishMessage);
       if (config.review?.when === "run") await runReviewPhase(runNumber, notify);
     } catch (e) {
+      if (exiting) throw e;
       failed = e instanceof Error ? e : new Error(String(e));
       runLog.append({
         type: "run-end",
@@ -1525,20 +1740,30 @@ export async function runSupervisor(
       exit(0);
     }
 
-    // A monthly spend limit resets with the billing period, not in minutes:
-    // waiting it out would park the loop for hours and then stop on the
-    // seventh wait anyway.
-    if (failed && isSpendLimitError(failed.message)) {
-      const message = `Spend limit reached, stopping; it resets with the billing period: ${failed.message.slice(0, 300)}`;
-      log(message);
-      await notify("stopped", message);
-      await sendBatchSummary("stopped, spend limit reached", runId);
-      exit(1);
+    // A limit makes Claude Code exit non-zero (or the guard aborted the call
+    // on the stream's word), and sandcastle turns that into an error carrying
+    // stderr or the final `result` event of the failed iteration. Only that
+    // text is probed: the agent's own output of a finished run is not, so an
+    // issue about rate limiting or a test that prints 429 is no limit. The
+    // account is set aside until its reset, a monthly spend limit included,
+    // and the next run goes on on the next account, or after the wait.
+    const limit = failed && callGuard ? limitOf(failed, callGuard) : undefined;
+    if (failed && limit && callGuard) {
+      setAside(callGuard.account, limit);
+      otherFailures = 0;
+      await ensureAccount(notify);
+      continue;
     }
 
-    // A bad or expired token is terminal: the backoff would burn hours on a
-    // failure that only a human can fix.
+    // A rejected token: with another account the loop goes on there; with
+    // none left it stops, the backoff would burn hours on a failure that
+    // only a human can fix.
     if (failed && isAuthError(failed.message)) {
+      if (callGuard && pool.size > 1) {
+        dropAccount(callGuard.account, failed);
+        await ensureAccount(notify);
+        continue;
+      }
       const message = `Authentication failed, stopping: ${failed.message.slice(0, 300)}`;
       log(message);
       await notify("stopped", message);
@@ -1546,34 +1771,8 @@ export async function runSupervisor(
       exit(1);
     }
 
-    // A usage limit makes Claude Code exit non-zero, and sandcastle turns
-    // that into an error carrying stderr or the final `result` event of the
-    // failed iteration. Only that text is probed: the agent's own output of
-    // a finished run is not, so an issue about rate limiting or a test that
-    // prints 429 no longer parks the loop for 30 minutes.
-    if (failed && isLimitError(failed.message)) {
-      limitWaits = branchTip(branch, agentRepo) !== tipBefore ? 1 : limitWaits + 1;
-      if (limitWaits > 6) {
-        const message =
-          "Seventh consecutive limit wait without a commit: false limit detection or a stuck state; stopping.";
-        log(message);
-        await notify("stopped", message);
-        await sendBatchSummary("stopped after seven limit waits without a commit", runId);
-        exit(1);
-      }
-      const waitMs = parseResetWaitMs(failed.message) ?? LIMIT_FALLBACK_MS;
-      if (await deadlineReached(waitMs)) exit(1);
-      const waitMessage = `Usage limit, waiting ${Math.round(waitMs / 60_000)} minutes for the reset.`;
-      log(waitMessage);
-      await notify("limit-wait", waitMessage);
-      otherFailures = 0;
-      await wait(waitMs);
-      continue;
-    }
-
     if (failed) {
       otherFailures = branchTip(branch, agentRepo) !== tipBefore ? 1 : otherFailures + 1;
-      limitWaits = 0;
       if (otherFailures > FAILURE_BACKOFFS_MIN.length) {
         const message =
           "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
@@ -1592,7 +1791,6 @@ export async function runSupervisor(
     }
 
     otherFailures = 0;
-    limitWaits = 0;
     log("maxIterations exhausted without COMPLETE, continuing with another run.");
   }
 

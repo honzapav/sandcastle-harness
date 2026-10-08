@@ -7,6 +7,7 @@ import {
   applyEnvOverrides,
   batchBranch,
   ConfigError,
+  claudeAccountOrder,
   normalizeConfig,
   requestedHarnessUpdates,
   resolveClaudeTokenService,
@@ -406,4 +407,35 @@ test("a config this version cannot load still says whether to follow releases", 
   assert.equal(requestedHarnessUpdates(root), "latest");
   write({ project: "demo", fieldFromANewerHarness: true, harnessUpdates: "pin" });
   assert.equal(requestedHarnessUpdates(root), "pin");
+});
+
+test("switchAccountAt defaults to 95 and is a percentage up to 100", () => {
+  assert.equal(normalizeConfig(minimal).switchAccountAt, 95);
+  assert.equal(normalizeConfig({ ...minimal, switchAccountAt: 100 }).switchAccountAt, 100);
+  for (const value of [0, 101, 90.5, "90"])
+    assert.throws(
+      () => normalizeConfig({ ...minimal, switchAccountAt: value }),
+      /switchAccountAt must be an integer percentage between 1 and 100/,
+    );
+});
+
+test("the accounts are the start profile first, then the others in config order", () => {
+  const config = normalizeConfig({
+    ...minimal,
+    keychain: {
+      ...minimal.keychain,
+      claudeTokens: { osobni: "s.osobni", tempo: "s.tempo", copy: "s.tempo" },
+    },
+  });
+  assert.deepEqual(claudeAccountOrder(config, "tempo"), [
+    { name: "tempo", service: "s.tempo" },
+    { name: "osobni", service: "s.osobni" },
+  ]);
+  assert.deepEqual(
+    claudeAccountOrder(config).map((account) => account.name),
+    ["default", "osobni", "tempo"],
+  );
+  assert.deepEqual(claudeAccountOrder(normalizeConfig(minimal)), [
+    { name: "default", service: "sandcastle.claude-code.oauth-token" },
+  ]);
 });

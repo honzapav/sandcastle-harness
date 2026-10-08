@@ -60,6 +60,13 @@ export interface HarnessConfig {
    * waiting for another run. `SANDCASTLE_MAX_HOURS` overrides; unset: no cap.
    */
   maxHours?: number;
+  /**
+   * Subscription window utilization, in percent, at which the loop stops
+   * starting agent calls on an account and switches to the next one (or
+   * waits for the reset). The loop never runs on extra usage; this keeps it
+   * off the account before the window runs out mid-call.
+   */
+  switchAccountAt: number;
   /** Agent idle timeout; long for repos whose first build is quiet for minutes. */
   idleTimeoutSeconds: number;
   /**
@@ -198,6 +205,7 @@ const DEFAULTS = {
   branchPrefix: "backlog",
   maxIterations: 10,
   maxRuns: 24,
+  switchAccountAt: 95,
   idleTimeoutSeconds: 1800,
   autoCompactWindow: 25,
   sandboxSetup: [] as string[],
@@ -249,6 +257,7 @@ export const KNOWN_KEYS = {
     "maxIterations",
     "maxRuns",
     "maxHours",
+    "switchAccountAt",
     "idleTimeoutSeconds",
     "autoCompactWindow",
     "sandboxSetup",
@@ -326,6 +335,14 @@ function percentage(value: unknown, key: string, fallback: number): number {
   if (value === undefined) return fallback;
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 99) {
     throw new ConfigError(`${key} must be an integer percentage between 1 and 99`);
+  }
+  return value;
+}
+
+function switchPercentage(value: unknown, key: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 100) {
+    throw new ConfigError(`${key} must be an integer percentage between 1 and 100`);
   }
   return value;
 }
@@ -643,6 +660,11 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     maxIterations: positiveInt(raw.maxIterations, "maxIterations", DEFAULTS.maxIterations),
     maxRuns: positiveInt(raw.maxRuns, "maxRuns", DEFAULTS.maxRuns),
     maxHours: positiveNumber(raw.maxHours, "maxHours"),
+    switchAccountAt: switchPercentage(
+      raw.switchAccountAt,
+      "switchAccountAt",
+      DEFAULTS.switchAccountAt,
+    ),
     idleTimeoutSeconds: positiveInt(
       raw.idleTimeoutSeconds,
       "idleTimeoutSeconds",
@@ -762,4 +784,24 @@ export function resolveClaudeTokenService(config: HarnessConfig, profile?: strin
     throw new ConfigError(`Unknown profile '${profile}'. Configured: ${known.sort().join(", ")}.`);
   }
   return service;
+}
+
+/**
+ * The Claude accounts a loop may run on, in the order it tries them: the
+ * start profile's token first, then every other profile in config order. A
+ * service listed twice is one account. Without claudeTokens it is the start
+ * token alone, and a limit means waiting for its reset.
+ */
+export function claudeAccountOrder(
+  config: HarnessConfig,
+  profile?: string,
+  startService: string = resolveClaudeTokenService(config, profile),
+): { name: string; service: string }[] {
+  const start = { name: profile ?? "default", service: startService };
+  const order = [start];
+  for (const [name, service] of Object.entries(config.keychain.claudeTokens)) {
+    if (order.some((account) => account.service === service)) continue;
+    order.push({ name, service });
+  }
+  return order;
 }

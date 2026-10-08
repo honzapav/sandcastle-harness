@@ -1136,7 +1136,7 @@ test("a failed review is a missing opinion, not a failed run", async () => {
   assert.ok(lines.some((l) => l.startsWith("complete|")));
 });
 
-test("the review runs on the profile the loop was started with", async () => {
+test("the review runs on the account the loop was started with", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
@@ -1156,7 +1156,7 @@ test("the review runs on the profile the loop was started with", async () => {
     delete process.env.SANDCASTLE_PROFILE;
   }
   assert.ok(
-    eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("profile=tempo")),
+    eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("account=tempo")),
   );
 });
 
@@ -1215,7 +1215,7 @@ test("a review failure that is not a limit does not fall back", async () => {
   );
 });
 
-test("without a fallback model a usage limit ends the review", async () => {
+test("without a fallback model a usage limit waits for the reset and reviews again", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
@@ -1226,13 +1226,17 @@ test("without a fallback model a usage limit ends the review", async () => {
       runAgent: async (options) => {
         if (!options.promptFile?.includes("review")) return okResult();
         reviews++;
-        throw new Error("usage limit reached");
+        if (reviews === 1) throw new Error("usage limit reached");
+        return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
       },
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
-  assert.equal(reviews, 1);
-  assert.ok(eventLines(events).some((l) => l.startsWith("review-failed|")));
+  assert.equal(reviews, 2);
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.startsWith("limit-wait|")));
+  assert.ok(lines.some((l) => l.startsWith("review-finished|")));
+  assert.ok(!lines.some((l) => l.startsWith("review-failed|")));
 });
 
 test("review.when=issue reviews after every issue", async () => {
@@ -1781,26 +1785,39 @@ test("a later review phase does not review a side PR again that nobody touched",
   assert.match(reviewPrompts[1], /for pr in 9; do gh pr view/);
 });
 
-test("a monthly spend limit stops the worker loop instead of waiting it out", async () => {
+test("a monthly spend limit waits for the session reset it names instead of stopping", async () => {
   const root = makeRepoRoot();
   const { config, events } = makeConfig(root, 5);
   const sleeps: number[] = [];
+  const clock = Date.parse("2026-10-07T18:13:13Z");
+  let calls = 0;
   await assert.rejects(
     runSupervisor(config, root, {
       ...baseDeps,
+      now: () => clock,
       sleep: async (ms) => void sleeps.push(ms),
       runAgent: async () => {
-        throw new Error("claude-code exited with code 1:\nYou've hit your monthly spend limit");
+        calls++;
+        if (calls === 1)
+          throw new Error(
+            "claude-code exited with code 1:\nYou've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your session limit resets 8pm (UTC)",
+          );
+        return okResult();
       },
     }),
-    (e: unknown) => e instanceof ExitError && e.code === 1,
+    (e: unknown) => e instanceof ExitError && e.code === 0,
   );
-  assert.deepEqual(sleeps, []);
+  // 18:13:13 -> 20:00 UTC plus the 5-minute buffer.
+  assert.deepEqual(sleeps, [(106 * 60 + 47 + 5 * 60) * 1000]);
   assert.deepEqual(eventLines(events), [
     "run-started 1/5 testproj",
     "run-failed 1/5 testproj",
-    "stopped 1/5 testproj",
-    "batch-summary 1/5 testproj",
+    "limit-wait 1/5 testproj",
+    "run-started 2/5 testproj",
+    "issue-done 2/5 testproj",
+    "run-finished 2/5 testproj",
+    "complete 2/5 testproj",
+    "batch-summary 2/5 testproj",
   ]);
 });
 
@@ -2441,4 +2458,234 @@ test("the run record names the prompt with the draft PR note that the agent got"
     "utf8",
   );
   assert.match(archived, /The harness opened this branch's PR #9 as a draft/);
+});
+
+// Accounts: the launcher hands every token over under its own name; the
+// stream's rate_limit_event says how full the account is.
+function withAccounts(accounts: Record<string, string>): () => void {
+  const names = Object.keys(accounts);
+  process.env.SANDCASTLE_CLAUDE_ACCOUNTS = names.join(",");
+  for (const [name, token] of Object.entries(accounts))
+    process.env[`SANDCASTLE_CLAUDE_TOKEN_${name.toUpperCase()}`] = token;
+  return () => {
+    delete process.env.SANDCASTLE_CLAUDE_ACCOUNTS;
+    for (const name of names) delete process.env[`SANDCASTLE_CLAUDE_TOKEN_${name.toUpperCase()}`];
+  };
+}
+
+const tokenOf = (options: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0]): string =>
+  (options.sandbox as unknown as { env: Record<string, string> }).env.CLAUDE_CODE_OAUTH_TOKEN;
+
+function rateLimit(
+  options: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0],
+  info: Record<string, unknown>,
+): void {
+  const logging = options.logging as { onAgentStreamEvent?: (event: unknown) => void } | undefined;
+  logging?.onAgentStreamEvent?.({
+    type: "raw",
+    line: JSON.stringify({ type: "rate_limit_event", rate_limit_info: info }),
+    iteration: 1,
+    timestamp: new Date(),
+  });
+}
+
+test("a call on extra usage is aborted and the loop goes on on the next account", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 3);
+  const clock = Date.parse("2026-10-07T18:00:00Z");
+  const reset = clock / 1000 + 2 * 3600;
+  const tokens: string[] = [];
+  const sleeps: number[] = [];
+  const restore = withAccounts({ tempo: "tok-tempo", osobni: "tok-osobni" });
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        now: () => clock,
+        sleep: async (ms) => void sleeps.push(ms),
+        runAgent: async (options) => {
+          tokens.push(tokenOf(options));
+          if (tokens.length > 1) return okResult();
+          rateLimit(options, {
+            status: "allowed",
+            resetsAt: reset,
+            rateLimitType: "five_hour",
+            isUsingOverage: true,
+            unifiedWindows: { five_hour: { utilization: 1, resetsAt: reset } },
+          });
+          assert.equal(options.signal?.aborted, true);
+          throw new Error("The operation was aborted");
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    restore();
+  }
+  assert.deepEqual(tokens, ["tok-tempo", "tok-osobni"]);
+  assert.deepEqual(sleeps, [], "another account is free: no wait");
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/3 testproj",
+    "run-failed 1/3 testproj",
+    "account-switch 1/3 testproj",
+    "run-started 2/3 testproj",
+    "issue-done 2/3 testproj",
+    "run-finished 2/3 testproj",
+    "complete 2/3 testproj",
+    "batch-summary 2/3 testproj",
+  ]);
+});
+
+test("with every account out the loop waits for the earliest reset and goes on there", async () => {
+  const root = makeRepoRoot();
+  const { config, events } = makeConfig(root, 4);
+  const clock = Date.parse("2026-10-07T18:00:00Z");
+  const tokens: string[] = [];
+  const sleeps: number[] = [];
+  const restore = withAccounts({ tempo: "tok-tempo", osobni: "tok-osobni" });
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        now: () => clock,
+        sleep: async (ms) => void sleeps.push(ms),
+        runAgent: async (options) => {
+          tokens.push(tokenOf(options));
+          if (tokens.length > 2) return okResult();
+          // tempo resets in 3 hours, osobni in 1 hour.
+          const hours = tokens.length === 1 ? 3 : 1;
+          rateLimit(options, {
+            status: "rejected",
+            resetsAt: clock / 1000 + hours * 3600,
+            rateLimitType: "five_hour",
+            isUsingOverage: false,
+          });
+          throw new Error("The operation was aborted");
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    restore();
+  }
+  assert.deepEqual(tokens, ["tok-tempo", "tok-osobni", "tok-osobni"]);
+  assert.deepEqual(sleeps, [65 * 60_000]);
+  assert.deepEqual(eventLines(events), [
+    "run-started 1/4 testproj",
+    "run-failed 1/4 testproj",
+    "account-switch 1/4 testproj",
+    "run-started 2/4 testproj",
+    "run-failed 2/4 testproj",
+    "limit-wait 2/4 testproj",
+    "run-started 3/4 testproj",
+    "issue-done 3/4 testproj",
+    "run-finished 3/4 testproj",
+    "complete 3/4 testproj",
+    "batch-summary 3/4 testproj",
+  ]);
+});
+
+test("an account at switchAccountAt gets no new call: the next one runs on another account", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    maxIterations: 3,
+    switchAccountAt: 90,
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  const clock = Date.parse("2026-10-07T18:00:00Z");
+  const tokens: string[] = [];
+  const restore = withAccounts({ tempo: "tok-tempo", osobni: "tok-osobni" });
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        now: () => clock,
+        runAgent: async (options) => {
+          tokens.push(tokenOf(options));
+          if (tokens.length > 1) return okResult();
+          rateLimit(options, {
+            status: "allowed_warning",
+            resetsAt: clock / 1000 + 3600,
+            isUsingOverage: false,
+            unifiedWindows: {
+              five_hour: { utilization: 0.92, resetsAt: clock / 1000 + 3600 },
+              seven_day: { utilization: 0.3, resetsAt: clock / 1000 + 86400 },
+            },
+          });
+          assert.equal(options.signal?.aborted, false, "a warning alone does not abort the call");
+          return issueDoneResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    restore();
+  }
+  assert.deepEqual(tokens, ["tok-tempo", "tok-osobni"]);
+  assert.ok(eventLines(events).includes("account-switch 1/1"));
+});
+
+test("review and fix rounds run on the account the loop switched to", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 1);
+  const seen: { phase: string; token: string }[] = [];
+  let reviews = 0;
+  const restore = withAccounts({ tempo: "tok-tempo", osobni: "tok-osobni" });
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runAgent: async (options) => {
+          const phase = options.promptFile?.includes("review")
+            ? "review"
+            : options.name?.startsWith("fix")
+              ? "fix"
+              : "implement";
+          seen.push({ phase, token: tokenOf(options) });
+          if (phase === "implement" && seen.length === 1) {
+            rateLimit(options, {
+              status: "allowed",
+              unifiedWindows: {
+                five_hour: { utilization: 0.97, resetsAt: Date.now() / 1000 + 3600 },
+              },
+            });
+            return issueDoneResult();
+          }
+          if (phase === "review") {
+            reviews++;
+            return reviews === 1
+              ? {
+                  stdout: `<fix-prs>7</fix-prs>\n${FIX_NEEDED_SIGNAL}`,
+                  completionSignal: FIX_NEEDED_SIGNAL,
+                  iterations: [{}],
+                  commits: [],
+                }
+              : { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+          }
+          if (phase === "fix")
+            return { stdout: "", completionSignal: FIX_DONE_SIGNAL, iterations: [{}], commits: [] };
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    );
+  } finally {
+    restore();
+  }
+  assert.deepEqual(
+    seen.map((call) => `${call.phase}:${call.token}`),
+    [
+      "implement:tok-tempo",
+      "implement:tok-osobni",
+      "review:tok-osobni",
+      "fix:tok-osobni",
+      "review:tok-osobni",
+    ],
+  );
 });

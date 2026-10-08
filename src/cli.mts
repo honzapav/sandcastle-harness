@@ -3,12 +3,14 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { accountExportLines } from "./accounts.mts";
 import { AGENT_REPO_PATH, hostGitEnv } from "./agentrepo.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
 import { checkLines } from "./check.mts";
 import {
   CLAUDE_HOME_PATH,
   ConfigError,
+  claudeAccountOrder,
   type HarnessConfig,
   LOOP_LOG_PATH,
   loadConfig,
@@ -399,6 +401,7 @@ function runHostPreStart(config: HarnessConfig): void {
 function loopCommand(
   config: HarnessConfig,
   claudeService: string,
+  accounts: { name: string; service: string }[],
   profile?: string,
   reviewOnly = false,
 ): string {
@@ -416,6 +419,8 @@ function loopCommand(
     `export PATH='${path}'`,
     `export ${PROFILE_ENV}='${profile ?? "default"}'`,
     `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${claudeService}' -w)"`,
+    // Every account the loop may switch to on a limit; the start one first.
+    ...accountExportLines(accounts),
     `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
     ...telemetry,
     // Further secrets a repo declares: read the same way, one line each.
@@ -463,7 +468,7 @@ function start(config: HarnessConfig, profile?: string, reviewOnly = false): voi
       session,
       "-c",
       process.cwd(),
-      loopCommand(config, claudeService, profile, reviewOnly),
+      loopCommand(config, claudeService, claudeAccountOrder(config, profile), profile, reviewOnly),
     ],
     { inherit: true },
   );

@@ -10,10 +10,11 @@ the agent (Claude Code, subscription auth) runs in a Docker container over a
 bind-mounted git worktree, works through GitHub issues labelled
 `ready-for-agent` one per iteration, commits to a batch branch
 `backlog/YYYY-MM-DD` (continued across days while its PR is open),
-pushes, opens or updates one PR per batch and never merges. The supervisor survives Claude usage limits (a run that fails
-with a limit message waits for the reset and resumes on the same branch); a
-monthly spend limit, which resets only with the billing period, stops the
-loop instead.
+pushes, opens or updates one PR per batch and never merges. The loop never
+runs on extra usage and never stops on a Claude limit: a call that bills as
+extra usage or hits a limit is aborted, its account is set aside until the
+reset, and the loop goes on on the next account; only when every account is
+out does it wait, for the earliest reset (see Claude accounts and limits).
 
 ## Set up a repo
 
@@ -55,8 +56,8 @@ loop instead.
 
    Claude token: `claude setup-token` under the account the loop should bill.
    One entry per account you want to be able to run on, named in
-   `keychain.claudeTokens`; `sandcastle-loop start <profile>` picks between
-   them. The token carries the account on its own -- the loop never reads a
+   `keychain.claudeTokens`; `sandcastle-loop start <profile>` picks the one
+   the loop starts on, the others are where it goes on a limit. The token carries the account on its own -- the loop never reads a
    `CLAUDE_CONFIG_DIR` profile directory, so which profile minted the token is
    the only thing that decides what it bills.
    GitHub: a fine-grained PAT with the repo selected under *Only select
@@ -95,7 +96,7 @@ loop instead.
 | `sandbox` | `docker` | `docker`: isolated container over the worktree. `host`: the agent runs directly on the loop machine — see Host mode |
 | `image` | `sandcastle:<project>` | Docker image (`sandbox: docker`) |
 | `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token used when `start` gets no profile |
-| `keychain.claudeTokens` | `{}` | Profile -> Keychain service, selected by `start <profile>`. An unknown profile is refused, never defaulted |
+| `keychain.claudeTokens` | `{}` | Profile -> Keychain service. `start <profile>` picks the account the loop starts on, the rest are the accounts it switches to on a limit, in this order. An unknown profile is refused, never defaulted |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
 | `keychain.notifySecrets` | `{}` | Secrets of the `notify` command, `ENV_NAME` -> Keychain service (`{ "NTFY_TOPIC": "sandcastle.ntfy.topic" }`). Read like the tokens, handed to the notify command's environment only, never the agent's; `check` lists the names. `SANDCASTLE_*` and the two token names are refused |
@@ -103,6 +104,7 @@ loop instead.
 | `branchPrefix` | `backlog` | Batch branch `<prefix>/YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
+| `switchAccountAt` | `95` | Percent of a subscription window (5-hour, 7-day) at which an account gets no new agent call: the loop moves to the next account before the window runs out mid-call. Integer 1-100 |
 | `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (limit waits and backoffs count). The loop stops with a `stopped` notification before a run or a wait that would end past the deadline. `SANDCASTLE_MAX_HOURS` overrides |
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
 | `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
@@ -119,7 +121,7 @@ loop instead.
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `harnessUpdates` | `"latest"` | `"latest"`: `start` and `check` install the newest harness release when it is newer than the running one, without changing the repo's files. `"pin"`: the loop runs exactly the version pinned in `.sandcastle/package.json` (to hold a repo still or roll back) |
-| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the start profile's account: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
+| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the account the loop is on: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 | `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
@@ -284,7 +286,7 @@ price; `check` prints which price is in use.
 
 ### Review phase
 
-The loop runs in two phases, both on the profile `start` was given: the
+The loop runs in two phases, both on the account the loop is on: the
 implementation on `model` (Opus 5.5 by default), then the review as its own
 session with none of the implementation's context. A config without a
 `review` key reviews on Fable 5.1, falling back to Opus on a usage limit,
@@ -302,18 +304,20 @@ A `review` block of its own replaces this default as a whole (`model` is
 then required; `fallbackModel` applies only when the block names it).
 `"review": false` turns the review phase off and the loop implements only.
 
-Profiles exist to split limits between accounts, so a loop stays on the
-account it was started with: `start tempo` implements and reviews on the
-Tempo token. `when` decides when the review runs: `run` (default) after a
+Implementation, review and fix rounds share one account at a time: `start
+tempo` implements and reviews on the Tempo token until it is out, then all
+three move on together (see Claude accounts and limits). `when` decides when the review runs: `run` (default) after a
 run's implementation phase ends, `issue` after every finished issue. A
 `review.profile` left over from 0.6 is refused by name, not ignored.
 
 `fallbackModel` covers a model with its own usage limit: when the review on
-`model` fails on a usage limit (session, usage, rate or monthly spend limit,
-429, overloaded), the same review runs once more on
-`fallbackModel`, same account, and the log and `review-started` notification
-say so. Any other failure ends the review as before. Without it a limit ends
-the review.
+`model` fails with a limit message (session, usage, rate or monthly spend
+limit, 429, overloaded), the same review runs once more on `fallbackModel`,
+same account, and the log and `review-started` notification say so. A limit
+the stream reports (extra usage, a rejected status) is the account's and
+skips the fallback; so does one the fallback hits: the account is set aside
+and the review runs again on the next account, or after the wait. Any other
+failure ends the review as before.
 
 The reviewer works from `prompt/review.md` (a repo can replace it with
 `review.prompt`) with the same project section the implementation phase gets.
@@ -429,7 +433,8 @@ its usage line), `issue-blocked` (an issue two iterations left open, now
 labelled), `run-finished`, `review-started`, `review-finished`,
 `review-failed`, `fix-started`, `fix-finished`, `fix-failed`, `needs-human`
 (a PR whose review findings outlived the fix rounds, now labelled),
-`complete`, `run-failed`, `limit-wait`, `stopped` (any
+`complete`, `run-failed`, `account-switch` (the loop moved to the next
+Claude account, with the reason), `limit-wait` (every account is out), `stopped` (any
 terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C), and
 `batch-summary` (last, once per loop end, after `complete` or `stopped`, and
 after a `--review-only` start). The
@@ -505,10 +510,42 @@ ssh -t <host> 'cd <repo> && ./.sandcastle/bootstrap.sh start <profile> --review-
 `./.sandcastle/node_modules/.bin/sandcastle-loop <command>` stays equivalent
 once the harness is installed.
 
-`start <profile>` runs on that profile's Claude token (a key of
-`keychain.claudeTokens`); without one it uses `keychain.claudeToken`, as
-before. The profile is a Keychain lookup only -- one loop per project either
-way, so switching accounts means `stop` and `start <other>`.
+`start <profile>` starts on that profile's Claude token (a key of
+`keychain.claudeTokens`); without one it starts on `keychain.claudeToken`.
+The launcher reads every other `claudeTokens` entry too, for the switch on a
+limit. A profile is a Keychain lookup only; one loop per project either way.
+
+### Claude accounts and limits
+
+The loop never runs on extra usage. Claude Code reports, at every API call,
+how full the account's subscription windows are and whether the call bills
+as extra usage; the supervisor reads that report from the agent's stream:
+
+- A call that bills as extra usage, or whose account is out (`rejected`), is
+  aborted at once. A run that fails with a limit message (usage, session,
+  rate or monthly spend limit) counts the same.
+- The account is set aside until its window resets (the reset the stream or
+  the message names, plus five minutes; 30 minutes when neither names one; a
+  reset more than six hours away is looked at again after six hours).
+- Before every agent call (implementation, review, fix round), an account
+  with a window at `switchAccountAt` percent or more is set aside the same
+  way, so the next call does not run it out.
+- The next call runs on the first usable account in order: the start
+  account, then the other `keychain.claudeTokens` entries in config order.
+  The start account comes back as soon as its window resets.
+  `account-switch` says so. A run cut short by a limit ends and the next run
+  goes on on the new account; a review or fix round runs again there.
+- With every account out, the loop waits for the earliest reset
+  (`limit-wait`) and goes on on that account. `maxHours` still applies: a
+  wait past the deadline stops the loop instead.
+- An account whose token Claude rejects is dropped for the rest of the loop
+  when another one is left; with none left the loop stops.
+- Seven waits in a row without an agent call finishing stop the loop: that
+  is a failure the limit detection takes for a limit, not a limit.
+
+Extra usage switched off for the organization (claude.ai admin settings) is
+the second line: Claude Code then answers a full window with a limit
+instead of a bill. `sandcastle-loop check` prints the account order.
 
 `start` first brings the clone to origin (working tree on `mainBranch`,
 clean, fast-forwarded), then reinstalls the harness when the pulled
