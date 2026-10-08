@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
+import { isAuthError, isLimitError, parseResetWaitMs, waitUntilMs } from "./limit.mts";
 
 test("recognizes the limit wordings", () => {
   for (const text of [
@@ -79,4 +79,11 @@ test("auth patterns do not match limits or ordinary failures", () => {
   ]) {
     assert.equal(isAuthError(text), false, text);
   }
+});
+
+test("a reset is retried a few minutes after it, six hours from now at most", () => {
+  const now = Date.parse("2026-10-08T03:00:00Z");
+  assert.equal(waitUntilMs(now + 3_600_000, now), now + 3_600_000 + 5 * 60_000);
+  assert.equal(waitUntilMs(now - 60_000, now), now + 5 * 60_000);
+  assert.equal(waitUntilMs(now + 3 * 86_400_000, now), now + 6 * 3_600_000);
 });

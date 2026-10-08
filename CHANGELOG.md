@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- The loop never runs on extra usage and never stops on a Claude limit. The
+  supervisor reads Claude Code's `rate_limit_event` from the agent stream: a
+  call that bills as extra usage or whose account is out is aborted, the
+  account is set aside until its window resets, and the loop goes on on the
+  next account (`account-switch`), waiting for the earliest reset only when
+  every account is out (`limit-wait`). Implementation, review and fix rounds
+  all follow the current account. A monthly spend limit no longer stops the
+  loop: it sets the account aside like any limit, until the reset the
+  message names. New optional config `switchAccountAt` (percent per
+  window, default `{ "fiveHour": 85, "sevenDay": 95 }`, a number sets both):
+  an account with a window that full gets no new call. The launcher
+  reads every `keychain.claudeTokens` entry (start profile first, then the
+  rest in config order); an entry whose token comes back empty is skipped
+  with a log line. A rejected token drops that account when another one is
+  left. The seven-waits-in-a-row stop stays, counted between finished agent
+  calls instead of commits. `check` prints the account order.
+
 - Batch branch `backlog/YYYY-MM-DD` instead of `ralph/backlog-YYYY-MM-DD`.
   The batch branch is now `<branchPrefix>/YYYY-MM-DD` and `branchPrefix`
   defaults to `backlog`; a start resumes only an open PR whose head has that

@@ -60,6 +60,15 @@ export interface HarnessConfig {
    * waiting for another run. `SANDCASTLE_MAX_HOURS` overrides; unset: no cap.
    */
   maxHours?: number;
+  /**
+   * Subscription window utilization, in percent, at which the loop stops
+   * starting agent calls on an account and switches to the next one (or
+   * waits for the reset). The loop never runs on extra usage; this keeps it
+   * off the account before the window runs out mid-call. The 5-hour window
+   * resets within hours, so it gets the wider margin; a 7-day window parked
+   * early would keep the account off for days.
+   */
+  switchAccountAt: SwitchAccountAt;
   /** Agent idle timeout; long for repos whose first build is quiet for minutes. */
   idleTimeoutSeconds: number;
   /**
@@ -190,6 +199,12 @@ export const REVIEW_ONLY_ENV = "SANDCASTLE_REVIEW_ONLY";
 /** Claude Code config dir for `sandbox: host`: the agent must not see the machine's own profile. */
 export const CLAUDE_HOME_PATH = ".sandcastle/claude-home";
 
+/** Percent per subscription window; every window not named five_hour counts as a 7-day one. */
+export interface SwitchAccountAt {
+  fiveHour: number;
+  sevenDay: number;
+}
+
 export class ConfigError extends Error {}
 
 const DEFAULTS = {
@@ -198,6 +213,7 @@ const DEFAULTS = {
   branchPrefix: "backlog",
   maxIterations: 10,
   maxRuns: 24,
+  switchAccountAt: { fiveHour: 85, sevenDay: 95 } as SwitchAccountAt,
   idleTimeoutSeconds: 1800,
   autoCompactWindow: 25,
   sandboxSetup: [] as string[],
@@ -249,6 +265,7 @@ export const KNOWN_KEYS = {
     "maxIterations",
     "maxRuns",
     "maxHours",
+    "switchAccountAt",
     "idleTimeoutSeconds",
     "autoCompactWindow",
     "sandboxSetup",
@@ -328,6 +345,32 @@ function percentage(value: unknown, key: string, fallback: number): number {
     throw new ConfigError(`${key} must be an integer percentage between 1 and 99`);
   }
   return value;
+}
+
+function switchPercentage(value: unknown, key: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 100) {
+    throw new ConfigError(`${key} must be an integer percentage between 1 and 100`);
+  }
+  return value;
+}
+
+/** A number sets both windows; an object sets either or both. */
+function switchAccountAt(value: unknown, fallback: SwitchAccountAt): SwitchAccountAt {
+  if (value === undefined) return fallback;
+  if (typeof value === "number") {
+    const both = switchPercentage(value, "switchAccountAt", fallback.fiveHour);
+    return { fiveHour: both, sevenDay: both };
+  }
+  if (!isRecord(value))
+    throw new ConfigError("switchAccountAt must be a percentage or { fiveHour, sevenDay }");
+  for (const key of Object.keys(value))
+    if (key !== "fiveHour" && key !== "sevenDay")
+      throw new ConfigError(`switchAccountAt has unknown key '${key}' (fiveHour, sevenDay)`);
+  return {
+    fiveHour: switchPercentage(value.fiveHour, "switchAccountAt.fiveHour", fallback.fiveHour),
+    sevenDay: switchPercentage(value.sevenDay, "switchAccountAt.sevenDay", fallback.sevenDay),
+  };
 }
 
 function claudeTokens(value: unknown): Record<string, string> {
@@ -643,6 +686,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     maxIterations: positiveInt(raw.maxIterations, "maxIterations", DEFAULTS.maxIterations),
     maxRuns: positiveInt(raw.maxRuns, "maxRuns", DEFAULTS.maxRuns),
     maxHours: positiveNumber(raw.maxHours, "maxHours"),
+    switchAccountAt: switchAccountAt(raw.switchAccountAt, DEFAULTS.switchAccountAt),
     idleTimeoutSeconds: positiveInt(
       raw.idleTimeoutSeconds,
       "idleTimeoutSeconds",
@@ -762,4 +806,24 @@ export function resolveClaudeTokenService(config: HarnessConfig, profile?: strin
     throw new ConfigError(`Unknown profile '${profile}'. Configured: ${known.sort().join(", ")}.`);
   }
   return service;
+}
+
+/**
+ * The Claude accounts a loop may run on, in the order it tries them: the
+ * start profile's token first, then every other profile in config order. A
+ * service listed twice is one account. Without claudeTokens it is the start
+ * token alone, and a limit means waiting for its reset.
+ */
+export function claudeAccountOrder(
+  config: HarnessConfig,
+  profile?: string,
+  startService: string = resolveClaudeTokenService(config, profile),
+): { name: string; service: string }[] {
+  const start = { name: profile ?? "default", service: startService };
+  const order = [start];
+  for (const [name, service] of Object.entries(config.keychain.claudeTokens)) {
+    if (order.some((account) => account.service === service)) continue;
+    order.push({ name, service });
+  }
+  return order;
 }

@@ -26,7 +26,7 @@ test("check says what is on and where it comes from, one line per concern", () =
   );
   assert.match(
     lines[1],
-    /^Review phase: on, .* on the start profile \(tempo\), after every run; blocking and major findings get up to 2 fix rounds/,
+    /^Review phase: on, .* on the account the loop is on \(start: tempo\), after every run; blocking and major findings get up to 2 fix rounds/,
   );
   assert.match(lines[2], /by honzapav \(trustedAuthors\)/);
   assert.equal(lines[3], "Telemetry: off (no 'telemetry' in the config).");
@@ -35,7 +35,33 @@ test("check says what is on and where it comes from, one line per concern", () =
   assert.equal(lines[6], "Notify: off (no 'notify' in the config).");
   assert.equal(lines[7], "Webhook: off (no 'webhook' in the config).");
   assert.match(lines[8], /^Time cap: maxHours=8/);
+  assert.match(
+    lines[9],
+    /^Claude accounts: tempo\. Never on extra usage: .* at 85% of the 5-hour or 95% of a 7-day window.*waits for its reset/,
+  );
   assert.ok(lines.some((line) => line.startsWith("Cost estimate: ")));
+});
+
+test("check lists the accounts the loop switches to, the start one first", () => {
+  const lines = checkLines(
+    normalizeConfig({
+      project: "demo",
+      keychain: {
+        githubToken: "g",
+        claudeTokens: { osobni: "s.osobni", tempo: "s.tempo", dup: "s.tempo" },
+      },
+      switchAccountAt: 90,
+    }),
+    ctx,
+  );
+  assert.ok(
+    lines.some(
+      (line) =>
+        line.startsWith("Claude accounts: tempo > osobni.") &&
+        line.includes("at 90% of the 5-hour or 90% of a 7-day window") &&
+        line.includes("switches to osobni"),
+    ),
+  );
 });
 
 test("check names what is off", () => {

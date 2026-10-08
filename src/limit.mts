@@ -1,6 +1,7 @@
-// Classifies the error of a failed run. A usage/rate limit is waited out
-// (parseResetWaitMs computes how long; the caller falls back to 30 minutes
-// when no reset time can be parsed). An authentication failure is terminal:
+// Classifies the error of a failed run. A usage/rate limit, a monthly spend
+// limit included, sets the account aside until its reset (parseResetWaitMs
+// computes how long; the caller falls back to 30 minutes when no reset time
+// can be parsed). An authentication failure is terminal:
 // no amount of waiting turns a bad or expired token into a good one, so the
 // supervisor stops at once instead of walking the failure backoff.
 
@@ -20,14 +21,6 @@ const LIMIT_PATTERNS = [
 
 export function isLimitError(text: string): boolean {
   return LIMIT_PATTERNS.some((re) => re.test(text));
-}
-
-/**
- * A monthly spend limit: a limit, but one that resets with the billing
- * period, so the worker loop stops instead of waiting it out.
- */
-export function isSpendLimitError(text: string): boolean {
-  return /spend(?:ing)? limit/i.test(text);
 }
 
 const AUTH_PATTERNS = [
@@ -50,6 +43,15 @@ export function isAuthError(text: string): boolean {
 
 const MAX_WAIT_MS = 6 * 3_600_000;
 const BUFFER_MS = 5 * 60_000;
+
+/**
+ * When to try again after a reset at `resetAt` (epoch ms): a few minutes
+ * past it, and never more than six hours from now, so a reset days away is
+ * looked at again rather than slept through.
+ */
+export function waitUntilMs(resetAt: number, now: number = Date.now()): number {
+  return now + Math.min(Math.max(resetAt - now, 0) + BUFFER_MS, MAX_WAIT_MS);
+}
 
 export function parseResetWaitMs(text: string, now: Date = new Date()): number | null {
   // Format "usage limit reached|<unix timestamp>"

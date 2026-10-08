@@ -7,6 +7,7 @@ import {
   applyEnvOverrides,
   batchBranch,
   ConfigError,
+  claudeAccountOrder,
   normalizeConfig,
   requestedHarnessUpdates,
   resolveClaudeTokenService,
@@ -406,4 +407,41 @@ test("a config this version cannot load still says whether to follow releases", 
   assert.equal(requestedHarnessUpdates(root), "latest");
   write({ project: "demo", fieldFromANewerHarness: true, harnessUpdates: "pin" });
   assert.equal(requestedHarnessUpdates(root), "pin");
+});
+
+test("switchAccountAt defaults to 85 for the 5-hour and 95 for a 7-day window", () => {
+  const at = (value: unknown) =>
+    normalizeConfig({ ...minimal, switchAccountAt: value }).switchAccountAt;
+  assert.deepEqual(normalizeConfig(minimal).switchAccountAt, { fiveHour: 85, sevenDay: 95 });
+  assert.deepEqual(at(100), { fiveHour: 100, sevenDay: 100 }, "a number sets both");
+  assert.deepEqual(at({ fiveHour: 80 }), { fiveHour: 80, sevenDay: 95 });
+  assert.deepEqual(at({ sevenDay: 98 }), { fiveHour: 85, sevenDay: 98 });
+  for (const value of [0, 101, 90.5, "90"])
+    assert.throws(() => at(value), /switchAccountAt must be|percentage between 1 and 100/);
+  assert.throws(
+    () => at({ fiveHour: 0 }),
+    /switchAccountAt\.fiveHour must be an integer percentage/,
+  );
+  assert.throws(() => at({ fiveHours: 80 }), /unknown key 'fiveHours'/);
+});
+
+test("the accounts are the start profile first, then the others in config order", () => {
+  const config = normalizeConfig({
+    ...minimal,
+    keychain: {
+      ...minimal.keychain,
+      claudeTokens: { osobni: "s.osobni", tempo: "s.tempo", copy: "s.tempo" },
+    },
+  });
+  assert.deepEqual(claudeAccountOrder(config, "tempo"), [
+    { name: "tempo", service: "s.tempo" },
+    { name: "osobni", service: "s.osobni" },
+  ]);
+  assert.deepEqual(
+    claudeAccountOrder(config).map((account) => account.name),
+    ["default", "osobni", "tempo"],
+  );
+  assert.deepEqual(claudeAccountOrder(normalizeConfig(minimal)), [
+    { name: "default", service: "sandcastle.claude-code.oauth-token" },
+  ]);
 });
