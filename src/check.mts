@@ -80,7 +80,7 @@ function accountsLine(config: HarnessConfig, ctx: CheckContext): string {
     order.length > 1
       ? `switches to ${order.slice(1).join(", then ")} and waits for the earliest reset only when every account is out`
       : "waits for its reset (add keychain.claudeTokens for accounts to switch to)";
-  return `Claude accounts: ${order.join(" > ")}. Never on extra usage: a call that bills as extra usage or hits a limit is aborted, an account at ${config.switchAccountAt}% of a window gets no new call; the loop ${then}.`;
+  return `Claude accounts: ${order.join(" > ")}. Never on extra usage: a call that bills as extra usage or hits a limit is aborted, an account at ${config.switchAccountAt.fiveHour}% of the 5-hour or ${config.switchAccountAt.sevenDay}% of a 7-day window gets no new call; the loop ${then}.`;
 }
 
 function costLine(config: HarnessConfig): string {

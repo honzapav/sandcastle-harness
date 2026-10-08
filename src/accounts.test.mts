@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  type Account,
   ACCOUNTS_ENV,
+  type Account,
   AccountPool,
   accountExportLines,
   accountsFromEnv,
@@ -12,6 +12,7 @@ import {
   nearLimit,
   parseRateLimitEvent,
   resetOf,
+  switchPercentFor,
 } from "./accounts.mts";
 
 const NOW = Date.parse("2026-10-08T03:00:00Z");
@@ -93,9 +94,22 @@ test("a window at the threshold is near the limit while its reset is ahead", () 
       { name: "seven_day", utilization: 0.95, resetsAt: S + 3600 },
     ],
   };
-  assert.equal(nearLimit(info, 95, NOW)?.window.name, "seven_day");
-  assert.equal(nearLimit(info, 96, NOW), undefined);
-  assert.equal(nearLimit(info, 95, NOW + 2 * 3600_000), undefined, "the window has reset");
+  const at = (fiveHour: number, sevenDay: number) => ({ fiveHour, sevenDay });
+  assert.equal(nearLimit(info, at(85, 95), NOW)?.window.name, "seven_day");
+  assert.equal(nearLimit(info, at(85, 96), NOW), undefined);
+  assert.equal(
+    nearLimit(info, at(50, 96), NOW)?.window.name,
+    "five_hour",
+    "each window has its own",
+  );
+  assert.equal(nearLimit(info, at(85, 95), NOW + 2 * 3600_000), undefined, "the window has reset");
+});
+
+test("five_hour has its own threshold, every other window counts as a 7-day one", () => {
+  const at = { fiveHour: 85, sevenDay: 95 };
+  assert.equal(switchPercentFor({ name: "five_hour", utilization: 0 }, at), 85);
+  assert.equal(switchPercentFor({ name: "seven_day", utilization: 0 }, at), 95);
+  assert.equal(switchPercentFor({ name: "seven_day_opus", utilization: 0 }, at), 95);
 });
 
 test("the pool takes the first usable account, back to the start one once it resets", () => {

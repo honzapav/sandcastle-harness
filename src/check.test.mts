@@ -37,7 +37,7 @@ test("check says what is on and where it comes from, one line per concern", () =
   assert.match(lines[8], /^Time cap: maxHours=8/);
   assert.match(
     lines[9],
-    /^Claude accounts: tempo\. Never on extra usage: .* at 95% of a window.*waits for its reset/,
+    /^Claude accounts: tempo\. Never on extra usage: .* at 85% of the 5-hour or 95% of a 7-day window.*waits for its reset/,
   );
   assert.ok(lines.some((line) => line.startsWith("Cost estimate: ")));
 });
@@ -58,7 +58,7 @@ test("check lists the accounts the loop switches to, the start one first", () =>
     lines.some(
       (line) =>
         line.startsWith("Claude accounts: tempo > osobni.") &&
-        line.includes("at 90% of a window") &&
+        line.includes("at 90% of the 5-hour or 90% of a 7-day window") &&
         line.includes("switches to osobni"),
     ),
   );

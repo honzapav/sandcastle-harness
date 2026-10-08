@@ -13,6 +13,7 @@ import {
   LimitGuard,
   nearLimit,
   resetOf,
+  switchPercentFor,
 } from "./accounts.mts";
 import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
@@ -586,7 +587,7 @@ export async function runSupervisor(
     );
   const pool = new AccountPool(fromEnv.accounts, now);
   log(
-    `Claude accounts: ${pool.accounts.map((account) => account.name).join(" > ")} (never on extra usage; switch at ${config.switchAccountAt}% of a window).`,
+    `Claude accounts: ${pool.accounts.map((account) => account.name).join(" > ")} (never on extra usage; switch at ${config.switchAccountAt.fiveHour}% of the 5-hour, ${config.switchAccountAt.sevenDay}% of a 7-day window).`,
   );
   if (config.telemetry && !otlpHeader) {
     log(
@@ -788,7 +789,7 @@ export async function runSupervisor(
         : undefined;
     if (near)
       setAside(current, {
-        reason: `${near.window.name} window at ${Math.round(near.window.utilization * 100)}% (switchAccountAt ${config.switchAccountAt}%)`,
+        reason: `${near.window.name} window at ${Math.round(near.window.utilization * 100)}% (switchAccountAt ${switchPercentFor(near.window, config.switchAccountAt)}%)`,
         until: near.until,
       });
     for (;;) {

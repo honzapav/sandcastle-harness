@@ -409,14 +409,20 @@ test("a config this version cannot load still says whether to follow releases", 
   assert.equal(requestedHarnessUpdates(root), "pin");
 });
 
-test("switchAccountAt defaults to 95 and is a percentage up to 100", () => {
-  assert.equal(normalizeConfig(minimal).switchAccountAt, 95);
-  assert.equal(normalizeConfig({ ...minimal, switchAccountAt: 100 }).switchAccountAt, 100);
+test("switchAccountAt defaults to 85 for the 5-hour and 95 for a 7-day window", () => {
+  const at = (value: unknown) =>
+    normalizeConfig({ ...minimal, switchAccountAt: value }).switchAccountAt;
+  assert.deepEqual(normalizeConfig(minimal).switchAccountAt, { fiveHour: 85, sevenDay: 95 });
+  assert.deepEqual(at(100), { fiveHour: 100, sevenDay: 100 }, "a number sets both");
+  assert.deepEqual(at({ fiveHour: 80 }), { fiveHour: 80, sevenDay: 95 });
+  assert.deepEqual(at({ sevenDay: 98 }), { fiveHour: 85, sevenDay: 98 });
   for (const value of [0, 101, 90.5, "90"])
-    assert.throws(
-      () => normalizeConfig({ ...minimal, switchAccountAt: value }),
-      /switchAccountAt must be an integer percentage between 1 and 100/,
-    );
+    assert.throws(() => at(value), /switchAccountAt must be|percentage between 1 and 100/);
+  assert.throws(
+    () => at({ fiveHour: 0 }),
+    /switchAccountAt\.fiveHour must be an integer percentage/,
+  );
+  assert.throws(() => at({ fiveHours: 80 }), /unknown key 'fiveHours'/);
 });
 
 test("the accounts are the start profile first, then the others in config order", () => {

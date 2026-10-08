@@ -10,8 +10,9 @@
   every account is out (`limit-wait`). Implementation, review and fix rounds
   all follow the current account. A monthly spend limit no longer stops the
   loop: it sets the account aside like any limit, until the reset the
-  message names. New optional config `switchAccountAt` (percent, default
-  95): an account with a window that full gets no new call. The launcher
+  message names. New optional config `switchAccountAt` (percent per
+  window, default `{ "fiveHour": 85, "sevenDay": 95 }`, a number sets both):
+  an account with a window that full gets no new call. The launcher
   reads every `keychain.claudeTokens` entry (start profile first, then the
   rest in config order); an entry whose token comes back empty is skipped
   with a log line. A rejected token drops that account when another one is

@@ -104,7 +104,7 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `branchPrefix` | `backlog` | Batch branch `<prefix>/YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
-| `switchAccountAt` | `95` | Percent of a subscription window (5-hour, 7-day) at which an account gets no new agent call: the loop moves to the next account before the window runs out mid-call. Integer 1-100 |
+| `switchAccountAt` | `{ "fiveHour": 85, "sevenDay": 95 }` | Percent of a subscription window at which an account gets no new agent call: the loop moves to the next account before the window runs out mid-call. The 5-hour window resets within hours and gets the wider margin; a 7-day one parked early keeps the account off for days. A number sets both. Integers 1-100 |
 | `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (limit waits and backoffs count). The loop stops with a `stopped` notification before a run or a wait that would end past the deadline. `SANDCASTLE_MAX_HOURS` overrides |
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
 | `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
@@ -528,7 +528,7 @@ as extra usage; the supervisor reads that report from the agent's stream:
   the message names, plus five minutes; 30 minutes when neither names one; a
   reset more than six hours away is looked at again after six hours).
 - Before every agent call (implementation, review, fix round), an account
-  with a window at `switchAccountAt` percent or more is set aside the same
+  with a window at its `switchAccountAt` percent or more (5-hour 85, 7-day 95) is set aside the same
   way, so the next call does not run it out.
 - The next call runs on the first usable account in order: the start
   account, then the other `keychain.claudeTokens` entries in config order.

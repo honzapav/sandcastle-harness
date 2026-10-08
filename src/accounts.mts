@@ -1,3 +1,4 @@
+import type { SwitchAccountAt } from "./config.mts";
 import { waitUntilMs } from "./limit.mts";
 
 // The Claude accounts a loop runs on. The loop never runs on extra usage:
@@ -155,13 +156,18 @@ export function resetOf(info: RateLimitInfo, now: number): number | undefined {
 }
 
 /** The window at or over `percent` utilization, with its reset still ahead. */
+/** The threshold of a window: five_hour has its own, every other window is a 7-day one. */
+export function switchPercentFor(window: RateLimitWindow, at: SwitchAccountAt): number {
+  return window.name === "five_hour" ? at.fiveHour : at.sevenDay;
+}
+
 export function nearLimit(
   info: RateLimitInfo,
-  percent: number,
+  at: SwitchAccountAt,
   now: number,
 ): { window: RateLimitWindow; until: number } | undefined {
   for (const window of info.windows) {
-    if (window.utilization * 100 < percent) continue;
+    if (window.utilization * 100 < switchPercentFor(window, at)) continue;
     if (window.resetsAt === undefined || window.resetsAt * 1000 <= now) continue;
     return { window, until: waitUntilMs(window.resetsAt * 1000, now) };
   }
