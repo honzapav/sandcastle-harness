@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.0
 
 - The prompt tells the agent that the repo's instructions file (`CLAUDE.md` or
   the configured `instructionsFile`) is not documentation and is edited only
