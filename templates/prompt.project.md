@@ -13,7 +13,7 @@ The gate prints summary lines and failures only and writes its full log to `.san
 
 ## Documentation
 
-`CLAUDE.md`, `docs/`, and the public docs site `sites/docs/` for any behaviour, tool or API change. Change them in the same commits as the behaviour.
+`docs/` and the public docs site `sites/docs/` for any behaviour, tool or API change. Change them in the same commits as the behaviour.
 
 ## Repo rules
 

@@ -118,6 +118,7 @@ function placeholderValues(
   return {
     BATCH_PR_NOTE: batchPrNote(note),
     TRUSTED_JQ: trustedJqDef(trusted),
+    INSTRUCTIONS_FILE: config.instructionsFile,
     INSTRUCTIONS_NOTE: instructionsNote(config.instructionsFile),
     LABEL_READY: config.labels.ready,
     LABEL_TRACKING: config.labels.tracking,
