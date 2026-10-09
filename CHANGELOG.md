@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The prompt tells the agent that the repo's instructions file (`CLAUDE.md` or
+  the configured `instructionsFile`) is not documentation and is edited only
+  when the issue asks for it. `templates/prompt.project.md` no longer lists
+  `CLAUDE.md` under Documentation. New prompt placeholder
+  `{{INSTRUCTIONS_FILE}}`.
+
 ## 0.17.0
 
 - The loop never runs on extra usage and never stops on a Claude limit. The

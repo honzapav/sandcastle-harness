@@ -90,12 +90,17 @@ test("a repo written for another instruction file is told to read it once", () =
   });
   const prompt = assemblePrompt(agents, repoWithProjectSection("x"), TRUSTED);
   assert.match(prompt, /Read `AGENTS\.md` once, at the start of the iteration/);
+  assert.match(
+    prompt,
+    /The instructions file \(`AGENTS\.md`\) is not documentation: never edit it unless the issue asks for it\./,
+  );
   assert.doesNotMatch(prompt, /CLAUDE\.md/);
 });
 
 test("a repo without promptVars gets none of the optional sentences", () => {
   const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
   assert.match(prompt, /`CLAUDE\.md` is already in your context; do not read it again/);
+  assert.match(prompt, /The instructions file \(`CLAUDE\.md`\) is not documentation/);
   assert.doesNotMatch(prompt, /Every behaviour change works in each of these runtimes/);
   assert.doesNotMatch(prompt, /Before a migration or a schema change read/);
   assert.doesNotMatch(prompt, /summary lines belong in the PR body/);
