@@ -17,7 +17,7 @@ function input(gh: GhRead, overrides: Partial<SummaryInput> = {}): SummaryInput 
     since: new Date("2026-09-26T08:00:00.123Z"),
     labels,
     trusted: ["honzapav", "sandcastle-bot"],
-    handedToHuman: new Map(),
+    handedToMerge: new Map(),
     openFixRounds: new Map(),
     ...overrides,
   };
@@ -95,7 +95,7 @@ test("waiting: needs-human with the harness's reason from a trusted comment, fai
         "pr checks": "[]",
       }),
       {
-        handedToHuman: new Map([[31, "Blocking or major review findings left after 2 fix rounds"]]),
+        handedToMerge: new Map([[31, "Blocking or major review findings left after 2 fix rounds"]]),
         openFixRounds: new Map([
           [30, "fix round 2/2 not confirmed by a review"],
           [31, "fix round 1/2 not confirmed by a review"],
@@ -118,6 +118,31 @@ test("waiting: needs-human with the harness's reason from a trusted comment, fai
       number: 33,
       title: "docs: labelled by hand",
       reasons: ["needs-human: Fix round 1 failed with review findings open"],
+    },
+  ]);
+});
+
+test("a PR left to the merge pass is listed with the reason, without the needs-human label", () => {
+  const summary = collectBatchSummary(
+    input(
+      fakeGh({
+        "pr list --state open": JSON.stringify([
+          { number: 40, title: "fix(c): side branch", headRefName: "fix-c", labels: [] },
+        ]),
+        "pr checks": "[]",
+      }),
+      {
+        handedToMerge: new Map([[40, "Blocking or major review findings left after 2 fix rounds"]]),
+      },
+    ),
+  );
+  assert.deepEqual(summary.waiting, [
+    {
+      number: 40,
+      title: "fix(c): side branch",
+      reasons: [
+        "left to the merge pass: Blocking or major review findings left after 2 fix rounds",
+      ],
     },
   ]);
 });

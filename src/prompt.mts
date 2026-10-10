@@ -246,7 +246,7 @@ function findingsRoute(config: HarnessConfig): { FINDINGS_ROUTE: string; REVIEW_
   }
   return {
     FINDINGS_ROUTE: [
-      `- **No issues for findings.** Blocking and major findings and failed checks go back to the implementing agent: the harness starts a fix iteration on the PR's own branch with your review as its brief, then reviews again, ${rounds} fix round${rounds === 1 ? "" : "s"} at most. After the last one a PR with findings left gets the label \`${config.labels.needsHuman}\` and waits for a human. Write every blocking and major finding so it can be fixed from the review alone.`,
+      `- **No issues for findings.** Blocking and major findings and failed checks go back to the implementing agent: the harness starts a fix iteration on the PR's own branch with your review as its brief, then reviews again, ${rounds} fix round${rounds === 1 ? "" : "s"} at most. After the last one a PR with findings left is marked ready for review and left to the merge pass, which reviews it again before a human merges it. Write every blocking and major finding so it can be fixed from the review alone.`,
       "- **Minor findings stay in the review**, as comments. They do not start a fix round.",
       "- **A PR fixed since its last review** carries a comment from the fix iteration, one line per finding (`fixed in <sha>` or `not fixed: <why>`). Check every line: a finding that is still there stays in this review at its severity; an answer that shows the finding was wrong closes it.",
     ].join("\n"),

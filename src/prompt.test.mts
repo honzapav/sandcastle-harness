@@ -182,7 +182,8 @@ test("decisions left to a human follow one shared format in the core and the fix
     fix,
     /`not fixed: needs a human decision`, followed by the decision written as "Decisions" below asks/,
   );
-  assert.match(fix, /after the last round gets `needs-human`/);
+  assert.match(fix, /after the last round goes to the merge pass and then to a human/);
+  assert.doesNotMatch(fix, /needs-human/);
 });
 
 test("the review prompt is the packaged one plus this repo's project section", () => {
@@ -211,7 +212,8 @@ test("with fix rounds the reviewer signals blocking and major findings instead o
   const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"), TRUSTED);
   assert.match(prompt, /No issues for findings/);
   assert.match(prompt, /2 fix rounds at most/);
-  assert.match(prompt, /gets the label `needs-human`/);
+  assert.match(prompt, /findings left is marked ready for review and left to the merge pass/);
+  assert.doesNotMatch(prompt, /needs-human/);
   assert.match(prompt, /Minor findings stay in the review/);
   assert.match(prompt, /<fix-prs>9 12<\/fix-prs>\n<promise>FIX_NEEDED<\/promise>/);
   assert.ok(prompt.includes(REVIEW_DONE_SIGNAL));
@@ -247,7 +249,7 @@ test("fixTargetsIn reads the PRs of the last fix-prs line", () => {
   assert.deepEqual(fixTargetsIn("<promise>FIX_NEEDED</promise>"), []);
 });
 
-test("the fix prompt names the PRs, the round and the label that ends the rounds", () => {
+test("the fix prompt names the PRs, the round and the hand-off that ends the rounds", () => {
   const withReview = normalizeConfig({
     project: "demo",
     keychain: { githubToken: "g" },
@@ -262,7 +264,8 @@ test("the fix prompt names the PRs, the round and the label that ends the rounds
   );
   assert.match(prompt, /!`for pr in 9 12; do echo "PR #\$pr"; gh pr checks/);
   assert.match(prompt, /fix round 1 of 2/);
-  assert.match(prompt, /gets the label `needs-human`/);
+  assert.match(prompt, /findings left is marked ready for review and left to the merge pass/);
+  assert.doesNotMatch(prompt, /needs-human/);
   assert.match(prompt, /never push to `develop`/);
   assert.match(prompt, /`RALPH: fix\(review\): <summary>`/);
   assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);

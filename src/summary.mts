@@ -1,9 +1,9 @@
 // Batch summary: one notify message at the end of a loop, readable on the
 // phone, so nobody has to poll the loop state. What merged into main while
-// the loop ran, and what waits for a human and on what: PRs labelled
-// needs-human (with the reason the harness gave), failed checks, fix rounds
-// whose outcome no review confirmed, and the loop's own PRs that only wait
-// for the merge. Every gh failure degrades to "unknown" in the message; the
+// the loop ran, and what waits and on what: PRs labelled needs-human (with
+// the reason the harness gave), PRs the fix rounds left to the merge pass,
+// failed checks, fix rounds whose outcome no review confirmed, and the loop's
+// own PRs that only wait for the merge. Every gh failure degrades to "unknown" in the message; the
 // summary never throws.
 
 /** Runs gh on the host and returns its stdout, also when gh exits non-zero; undefined when there is none. */
@@ -18,8 +18,8 @@ export interface SummaryInput {
   labels: { agent: string; needsHuman: string };
   /** Lowercased logins whose PR comments may carry the needs-human reason. */
   trusted: string[];
-  /** PR number -> reason, for PRs the harness labelled needs-human in this process. */
-  handedToHuman: ReadonlyMap<number, string>;
+  /** PR number -> reason, for PRs the harness left to the merge pass in this process. */
+  handedToMerge: ReadonlyMap<number, string>;
   /** PR number -> description of a fix round no review has confirmed yet. */
   openFixRounds: ReadonlyMap<number, string>;
 }
@@ -56,8 +56,9 @@ function searchTime(date: Date): string {
 
 /**
  * The reason in the harness's own needs-human comment (`<reason>; labelled
- * \`needs-human\`, ...`), newest first, from trusted authors only: the text
- * ends up on a phone, and anyone can comment on a public repo's PR.
+ * \`needs-human\`, ...`, written by earlier harness versions), newest first,
+ * from trusted authors only: the text ends up on a phone, and anyone can
+ * comment on a public repo's PR.
  */
 function needsHumanReason(
   gh: GhRead,
@@ -171,16 +172,15 @@ function waitingReasons(input: SummaryInput, pr: OpenPr): string[] {
     : [];
   const needsHuman = names.includes(labels.needsHuman);
   const fixRound = input.openFixRounds.get(pr.number);
+  const handed = input.handedToMerge.get(pr.number);
   // Only the loop's PRs: its label, its branch, or a fix round it ran.
   const own = names.includes(labels.agent) || pr.headRefName === input.branch;
-  if (!needsHuman && !own && fixRound === undefined) return [];
+  if (!needsHuman && !own && fixRound === undefined && handed === undefined) return [];
   const reasons: string[] = [];
   if (needsHuman) {
-    const why =
-      input.handedToHuman.get(pr.number) ??
-      needsHumanReason(gh, pr.number, labels.needsHuman, input.trusted);
+    const why = handed ?? needsHumanReason(gh, pr.number, labels.needsHuman, input.trusted);
     reasons.push(why ? `${labels.needsHuman}: ${why}` : labels.needsHuman);
-  }
+  } else if (handed !== undefined) reasons.push(`left to the merge pass: ${handed}`);
   const failed = failedChecks(gh, pr.number, pr.headRefOid);
   if (failed === undefined) reasons.push("checks: unknown");
   else if (failed.length > 0) reasons.push(`failed checks: ${failed.join(", ")}`);

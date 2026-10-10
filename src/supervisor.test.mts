@@ -1365,7 +1365,7 @@ test("blocking or major findings start a fix round on the same branch, then a ne
     assert.ok(existsSync(join(root, ".sandcastle/logs/prompts", `${r.prompt}.md`)));
 });
 
-test("findings left after the last fix round label the PR needs-human with the open findings", async () => {
+test("findings left after the last fix round hand the PR to the merge pass, ready and unlabelled", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
@@ -1390,38 +1390,48 @@ test("findings left after the last fix round label the PR needs-human with the o
   );
   // Two fix rounds, a review after each, and no third.
   assert.deepEqual(phases, ["implement", "review", "fix", "review", "fix", "review"]);
+  // No label: the merge pass treats needs-human as a human's stop.
+  assert.ok(!ghCalls.some((c) => c.includes("--add-label") || c[0] === "label"));
   assert.deepEqual(
-    ghCalls.filter((c) => c[1] === "edit"),
+    ghCalls.filter((c) => c[1] === "ready"),
     [
-      ["pr", "edit", "9", "--add-label", "needs-human"],
-      ["pr", "edit", "12", "--add-label", "needs-human"],
+      ["pr", "ready", "9"],
+      ["pr", "ready", "12"],
     ],
   );
   const comment = ghCalls.find((c) => c[1] === "comment" && c[2] === "9");
   assert.ok(comment);
-  assert.match(comment[4], /after 2 fix rounds; labelled `needs-human`/);
+  assert.match(
+    comment[4],
+    /after 2 fix rounds; left to the merge pass, the loop leaves this PR alone\./,
+  );
   assert.match(comment[4], /> blocking: src\/a\.ts:3 still wrong\n> minor: naming/);
+  assert.doesNotMatch(comment[4], /needs-human/);
+  // The PR is marked ready before the comment says it is handed over.
+  const at = (c: string[]) => ghCalls.indexOf(c);
   assert.ok(
-    eventLines(events).some(
-      (l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 labelled needs-human"),
+    at(ghCalls.find((c) => c.join(" ") === "pr ready 9") ?? []) < at(comment),
+    "ready before comment",
+  );
+  const lines = eventLines(events);
+  assert.ok(
+    lines.some(
+      (l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 left to the merge pass."),
     ),
   );
 });
 
-test("a repo without the needs-human label gets it created", async () => {
+test("a PR that cannot be marked ready still gets the hand-off comment", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events, undefined, 1);
   const ghCalls: string[][] = [];
-  let labelExists = false;
   await assert.rejects(
     runSupervisor(config, root, {
       ...baseDeps,
       gh: (args) => {
         ghCalls.push(args);
-        if (args[0] === "label") labelExists = true;
-        if (args[1] === "edit" && !labelExists)
-          throw new Error("could not add label: 'needs-human' not found");
+        if (args[1] === "ready") throw new Error("HTTP 502");
       },
       runAgent: async (options) => {
         const phase = phaseOf(options);
@@ -1434,9 +1444,7 @@ test("a repo without the needs-human label gets it created", async () => {
   assert.deepEqual(
     ghCalls.map((c) => c.slice(0, 3)),
     [
-      ["pr", "edit", "9"],
-      ["label", "create", "needs-human"],
-      ["pr", "edit", "9"],
+      ["pr", "ready", "9"],
       ["pr", "comment", "9"],
     ],
   );
@@ -1447,7 +1455,7 @@ test("a repo without the needs-human label gets it created", async () => {
   );
 });
 
-test("a failed fix round hands the PR to a human instead of reviewing again", async () => {
+test("a failed fix round hands the PR to the merge pass instead of reviewing again", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
@@ -1473,7 +1481,13 @@ test("a failed fix round hands the PR to a human instead of reviewing again", as
   assert.ok(
     lines.some((l) => l.startsWith("needs-human|Fix round 1 failed with review findings open")),
   );
-  assert.ok(ghCalls.some((c) => c.join(" ") === "pr edit 9 --add-label needs-human"));
+  assert.ok(ghCalls.some((c) => c.join(" ") === "pr ready 9"));
+  assert.ok(!ghCalls.some((c) => c.includes("--add-label")));
+  const comment = ghCalls.find((c) => c[1] === "comment" && c[2] === "9");
+  assert.match(
+    comment?.[4] ?? "",
+    /^Fix round 1 failed with review findings open; left to the merge pass/,
+  );
 });
 
 test("the loop ends with one batch summary: what merged, what waits and on what", async () => {

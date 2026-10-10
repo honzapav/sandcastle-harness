@@ -112,7 +112,7 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true`. They run with the same throwaway Docker config as the image build (no credential helper) |
 | `hostPreStartTimeoutSeconds` | `600` | Each `hostPreStart` command is killed after this long together with everything it started, and `start` stops with the last 30 lines of its output |
-| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by the harness to a PR whose review findings outlived the last fix round; created when missing) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `trustedAuthors` | repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset: the repo owner, resolved with `gh` at start (an organisation owner writes no comments, so an org repo sets this). Other authors' text is left out and counted — see Prompt |
@@ -371,9 +371,13 @@ pushed to that head), runs the gate, commits `fix(review): ...`, and answers
 each finding in a PR comment (`fixed in <sha>` or `not fixed: <why>`) that
 the next review checks. Then the PRs are reviewed again. After
 `review.fixRounds` rounds (default and maximum `2`) a PR with findings left,
-or one whose fix round failed, gets `labels.needsHuman` (`needs-human`,
-created when the repo lacks it) and a comment quoting its last review, and the
-loop leaves it alone. `fix-started`, `fix-finished`, `fix-failed` and
+or one whose fix round failed, is handed to the merge pass: the harness marks
+it ready for review (`gh pr ready`, a no-op on a PR that is ready) and posts a
+comment with the reason, `left to the merge pass`, and its last review quoted,
+and the loop leaves it alone. The merge pass (the AI queue runner that merges
+ready PRs) reviews it again and runs its own fix rounds before it goes to a
+human. The harness adds no label: `labels.needsHuman` stops the merge pass,
+and only a human adds it. `fix-started`, `fix-finished`, `fix-failed` and
 `needs-human` notify each step; usage lines say `phase=fix`.
 `"fixRounds": 0` restores the single review: each blocking finding becomes
 an issue labelled `labels.ready`, starting with `Regression of #<PR>` or
@@ -433,7 +437,9 @@ lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
 its usage line), `issue-blocked` (an issue two iterations left open, now
 labelled), `run-finished`, `review-started`, `review-finished`,
 `review-failed`, `fix-started`, `fix-finished`, `fix-failed`, `needs-human`
-(a PR whose review findings outlived the fix rounds, now labelled),
+(a PR whose review findings outlived the fix rounds, now left to the merge
+pass; the event keeps its name so notify commands and the webhook receiver
+that switch on it keep working),
 `complete`, `run-failed`, `account-switch` (the loop moved to the next
 Claude account, with the reason), `limit-wait` (every account is out), `stopped` (any
 terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C), and
@@ -453,14 +459,16 @@ Merged (1):
 - #81 fix(review): context = the batch's closed issues only
 Waiting for you (2):
 - #82 feat(harness): 0.14.0 ...: failed checks: CI
-- #84 fix(logs): ...: needs-human: Blocking or major review findings left after 2 fix rounds
+- #84 fix(logs): ...: left to the merge pass: Blocking or major review findings left after 2 fix rounds
 ```
 
 `Merged` lists the PRs merged into `mainBranch` since the loop started.
 `Waiting for you` lists the loop's open PRs (label `labels.agent`, the batch
 branch, or a fix round it ran) and every open PR labelled `labels.needsHuman`,
-each with what it waits on: the needs-human reason (from the harness's own
-comment, by a trusted author), failed checks, a fix round no review
+each with what it waits on: `left to the merge pass` with the reason, for a
+PR the fix rounds of this loop did not clear, the needs-human reason (from a
+trusted author's comment in the format earlier harness versions wrote),
+failed checks, a fix round no review
 confirmed (the review after it failed), or, for the loop's own PR with
 nothing else open, `awaiting merge`. Checks come from `gh pr checks`; a
 fine-grained PAT cannot read those (GitHub has no Checks permission for
@@ -777,7 +785,7 @@ repo: the gate command, test locations, what counts as documentation, repo
 rules (UI language, security boundaries, what only a human can verify).
 `prompt/decisions.md` is the one place that says how a decision left to a
 human is written (the PR body's `Needs from the reviewer`, an issue comment
-when the agent is blocked, a `not fixed` finding that ends in `needs-human`):
+when the agent is blocked, a `not fixed` finding the fix rounds leave to the merge pass):
 what and why now, options A, B, C with pros, cons and consequences, the
 reversibility of each, a recommendation, first- to third-order consequences
 instead of implementation detail for technical decisions, several decisions
@@ -904,7 +912,7 @@ Nothing prunes `.sandcastle/logs/`; a transcript is a few MB at most. Writing
 the record never stops the loop: a failed write logs one line in `loop.log`.
 
 Outcomes stay on GitHub and are joined by `issue` and `prs`, and by the
-`branch` of the loop's `loop-start` (merged or not, `Regression of #<PR>`, `Scope cut of #<PR>`, `needs-human`,
+`branch` of the loop's `loop-start` (merged or not, `Regression of #<PR>`, `Scope cut of #<PR>`, `needs-human` set by a human,
 `agent-blocked`). Examples:
 
 ```bash

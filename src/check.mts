@@ -35,7 +35,7 @@ function reviewLine(config: HarnessConfig, profile: string | undefined): string 
   if (!review) return 'Review phase: off ("review": false in the config).';
   const findings =
     review.fixRounds > 0
-      ? `blocking and major findings get up to ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"} on ${config.model}, then the PR is labelled ${config.labels.needsHuman}.`
+      ? `blocking and major findings get up to ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"} on ${config.model}, then the PR is left to the merge pass.`
       : "blocking findings become issues (fixRounds 0).";
   return `Review phase: on, ${review.model} on the account the loop is on (start: ${profile ?? "default"}), after every ${review.when}; ${findings}`;
 }
