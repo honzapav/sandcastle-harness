@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- `hostPreStart` commands run with the same throwaway Docker config as the
+  image build, without Docker Desktop's credential helper. Under a runner
+  (launchd, node as the responsible process) the helper waits on a macOS
+  "access data from other apps" dialog that nobody answers, so a
+  `supabase start` that had to pull a new image hung forever. The throwaway
+  config now links the user's CLI plugins.
+- New config `hostPreStartTimeoutSeconds` (default `600`). Each
+  `hostPreStart` command runs in its own process group; past the timeout, or
+  when the launcher itself is stopped, the whole group is killed and `start`
+  stops with the tail of the command's output.
+
 ## 0.18.0
 
 - The prompt tells the agent that the repo's instructions file (`CLAUDE.md` or

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { captureCommand, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseClaudeCodeVersion, parseImageCreated, tailLines } from "./host.mts";
+import { captureCommand, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, hostPreStartTimeout, imageBuildReason, parseClaudeCodeVersion, parseImageCreated, tailLines } from "./host.mts";
 
 test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
   assert.deepEqual(
@@ -32,9 +33,17 @@ test("an explicit DOCKER_HOST wins over the context, and no context sets none", 
 });
 
 test("the anonymous docker config has no credential helper", () => {
-  const dir = createAnonymousDockerConfig();
+  const dir = createAnonymousDockerConfig(mkdtempSync(join(tmpdir(), "user-docker-")));
   // No credsStore/credHelpers key: docker then never asks the Keychain.
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), { auths: {} });
+  assert.equal(existsSync(join(dir, "cli-plugins")), false);
+});
+
+test("the anonymous docker config links the user's CLI plugins", () => {
+  const user = mkdtempSync(join(tmpdir(), "user-docker-"));
+  mkdirSync(join(user, "cli-plugins"));
+  const dir = createAnonymousDockerConfig(user);
+  assert.equal(readlinkSync(join(dir, "cli-plugins")), join(user, "cli-plugins"));
 });
 
 test("tailLines keeps the last lines and drops the trailing blank ones", () => {
@@ -55,20 +64,62 @@ test("a killed hostPreStart command says so, and silence says where the output w
   assert.match(message, /no output/);
 });
 
-test("captureCommand keeps the tail of an output far beyond spawnSync's 1 MiB pipe limit", () => {
+test("captureCommand keeps the tail of an output far beyond spawnSync's 1 MiB pipe limit", async () => {
   // 2 MiB of noise, then a marker line, then exit 3: the command must not
   // be killed by ENOBUFS and the marker must be in what is kept.
-  const result = captureCommand("yes 0123456789 | head -c 2097152; echo; echo 'boom at the end' >&2; exit 3");
+  const result = await captureCommand(
+    "yes 0123456789 | head -c 2097152; echo; echo 'boom at the end' >&2; exit 3",
+  );
   assert.equal(result.error, undefined);
   assert.equal(result.status, 3);
   assert.ok(result.output.length <= 64 * 1024);
   assert.match(result.output, /boom at the end\n$/);
 });
 
-test("captureCommand reports a clean exit and an empty output", () => {
-  const result = captureCommand("true");
+test("captureCommand reports a clean exit and an empty output", async () => {
+  const result = await captureCommand("true");
   assert.equal(result.status, 0);
+  assert.equal(result.timedOut, false);
   assert.equal(result.output, "");
+});
+
+test("captureCommand runs the command with the given environment", async () => {
+  const result = await captureCommand('printf %s "$DOCKER_CONFIG"', {
+    env: { ...process.env, DOCKER_CONFIG: "/tmp/anon" },
+  });
+  assert.equal(result.output, "/tmp/anon");
+});
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test("a timed-out command is killed together with everything it started", async () => {
+  // The grandchild ignores SIGTERM, like a process stuck in a syscall that
+  // only SIGKILL ends; its pid is printed before the wait.
+  const result = await captureCommand("sh -c 'trap \"\" TERM; echo $$; sleep 30' & wait", {
+    timeoutMs: 300,
+    killGraceMs: 200,
+  });
+  assert.equal(result.timedOut, true);
+  const pid = Number(result.output.trim());
+  assert.ok(pid > 0);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(alive(pid), false);
+});
+
+test("a timed-out hostPreStart command names the timeout and the tail of its output", () => {
+  const message = hostPreStartTimeout("npx supabase start", 600, "Pulling postgres...\n");
+  assert.match(
+    message,
+    /did not finish in 600 s and was killed with everything it started: npx supabase start/,
+  );
+  assert.match(message, /\| Pulling postgres/);
 });
 
 const at = (iso: string) => new Date(iso);

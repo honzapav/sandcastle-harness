@@ -27,6 +27,7 @@ import {
   dockerBuildArgs,
   dockerBuildEnv,
   hostPreStartFailure,
+  hostPreStartTimeout,
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
@@ -378,11 +379,18 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
 
 // Output is captured (to a file, so its size cannot kill the command) rather
 // than inherited so a failure can be shown even when the command itself is
-// quiet; on success nothing is printed.
-function runHostPreStart(config: HarnessConfig): void {
+// quiet; on success nothing is printed. The commands get the same throwaway
+// docker config as the image build (see dockerBuildEnv) and a timeout, so a
+// pull that waits on something nobody answers ends as a start error.
+async function runHostPreStart(config: HarnessConfig): Promise<void> {
+  if (config.hostPreStart.length === 0) return;
+  const env = dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost());
+  const timeoutSeconds = config.hostPreStartTimeoutSeconds;
   for (const command of config.hostPreStart) {
     console.log(`hostPreStart: ${command}`);
-    const result = captureCommand(command);
+    const result = await captureCommand(command, { env, timeoutMs: timeoutSeconds * 1000 });
+    if (result.timedOut)
+      throw new StartError(hostPreStartTimeout(command, timeoutSeconds, result.output));
     if (result.error)
       throw new StartError(
         `hostPreStart command could not start: ${command} (${result.error.message})`,
@@ -450,12 +458,12 @@ function preflight(config: HarnessConfig, profile?: string): string {
   return claudeService;
 }
 
-function start(config: HarnessConfig, profile?: string, reviewOnly = false): void {
+async function start(config: HarnessConfig, profile?: string, reviewOnly = false): Promise<void> {
   const claudeService = preflight(config, profile);
   if (sessionAlive(config)) {
     throw new StartError(`Session ${socket(config)} is already running: sandcastle-loop watch`);
   }
-  runHostPreStart(config);
+  await runHostPreStart(config);
   mkdirSync(".sandcastle/logs", { recursive: true });
 
   const session = socket(config);

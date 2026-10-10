@@ -82,6 +82,8 @@ export interface HarnessConfig {
   sandboxEnv: Record<string, string>;
   /** Host commands the launcher runs before the tmux session starts (e.g. a scratch DB). */
   hostPreStart: string[];
+  /** Each hostPreStart command is killed, with everything it started, after this long. */
+  hostPreStartTimeoutSeconds: number;
   /** GitHub labels the prompt queries. */
   labels: {
     ready: string;
@@ -219,6 +221,7 @@ const DEFAULTS = {
   sandboxSetup: [] as string[],
   sandboxEnv: {} as Record<string, string>,
   hostPreStart: [] as string[],
+  hostPreStartTimeoutSeconds: 600,
   labels: {
     ready: "ready-for-agent",
     tracking: "ralph-tracking",
@@ -271,6 +274,7 @@ export const KNOWN_KEYS = {
     "sandboxSetup",
     "sandboxEnv",
     "hostPreStart",
+    "hostPreStartTimeoutSeconds",
     "labels",
     "pricing",
     "commitPrefix",
@@ -700,6 +704,11 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),
     sandboxEnv: sandboxEnvRaw as Record<string, string>,
     hostPreStart: stringList(raw.hostPreStart, "hostPreStart"),
+    hostPreStartTimeoutSeconds: positiveInt(
+      raw.hostPreStartTimeoutSeconds,
+      "hostPreStartTimeoutSeconds",
+      DEFAULTS.hostPreStartTimeoutSeconds,
+    ),
     labels,
     pricing: pricing(raw.pricing),
     commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
