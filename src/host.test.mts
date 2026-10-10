@@ -3,17 +3,52 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync } from "
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { captureCommand, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, hostPreStartTimeout, imageBuildReason, parseClaudeCodeVersion, parseImageCreated, tailLines } from "./host.mts";
+import {
+  captureCommand,
+  createAnonymousDockerConfig,
+  dockerBuildArgs,
+  dockerBuildEnv,
+  hostPreStartFailure,
+  hostPreStartTimeout,
+  imageBuildReason,
+  parseClaudeCodeVersion,
+  parseImageCreated,
+  tailLines,
+} from "./host.mts";
 
 test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
   assert.deepEqual(
-    dockerBuildArgs({ image: "sandcastle:portuni", dockerfile: ".sandcastle/Dockerfile", context: ".sandcastle", uid: 501, gid: 20 }),
-    ["build", "-t", "sandcastle:portuni", "--build-arg", "AGENT_UID=501", "--build-arg", "AGENT_GID=20", "-f", resolve(".sandcastle/Dockerfile"), resolve(".sandcastle")],
+    dockerBuildArgs({
+      image: "sandcastle:portuni",
+      dockerfile: ".sandcastle/Dockerfile",
+      context: ".sandcastle",
+      uid: 501,
+      gid: 20,
+    }),
+    [
+      "build",
+      "-t",
+      "sandcastle:portuni",
+      "--build-arg",
+      "AGENT_UID=501",
+      "--build-arg",
+      "AGENT_GID=20",
+      "-f",
+      resolve(".sandcastle/Dockerfile"),
+      resolve(".sandcastle"),
+    ],
   );
 });
 
 test("docker build args omit the uid/gid flags where the platform has none", () => {
-  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: "." }), ["build", "-t", "img", "-f", resolve("D"), resolve(".")]);
+  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: "." }), [
+    "build",
+    "-t",
+    "img",
+    "-f",
+    resolve("D"),
+    resolve("."),
+  ]);
 });
 
 test("the build environment points DOCKER_CONFIG at the given directory and keeps the rest", () => {
@@ -23,12 +58,19 @@ test("the build environment points DOCKER_CONFIG at the given directory and keep
 });
 
 test("the build environment carries the active context's daemon as DOCKER_HOST", () => {
-  const env = dockerBuildEnv({ PATH: "/usr/bin" }, "/tmp/anon", "unix:///Users/me/.docker/run/docker.sock");
+  const env = dockerBuildEnv(
+    { PATH: "/usr/bin" },
+    "/tmp/anon",
+    "unix:///Users/me/.docker/run/docker.sock",
+  );
   assert.equal(env.DOCKER_HOST, "unix:///Users/me/.docker/run/docker.sock");
 });
 
 test("an explicit DOCKER_HOST wins over the context, and no context sets none", () => {
-  assert.equal(dockerBuildEnv({ DOCKER_HOST: "tcp://build:2375" }, "/tmp/anon", "unix:///x.sock").DOCKER_HOST, "tcp://build:2375");
+  assert.equal(
+    dockerBuildEnv({ DOCKER_HOST: "tcp://build:2375" }, "/tmp/anon", "unix:///x.sock").DOCKER_HOST,
+    "tcp://build:2375",
+  );
   assert.equal("DOCKER_HOST" in dockerBuildEnv({}, "/tmp/anon", undefined), false);
 });
 
@@ -53,7 +95,12 @@ test("tailLines keeps the last lines and drops the trailing blank ones", () => {
 });
 
 test("a failed hostPreStart command reports the exit code and the tail of its output", () => {
-  const message = hostPreStartFailure("supabase start", 1, "starting...\nfailed to connect to docker\n", 10);
+  const message = hostPreStartFailure(
+    "supabase start",
+    1,
+    "starting...\nfailed to connect to docker\n",
+    10,
+  );
   assert.match(message, /hostPreStart command failed \(exit 1\): supabase start/);
   assert.match(message, /\| failed to connect to docker/);
 });
@@ -125,34 +172,82 @@ test("a timed-out hostPreStart command names the timeout and the tail of its out
 const at = (iso: string) => new Date(iso);
 
 test("a missing image is built", () => {
-  assert.equal(imageBuildReason({ imageCreated: null, dockerfileModified: at("2026-09-01T10:00:00Z") }), "missing");
+  assert.equal(
+    imageBuildReason({ imageCreated: null, dockerfileModified: at("2026-09-01T10:00:00Z") }),
+    "missing",
+  );
 });
 
 test("a Dockerfile newer than the image triggers a rebuild", () => {
-  assert.equal(imageBuildReason({ imageCreated: at("2026-09-01T10:00:00Z"), dockerfileModified: at("2026-09-02T08:00:00Z") }), "dockerfile-newer");
+  assert.equal(
+    imageBuildReason({
+      imageCreated: at("2026-09-01T10:00:00Z"),
+      dockerfileModified: at("2026-09-02T08:00:00Z"),
+    }),
+    "dockerfile-newer",
+  );
 });
 
 test("an image newer than the Dockerfile, or as old, is kept", () => {
-  assert.equal(imageBuildReason({ imageCreated: at("2026-09-02T10:00:00Z"), dockerfileModified: at("2026-09-01T08:00:00Z") }), null);
-  assert.equal(imageBuildReason({ imageCreated: at("2026-09-02T10:00:00Z"), dockerfileModified: at("2026-09-02T10:00:00Z") }), null);
+  assert.equal(
+    imageBuildReason({
+      imageCreated: at("2026-09-02T10:00:00Z"),
+      dockerfileModified: at("2026-09-01T08:00:00Z"),
+    }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({
+      imageCreated: at("2026-09-02T10:00:00Z"),
+      dockerfileModified: at("2026-09-02T10:00:00Z"),
+    }),
+    null,
+  );
 });
 
 test("parses docker's creation timestamp with nanoseconds", () => {
-  assert.equal(parseImageCreated("2026-09-03T18:39:12.123456789Z\n")?.toISOString(), "2026-09-03T18:39:12.123Z");
-  assert.equal(parseImageCreated("2026-09-03T18:39:12Z")?.toISOString(), "2026-09-03T18:39:12.000Z");
+  assert.equal(
+    parseImageCreated("2026-09-03T18:39:12.123456789Z\n")?.toISOString(),
+    "2026-09-03T18:39:12.123Z",
+  );
+  assert.equal(
+    parseImageCreated("2026-09-03T18:39:12Z")?.toISOString(),
+    "2026-09-03T18:39:12.000Z",
+  );
   assert.equal(parseImageCreated(""), null);
   assert.equal(parseImageCreated("Error: No such image"), null);
 });
 
 test("an image with an older Claude Code than the latest is rebuilt; equal, newer or unknown versions are not", () => {
   const at = (iso: string) => new Date(iso);
-  const base = { imageCreated: at("2026-09-02T10:00:00Z"), dockerfileModified: at("2026-09-01T08:00:00Z") };
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: "2.1.281" }), "claude-code-outdated");
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.99", latestClaudeCode: "2.1.100" }), "claude-code-outdated");
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.281", latestClaudeCode: "2.1.281" }), null);
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.2.0", latestClaudeCode: "2.1.281" }), null);
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: null, latestClaudeCode: "2.1.281" }), null);
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: null }), null);
+  const base = {
+    imageCreated: at("2026-09-02T10:00:00Z"),
+    dockerfileModified: at("2026-09-01T08:00:00Z"),
+  };
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: "2.1.281" }),
+    "claude-code-outdated",
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.99", latestClaudeCode: "2.1.100" }),
+    "claude-code-outdated",
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.281", latestClaudeCode: "2.1.281" }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.2.0", latestClaudeCode: "2.1.281" }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: null, latestClaudeCode: "2.1.281" }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: null }),
+    null,
+  );
 });
 
 test("Claude Code versions parse from claude --version and npm view output", () => {
@@ -162,5 +257,8 @@ test("Claude Code versions parse from claude --version and npm view output", () 
 });
 
 test("a rebuild for an outdated Claude Code skips the layer cache", () => {
-  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: ".", noCache: true }), ["build", "-t", "img", "--no-cache", "-f", resolve("D"), resolve(".")]);
+  assert.deepEqual(
+    dockerBuildArgs({ image: "img", dockerfile: "D", context: ".", noCache: true }),
+    ["build", "-t", "img", "--no-cache", "-f", resolve("D"), resolve(".")],
+  );
 });

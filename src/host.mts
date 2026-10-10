@@ -1,5 +1,15 @@
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -26,7 +36,14 @@ export interface DockerBuildOptions {
 }
 
 /** `docker <args>` for building the sandbox image, same shape as sandcastle's build-image. */
-export function dockerBuildArgs({ image, dockerfile, context, uid, gid, noCache }: DockerBuildOptions): string[] {
+export function dockerBuildArgs({
+  image,
+  dockerfile,
+  context,
+  uid,
+  gid,
+  noCache,
+}: DockerBuildOptions): string[] {
   const buildArgs: string[] = noCache ? ["--no-cache"] : [];
   if (uid !== undefined) buildArgs.push("--build-arg", `AGENT_UID=${uid}`);
   if (gid !== undefined) buildArgs.push("--build-arg", `AGENT_GID=${gid}`);
@@ -44,7 +61,11 @@ export function dockerBuildArgs({ image, dockerfile, context, uid, gid, noCache 
  * helper blocks until someone clicks the dialog, which on a headless machine
  * is never.
  */
-export function dockerBuildEnv(env: NodeJS.ProcessEnv, configDir: string, host?: string): NodeJS.ProcessEnv {
+export function dockerBuildEnv(
+  env: NodeJS.ProcessEnv,
+  configDir: string,
+  host?: string,
+): NodeJS.ProcessEnv {
   // The throwaway config also drops the selected Docker context (Docker
   // Desktop's `desktop-linux` on a Mac without the /var/run/docker.sock
   // symlink, or a remote context), so the daemon endpoint of the active
@@ -56,7 +77,11 @@ export function dockerBuildEnv(env: NodeJS.ProcessEnv, configDir: string, host?:
 
 /** Daemon endpoint of the active Docker context, or undefined when docker cannot say. */
 export function currentDockerHost(): string | undefined {
-  const result = spawnSync("docker", ["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'], { encoding: "utf8" });
+  const result = spawnSync(
+    "docker",
+    ["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'],
+    { encoding: "utf8" },
+  );
   const host = result.status === 0 ? (result.stdout ?? "").trim() : "";
   return host === "" ? undefined : host;
 }
@@ -101,7 +126,11 @@ export type ImageBuildReason = "missing" | "dockerfile-newer" | "claude-code-out
 export function imageBuildReason(state: ImageState): ImageBuildReason {
   if (state.imageCreated === null) return "missing";
   if (state.dockerfileModified.getTime() > state.imageCreated.getTime()) return "dockerfile-newer";
-  if (state.imageClaudeCode && state.latestClaudeCode && compareVersions(state.imageClaudeCode, state.latestClaudeCode) < 0) {
+  if (
+    state.imageClaudeCode &&
+    state.latestClaudeCode &&
+    compareVersions(state.imageClaudeCode, state.latestClaudeCode) < 0
+  ) {
     return "claude-code-outdated";
   }
   return null;
@@ -276,9 +305,19 @@ export function hostPreStartTimeout(
  * What the operator sees when a hostPreStart command fails. The command's
  * output is captured, so without this the cause would be invisible.
  */
-export function hostPreStartFailure(command: string, status: number | null, output: string, maxLines: number = OUTPUT_TAIL_LINES): string {
+export function hostPreStartFailure(
+  command: string,
+  status: number | null,
+  output: string,
+  maxLines: number = OUTPUT_TAIL_LINES,
+): string {
   const head = `hostPreStart command failed (${status === null ? "killed by a signal" : `exit ${status}`}): ${command}`;
   const lines = tailLines(output, maxLines);
-  if (lines.length === 0) return `${head}\n  (no output; remove any >/dev/null from the command to see why)`;
-  return [head, `  last ${lines.length} line(s) of output:`, ...lines.map((line) => `  | ${line}`)].join("\n");
+  if (lines.length === 0)
+    return `${head}\n  (no output; remove any >/dev/null from the command to see why)`;
+  return [
+    head,
+    `  last ${lines.length} line(s) of output:`,
+    ...lines.map((line) => `  | ${line}`),
+  ].join("\n");
 }
