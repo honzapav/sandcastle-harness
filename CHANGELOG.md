@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.21.1
 
 - The egress proxy no longer exits when a client hangs up on a refused
   CONNECT. One such client (the Supabase CLI's telemetry does it) took the
