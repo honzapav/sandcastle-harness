@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.21.0
 
 - A PR whose blocking or major review findings outlive the last fix round,
   or whose fix round failed, is handed to the merge pass instead of labelled
