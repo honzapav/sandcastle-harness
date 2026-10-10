@@ -87,7 +87,7 @@ export function currentDockerHost(): string | undefined {
 }
 
 /** The docker config directory the user's own docker would read. */
-export function userDockerConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+function userDockerConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   return env.DOCKER_CONFIG || join(homedir(), ".docker");
 }
 
@@ -181,7 +181,7 @@ export interface CaptureOptions {
 /** Bytes of a captured command's output kept for the failure message. */
 export const TAIL_BYTES = 64 * 1024;
 /** Time a timed-out command's process group gets between SIGTERM and SIGKILL. */
-export const KILL_GRACE_MS = 5000;
+const KILL_GRACE_MS = 5000;
 
 function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
   if (pid === undefined) return;
@@ -283,6 +283,23 @@ export function tailLines(output: string, maxLines: number = OUTPUT_TAIL_LINES):
   return lines.slice(-maxLines);
 }
 
+// A message head followed by the tail of the command's output, or by a hint
+// when the command printed nothing.
+function withOutputTail(
+  head: string,
+  output: string,
+  silentHint: string,
+  maxLines: number,
+): string {
+  const lines = tailLines(output, maxLines);
+  if (lines.length === 0) return `${head}\n  (no output; ${silentHint})`;
+  return [
+    head,
+    `  last ${lines.length} line(s) of output:`,
+    ...lines.map((line) => `  | ${line}`),
+  ].join("\n");
+}
+
 /** What the operator sees when a hostPreStart command runs past its timeout. */
 export function hostPreStartTimeout(
   command: string,
@@ -291,14 +308,12 @@ export function hostPreStartTimeout(
   maxLines: number = OUTPUT_TAIL_LINES,
 ): string {
   const head = `hostPreStart command did not finish in ${timeoutSeconds} s and was killed with everything it started: ${command}`;
-  const lines = tailLines(output, maxLines);
-  if (lines.length === 0)
-    return `${head}\n  (no output; remove any >/dev/null from the command to see where it stopped)`;
-  return [
+  return withOutputTail(
     head,
-    `  last ${lines.length} line(s) of output:`,
-    ...lines.map((line) => `  | ${line}`),
-  ].join("\n");
+    output,
+    "remove any >/dev/null from the command to see where it stopped",
+    maxLines,
+  );
 }
 
 /**
@@ -312,12 +327,10 @@ export function hostPreStartFailure(
   maxLines: number = OUTPUT_TAIL_LINES,
 ): string {
   const head = `hostPreStart command failed (${status === null ? "killed by a signal" : `exit ${status}`}): ${command}`;
-  const lines = tailLines(output, maxLines);
-  if (lines.length === 0)
-    return `${head}\n  (no output; remove any >/dev/null from the command to see why)`;
-  return [
+  return withOutputTail(
     head,
-    `  last ${lines.length} line(s) of output:`,
-    ...lines.map((line) => `  | ${line}`),
-  ].join("\n");
+    output,
+    "remove any >/dev/null from the command to see why",
+    maxLines,
+  );
 }
