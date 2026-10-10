@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.0
 
 - The agent never loads an MCP server, in Docker and in host mode. Every
   phase runs Claude Code with `--strict-mcp-config` and no `--mcp-config`,
