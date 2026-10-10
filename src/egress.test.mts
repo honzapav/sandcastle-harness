@@ -83,6 +83,31 @@ test("the proxy tunnels to an allowed host and refuses and logs any other", asyn
   }
 });
 
+test("a client that hangs up on a refused CONNECT leaves the proxy up", async () => {
+  const upstream = net.createServer((socket) => socket.end());
+  const upstreamPort = await listen(upstream);
+  const proxy = createEgressProxy({ allow: ["localhost"], log: () => {} });
+  const proxyPort = await listen(proxy);
+  try {
+    for (let i = 0; i < 3; i++) {
+      const socket = net.connect(proxyPort, "127.0.0.1");
+      socket.on("error", () => {});
+      await once(socket, "connect");
+      socket.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+      await new Promise((done) => setImmediate(done));
+      socket.resetAndDestroy();
+      await once(socket, "close");
+    }
+    assert.equal(
+      await connectThrough(proxyPort, `localhost:${upstreamPort}`),
+      "HTTP/1.1 200 Connection Established",
+    );
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
 test("the proxy forwards plain HTTP to an allowed host and refuses any other", async () => {
   const upstream = http.createServer((_req, res) => res.end("hello"));
   const upstreamPort = await listen(upstream);
