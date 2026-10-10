@@ -334,3 +334,35 @@ export function hostPreStartFailure(
     maxLines,
   );
 }
+
+export interface HostPreStartOptions {
+  env?: NodeJS.ProcessEnv;
+  timeoutSeconds: number;
+  /** Test seam; the launcher uses the defaults. */
+  killGraceMs?: number;
+  log?: (line: string) => void;
+}
+
+/**
+ * Runs the hostPreStart commands in order and stops at the first one that
+ * does not succeed. Returns what the operator should see about that one, or
+ * null when all of them succeeded.
+ */
+export async function runHostPreStartCommands(
+  commands: string[],
+  { env, timeoutSeconds, killGraceMs, log = console.log }: HostPreStartOptions,
+): Promise<string | null> {
+  for (const command of commands) {
+    log(`hostPreStart: ${command}`);
+    const result = await captureCommand(command, {
+      env,
+      timeoutMs: timeoutSeconds * 1000,
+      killGraceMs,
+    });
+    if (result.timedOut) return hostPreStartTimeout(command, timeoutSeconds, result.output);
+    if (result.error)
+      return `hostPreStart command could not start: ${command} (${result.error.message})`;
+    if (result.status !== 0) return hostPreStartFailure(command, result.status, result.output);
+  }
+  return null;
+}

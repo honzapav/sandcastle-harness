@@ -13,6 +13,7 @@ import {
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
+  runHostPreStartCommands,
   tailLines,
 } from "./host.mts";
 
@@ -261,4 +262,25 @@ test("a rebuild for an outdated Claude Code skips the layer cache", () => {
     dockerBuildArgs({ image: "img", dockerfile: "D", context: ".", noCache: true }),
     ["build", "-t", "img", "--no-cache", "-f", resolve("D"), resolve(".")],
   );
+});
+
+test("hostPreStart commands run in order and the first failure stops the rest", async () => {
+  const seen: string[] = [];
+  const failure = await runHostPreStartCommands(["true", "echo boom; exit 4", "touch /never"], {
+    timeoutSeconds: 5,
+    log: (line) => seen.push(line),
+  });
+  assert.deepEqual(seen, ["hostPreStart: true", "hostPreStart: echo boom; exit 4"]);
+  assert.match(failure ?? "", /failed \(exit 4\): echo boom; exit 4/);
+});
+
+test("hostPreStart reports a timeout and nothing when every command succeeds", async () => {
+  const log = () => {};
+  const timedOut = await runHostPreStartCommands(["sleep 5"], {
+    timeoutSeconds: 0.2,
+    killGraceMs: 100,
+    log,
+  });
+  assert.match(timedOut ?? "", /did not finish in 0.2 s/);
+  assert.equal(await runHostPreStartCommands(["true"], { timeoutSeconds: 5, log }), null);
 });

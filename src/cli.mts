@@ -19,18 +19,16 @@ import {
   resolveClaudeTokenService,
 } from "./config.mts";
 import {
-  captureCommand,
   createAnonymousDockerConfig,
   currentDockerHost,
   DOCKER_CONTEXT_PATH,
   DOCKERFILE_PATH,
   dockerBuildArgs,
   dockerBuildEnv,
-  hostPreStartFailure,
-  hostPreStartTimeout,
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
+  runHostPreStartCommands,
 } from "./host.mts";
 import {
   compareVersions,
@@ -385,19 +383,11 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
 async function runHostPreStart(config: HarnessConfig): Promise<void> {
   if (config.hostPreStart.length === 0) return;
   const env = dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost());
-  const timeoutSeconds = config.hostPreStartTimeoutSeconds;
-  for (const command of config.hostPreStart) {
-    console.log(`hostPreStart: ${command}`);
-    const result = await captureCommand(command, { env, timeoutMs: timeoutSeconds * 1000 });
-    if (result.timedOut)
-      throw new StartError(hostPreStartTimeout(command, timeoutSeconds, result.output));
-    if (result.error)
-      throw new StartError(
-        `hostPreStart command could not start: ${command} (${result.error.message})`,
-      );
-    if (result.status !== 0)
-      throw new StartError(hostPreStartFailure(command, result.status, result.output));
-  }
+  const failure = await runHostPreStartCommands(config.hostPreStart, {
+    env,
+    timeoutSeconds: config.hostPreStartTimeoutSeconds,
+  });
+  if (failure) throw new StartError(failure);
 }
 
 // The loop process reads its own tokens: the Keychain is unlocked by the
