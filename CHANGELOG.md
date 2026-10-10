@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- The agent never loads an MCP server, in Docker and in host mode. Every
+  phase runs Claude Code with `--strict-mcp-config` and no `--mcp-config`,
+  so a repo's committed `.mcp.json`, plugin servers and the account's
+  claude.ai connectors are left out. Before, a `.mcp.json` pointing at a
+  production service was connected without approval.
+- New config `egress.hostPorts` (default `[]`). Docker mode with the fence on:
+  the proxy container forwards each listed port as raw TCP to the same port
+  on the Docker host, and the agent reaches it as `egress-proxy:<port>`,
+  no other host port. For a scratch database from `hostPreStart`:
+  `"egress": { "hostPorts": [54322] }` and
+  `postgresql://...@egress-proxy:54322/postgres` in `sandboxEnv` instead of
+  `host.docker.internal`, which does not resolve on the internal network.
+  Ports are validated (1-65535, once each, not the proxy's 3128, fence on);
+  `check` prints them.
+- `egress-proxy` is in the agent's `NO_PROXY`.
+
 ## 0.19.0
 
 - `hostPreStart` commands run with the same throwaway Docker config as the

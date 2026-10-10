@@ -126,7 +126,7 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 | `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
-| `egress` | `{ "enabled": true, "allow": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `enabled: false` turns the fence off — see Network egress |
+| `egress` | `{ "enabled": true, "allow": [], "hostPorts": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `hostPorts` opens single TCP ports of the Docker host as `egress-proxy:<port>` (a scratch database), `enabled: false` turns the fence off — see Network egress |
 
 Unknown keys are refused at start (`unknown config key: ...`, with the known
 keys listed), so a typo cannot silently leave a default in force. This holds
@@ -674,6 +674,16 @@ run). Hooks and fsmonitor are off for those; a filter driver or another
 command-carrying config key the agent wrote would still be read there. A
 read-only git mount has to come from sandcastle (see #77).
 
+### No MCP servers
+
+The agent never loads an MCP server, in Docker and in host mode. Every phase
+(implementation, review, fix) runs Claude Code with `--strict-mcp-config` and
+no `--mcp-config`, so a committed `.mcp.json`, project `mcpServers`, plugin
+servers and the account's claude.ai connectors are all left out. Without the
+flag Claude Code in print mode with `--dangerously-skip-permissions` connects
+to a repo's `.mcp.json` servers without asking, and such a file can point at
+production. There is no config key to turn this off.
+
 ### Network egress
 
 In Docker mode the agent container reaches the outside only through an
@@ -682,7 +692,7 @@ allowlist proxy. The container sits on an internal Docker network,
 container `sandcastle-egress-proxy-<project>` runs from the project's own image,
 sits on that network and on Docker's default bridge, and forwards only to
 allowed hosts. The agent gets `HTTPS_PROXY`, `HTTP_PROXY` (both cases),
-`NO_PROXY=localhost,127.0.0.1` and `NODE_USE_ENV_PROXY=1`, so git, gh, curl,
+`NO_PROXY=localhost,127.0.0.1,egress-proxy` and `NODE_USE_ENV_PROXY=1`, so git, gh, curl,
 npm, cargo, Claude Code and Node's `fetch` go through it. The supervisor
 starts the proxy before every agent run when it is not up (on its first run it
 replaces a proxy left from an earlier start, so a changed allowlist applies)
@@ -714,14 +724,43 @@ next to it usually means a missing `egress.allow` entry.
 
 `"egress": { "enabled": false }` turns the fence off: the container is back on
 Docker's default bridge with full outbound access. Host mode has no container
-and no fence. `check` prints which one applies and the effective allowlist.
+and no fence. `check` prints which one applies, the effective allowlist and
+the host ports.
 
 Only HTTP(S) through the proxy leaves the container: a client that ignores the
 proxy variables, SSH remotes (`git@github.com:`) and any other protocol fail.
-Claude Code's optional hosts (claude.ai MCP connectors through
-`mcp-proxy.anthropic.com`, the Datadog telemetry intake, `downloads.claude.ai`
+Claude Code's optional hosts (the Datadog telemetry intake, `downloads.claude.ai`
 for the native auto-updater) are refused and show up in `egress.log`; add them
 to `egress.allow` if a project needs them.
+
+#### Host ports
+
+The host is closed to the container as well: `host.docker.internal` does not
+resolve on the internal network. A service the agent's tests need on the host,
+such as a scratch database from `hostPreStart`, is opened port by port:
+
+```json
+"egress": { "hostPorts": [54322] }
+```
+
+The proxy container forwards each listed port as raw TCP to the same port on
+the Docker host (`host.docker.internal`; on Linux Docker Engine through a
+`host-gateway` entry the harness adds). The agent reaches it as
+`egress-proxy:<port>`, and no other port of the host. `egress-proxy` is in
+`NO_PROXY`, so an HTTP service on a forwarded port is reached directly, not
+through the allowlist. Point the agent's connection string at the alias:
+
+```json
+"sandboxEnv": {
+  "SCRATCH_DB_URL": "postgresql://postgres:postgres@egress-proxy:54322/postgres"
+},
+"egress": { "hostPorts": [54322] }
+```
+
+A port is an integer 1-65535, listed once, not `3128` (the proxy's own).
+`hostPorts` needs the fence on: with `"enabled": false` the container is on
+the default bridge and reaches the host directly. Host mode ignores it; the
+agent reaches `localhost` there.
 
 ## Prompt
 

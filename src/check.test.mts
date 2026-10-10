@@ -87,3 +87,31 @@ test("check names what is off", () => {
   assert.match(lines[8], /^Time cap: off/);
   assert.match(lines.at(-1) ?? "", /^Cost estimate: off, no price for unpriced-model/);
 });
+
+test("check prints the forwarded host ports and how the agent reaches them", () => {
+  const docker = checkLines(
+    normalizeConfig({
+      project: "demo",
+      keychain: { githubToken: "g" },
+      egress: { hostPorts: [54322] },
+    }),
+    ctx,
+  );
+  assert.match(
+    docker[4],
+    /^Egress: allowlist proxy, .*; host port 54322 open to the agent as egress-proxy:54322 \(raw TCP to the Docker host\), no other host port; refusals in /,
+  );
+  const host = checkLines(
+    normalizeConfig({
+      project: "demo",
+      sandbox: "host",
+      keychain: { githubToken: "g" },
+      egress: { hostPorts: [54322] },
+    }),
+    ctx,
+  );
+  assert.equal(
+    host[4],
+    "Egress: not fenced (host mode has no container); egress.hostPorts is ignored, the agent reaches localhost directly.",
+  );
+});

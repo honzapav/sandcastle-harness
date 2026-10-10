@@ -3,7 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { claudeCode, run } from "@ai-hero/sandcastle";
+import { run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { noSandbox } from "@ai-hero/sandcastle/sandboxes/no-sandbox";
 import {
@@ -16,6 +16,7 @@ import {
   resetOf,
   switchPercentFor,
 } from "./accounts.mts";
+import { loopAgent } from "./agent.mts";
 import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
@@ -88,7 +89,6 @@ import {
   sessionDurationMs,
   subagentCountIn,
   subagentUsageOf,
-  withSessionUsage,
   ZERO_USAGE,
 } from "./usage.mts";
 import {
@@ -678,6 +678,7 @@ export async function runSupervisor(
           image: config.image,
           repoRoot,
           allow: effectiveAllowlist(config.egress, config.telemetry?.endpoint),
+          hostPorts: config.egress.hostPorts,
         }))
       : undefined;
   if (egress && !deps.egress) process.on("exit", () => egress.stop());
@@ -1093,7 +1094,7 @@ export async function runSupervisor(
             header: otlpHeader,
           }),
         ),
-        agent: withSessionUsage(claudeCode(model)),
+        agent: loopAgent(model),
         promptFile,
         maxIterations: 1,
         idleTimeoutSeconds: config.idleTimeoutSeconds,
@@ -1213,7 +1214,7 @@ export async function runSupervisor(
                 header: otlpHeader,
               }),
             ),
-            agent: withSessionUsage(claudeCode(config.model)),
+            agent: loopAgent(config.model),
             promptFile: fixPromptFile,
             maxIterations: 1,
             idleTimeoutSeconds: config.idleTimeoutSeconds,
@@ -1636,7 +1637,7 @@ export async function runSupervisor(
               }),
             ),
             // Claude Code in subscription mode, auth via CLAUDE_CODE_OAUTH_TOKEN.
-            agent: withSessionUsage(claudeCode(config.model)),
+            agent: loopAgent(config.model),
             promptFile,
             // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
             promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
