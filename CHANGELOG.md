@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The egress proxy no longer exits when a client hangs up on a refused
+  CONNECT. One such client (the Supabase CLI's telemetry does it) took the
+  proxy down, the agent lost its route to the API mid-run and the run
+  failed with `EAI_AGAIN`.
+
 ## 0.21.0
 
 - A PR whose blocking or major review findings outlive the last fix round,

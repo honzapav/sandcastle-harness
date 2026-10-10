@@ -88,6 +88,10 @@ export function createEgressProxy({ allow, log }) {
   };
   const server = http.createServer((req, res) => forwardHttp(req, res, allow, refuse));
   server.on("connect", (req, socket, head) => {
+    // A client may hang up at any point, a refused one too; an unhandled
+    // socket error would take the whole proxy down with every tunnel.
+    let upstream;
+    socket.on("error", () => upstream?.destroy());
     const target = parseAuthority(req.url);
     if (!target) {
       socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
@@ -98,14 +102,13 @@ export function createEgressProxy({ allow, log }) {
       socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
-    const upstream = net.connect(target.port, target.host, () => {
+    upstream = net.connect(target.port, target.host, () => {
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.length > 0) upstream.write(head);
       upstream.pipe(socket);
       socket.pipe(upstream);
     });
     upstream.on("error", () => socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"));
-    socket.on("error", () => upstream.destroy());
   });
   return server;
 }
