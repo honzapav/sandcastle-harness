@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- A PR whose blocking or major review findings outlive the last fix round,
+  or whose fix round failed, is handed to the merge pass instead of labelled
+  `needs-human`: the harness marks it ready for review and comments the
+  reason, `left to the merge pass`, with its last review quoted, then leaves
+  it alone. The merge pass (the AI queue runner) treats `needs-human` as a
+  human's stop, so labelled PRs skipped its own review and fix rounds.
+  `labels.needsHuman` stays: a human adds it to stop the merge pass, and the
+  batch summary still lists PRs that carry it. The batch summary lists a PR
+  handed over by this loop as `left to the merge pass: <reason>`. The notify
+  and webhook event keeps its name, `needs-human`; its message now ends in
+  `left to the merge pass.` instead of `labelled needs-human.`.
+
 ## 0.20.0
 
 - The agent never loads an MCP server, in Docker and in host mode. Every

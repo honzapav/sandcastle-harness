@@ -95,7 +95,7 @@ export interface HarnessConfig {
     agent: string;
     /** Added to every issue the agent closes, for the same reason. */
     closedByAgent: string;
-    /** Added by the harness to a PR whose review findings outlived the last fix round. */
+    /** Added by a human to stop the merge pass; read by the batch summary, created when missing. */
     needsHuman: string;
   };
   /**
@@ -163,8 +163,8 @@ export interface HarnessConfig {
      * Fix rounds per review phase, 0 to MAX_FIX_ROUNDS: blocking and major
      * findings and red checks go back to the implementation model on the same
      * branch, then the PRs are reviewed again. After the last round a PR with
-     * findings left gets `labels.needsHuman`. 0: blocking findings become
-     * issues, as before 0.14.
+     * findings left is marked ready and left to the merge pass. 0: blocking
+     * findings become issues, as before 0.14.
      */
     fixRounds: number;
   };

@@ -963,27 +963,20 @@ export async function runSupervisor(
     return total;
   }
 
-  // Labels a PR whose review findings a fix round did not clear, and says
-  // why next to the findings of its last review. Bookkeeping like
-  // markBlocked: a gh failure is logged, never thrown. A repo without the
-  // label gets it created on first use.
-  function flagForHuman(pr: number, reason: string): boolean {
-    const label = config.labels.needsHuman;
+  // Hands a PR whose review findings the fix rounds did not clear to the
+  // merge pass (the runner that merges ready PRs reviews again and runs its
+  // own fix rounds before a human): marks it ready for review, since the
+  // merge pass skips drafts, and says why next to the findings of its last
+  // review. No label: a human adds labels.needsHuman to stop the merge pass.
+  // Bookkeeping like markBlocked: a gh failure is logged, never thrown.
+  // `gh pr ready` on a PR that is already ready changes nothing.
+  function handToMergePass(pr: number, reason: string): boolean {
     try {
-      try {
-        gh(["pr", "edit", String(pr), "--add-label", label]);
-      } catch {
-        gh([
-          "label",
-          "create",
-          label,
-          "--color",
-          "D93F0B",
-          "--description",
-          "The agent's review fix rounds did not clear this PR; a human takes it from here.",
-        ]);
-        gh(["pr", "edit", String(pr), "--add-label", label]);
-      }
+      gh(["pr", "ready", String(pr)]);
+    } catch (e) {
+      log(`Could not mark PR #${pr} ready for review: ${(e as Error).message}`);
+    }
+    try {
       const findings = lookup([
         "pr",
         "view",
@@ -1004,11 +997,11 @@ export async function runSupervisor(
         "comment",
         String(pr),
         "--body",
-        `${reason}; labelled \`${label}\`, the loop leaves this PR to a human.\n\n${quoted}`,
+        `${reason}; left to the merge pass, the loop leaves this PR alone.\n\n${quoted}`,
       ]);
       return true;
     } catch (e) {
-      log(`Could not label PR #${pr} as ${label}: ${(e as Error).message}`);
+      log(`Could not hand PR #${pr} to the merge pass: ${(e as Error).message}`);
       return false;
     }
   }
@@ -1020,7 +1013,7 @@ export async function runSupervisor(
   // Blocking and major findings and red checks start a fix
   // round on the implementation model, on the same branch, and a new review
   // after it, review.fixRounds times at most; a PR with findings left after
-  // that gets labels.needsHuman.
+  // that is handed to the merge pass.
   async function runReviewPhase(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
@@ -1280,14 +1273,16 @@ export async function runSupervisor(
       }
     }
 
-    async function handToHuman(targets: number[], reason: string): Promise<void> {
-      const flagged = targets.filter((pr) => flagForHuman(pr, reason));
-      for (const pr of flagged) {
-        handedToHuman.set(pr, reason);
+    // The notify event keeps its name, needs-human, for the notify commands
+    // and the webhook receiver that already switch on it.
+    async function handOver(targets: number[], reason: string): Promise<void> {
+      const handed = targets.filter((pr) => handToMergePass(pr, reason));
+      for (const pr of handed) {
+        handedToMerge.set(pr, reason);
         openFixRounds.delete(pr);
       }
-      if (flagged.length === 0) return;
-      const message = `${reason}; PRs ${prList(flagged)} labelled ${config.labels.needsHuman}.`;
+      if (handed.length === 0) return;
+      const message = `${reason}; PRs ${prList(handed)} left to the merge pass.`;
       log(message);
       await notify("needs-human", message);
     }
@@ -1308,17 +1303,17 @@ export async function runSupervisor(
       if (result === undefined) return;
       if (result.completionSignal !== FIX_NEEDED_SIGNAL) return openFixRounds.clear();
       const targets = fixTargetsOf(result);
-      if (round >= review.fixRounds) return handToHuman(targets, leftAfterRounds);
+      if (round >= review.fixRounds) return handOver(targets, leftAfterRounds);
       const pending = `fix round ${round + 1}/${review.fixRounds} not confirmed by a review`;
       for (const pr of targets) openFixRounds.set(pr, pending);
       if (!(await fixRound(round + 1, targets)))
-        return handToHuman(targets, `Fix round ${round + 1} failed with review findings open`);
+        return handOver(targets, `Fix round ${round + 1} failed with review findings open`);
     }
   }
 
-  // What the batch summary says waits for a human, as far as this process
+  // What the batch summary says waits and on what, as far as this process
   // saw it; gh supplies the rest (labels set by hand, earlier starts).
-  const handedToHuman = new Map<number, string>();
+  const handedToMerge = new Map<number, string>();
   const openFixRounds = new Map<number, string>();
   // gh pr checks exits non-zero when a check failed; its JSON is still the answer.
   const ghRead = (args: string[]): string | undefined => {
@@ -1374,7 +1369,7 @@ export async function runSupervisor(
       since: loopStartedAt,
       labels: { agent: config.labels.agent, needsHuman: config.labels.needsHuman },
       trusted: trusted.logins,
-      handedToHuman,
+      handedToMerge,
       openFixRounds,
     });
     const message = formatBatchSummary(branch, outcome, summary);
