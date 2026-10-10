@@ -7,7 +7,7 @@ import { withSessionUsage } from "./usage.mts";
 // account's claude.ai connectors and plugin servers; any of them can point at
 // production. The flag with no `--mcp-config` leaves the agent with none.
 
-export const NO_MCP_FLAG = "--strict-mcp-config";
+const NO_MCP_FLAG = "--strict-mcp-config";
 
 function insertAfterClaude(command: string): string {
   if (!command.startsWith("claude "))
