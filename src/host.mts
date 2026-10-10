@@ -1,6 +1,16 @@
-import { spawnSync } from "node:child_process";
-import { closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 // Pure helpers for the host-side steps of `start`/`check`: building the
@@ -26,7 +36,14 @@ export interface DockerBuildOptions {
 }
 
 /** `docker <args>` for building the sandbox image, same shape as sandcastle's build-image. */
-export function dockerBuildArgs({ image, dockerfile, context, uid, gid, noCache }: DockerBuildOptions): string[] {
+export function dockerBuildArgs({
+  image,
+  dockerfile,
+  context,
+  uid,
+  gid,
+  noCache,
+}: DockerBuildOptions): string[] {
   const buildArgs: string[] = noCache ? ["--no-cache"] : [];
   if (uid !== undefined) buildArgs.push("--build-arg", `AGENT_UID=${uid}`);
   if (gid !== undefined) buildArgs.push("--build-arg", `AGENT_GID=${gid}`);
@@ -34,13 +51,21 @@ export function dockerBuildArgs({ image, dockerfile, context, uid, gid, noCache 
 }
 
 /**
- * Environment for the build: DOCKER_CONFIG points at a throwaway config with
- * no credential helper. Over ssh the login keychain is locked, and the
- * helper Docker Desktop writes into ~/.docker/config.json then fails the
- * build with `error getting credentials` although the base image is public
- * and needs no login.
+ * Environment for every host-side docker use (the image build and the
+ * hostPreStart commands): DOCKER_CONFIG points at a throwaway config with no
+ * credential helper. The helper Docker Desktop writes into
+ * ~/.docker/config.json breaks a pull of a public image two ways: over ssh
+ * the login keychain is locked and it fails with `error getting
+ * credentials`; under launchd with node as the responsible process (a runner
+ * that starts the loop) macOS asks for "access data from other apps" and the
+ * helper blocks until someone clicks the dialog, which on a headless machine
+ * is never.
  */
-export function dockerBuildEnv(env: NodeJS.ProcessEnv, configDir: string, host?: string): NodeJS.ProcessEnv {
+export function dockerBuildEnv(
+  env: NodeJS.ProcessEnv,
+  configDir: string,
+  host?: string,
+): NodeJS.ProcessEnv {
   // The throwaway config also drops the selected Docker context (Docker
   // Desktop's `desktop-linux` on a Mac without the /var/run/docker.sock
   // symlink, or a remote context), so the daemon endpoint of the active
@@ -52,15 +77,30 @@ export function dockerBuildEnv(env: NodeJS.ProcessEnv, configDir: string, host?:
 
 /** Daemon endpoint of the active Docker context, or undefined when docker cannot say. */
 export function currentDockerHost(): string | undefined {
-  const result = spawnSync("docker", ["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'], { encoding: "utf8" });
+  const result = spawnSync(
+    "docker",
+    ["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}'],
+    { encoding: "utf8" },
+  );
   const host = result.status === 0 ? (result.stdout ?? "").trim() : "";
   return host === "" ? undefined : host;
 }
 
-/** Creates that throwaway Docker config directory and returns its path. */
-export function createAnonymousDockerConfig(): string {
+/** The docker config directory the user's own docker would read. */
+function userDockerConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  return env.DOCKER_CONFIG || join(homedir(), ".docker");
+}
+
+/**
+ * Creates that throwaway Docker config directory and returns its path. The
+ * user's CLI plugins (compose, buildx) are linked in, so a command that needs
+ * one still finds it; the credential helper and the CLI hooks stay out.
+ */
+export function createAnonymousDockerConfig(userConfigDir: string = userDockerConfigDir()): string {
   const dir = mkdtempSync(join(tmpdir(), "sandcastle-docker-"));
   writeFileSync(join(dir, "config.json"), JSON.stringify({ auths: {} }), "utf8");
+  const plugins = join(userConfigDir, "cli-plugins");
+  if (existsSync(plugins)) symlinkSync(plugins, join(dir, "cli-plugins"));
   return dir;
 }
 
@@ -86,7 +126,11 @@ export type ImageBuildReason = "missing" | "dockerfile-newer" | "claude-code-out
 export function imageBuildReason(state: ImageState): ImageBuildReason {
   if (state.imageCreated === null) return "missing";
   if (state.dockerfileModified.getTime() > state.imageCreated.getTime()) return "dockerfile-newer";
-  if (state.imageClaudeCode && state.latestClaudeCode && compareVersions(state.imageClaudeCode, state.latestClaudeCode) < 0) {
+  if (
+    state.imageClaudeCode &&
+    state.latestClaudeCode &&
+    compareVersions(state.imageClaudeCode, state.latestClaudeCode) < 0
+  ) {
     return "claude-code-outdated";
   }
   return null;
@@ -119,34 +163,117 @@ export interface CapturedCommand {
   status: number | null;
   /** Set when the command could not be started at all. */
   error?: Error;
+  /** The command ran past its timeout; its whole process group was killed. */
+  timedOut: boolean;
   /** The last `TAIL_BYTES` of stdout and stderr, interleaved as written. */
   output: string;
 }
 
+export interface CaptureOptions {
+  env?: NodeJS.ProcessEnv;
+  /** Kill the command's whole process group after this long; unset waits forever. */
+  timeoutMs?: number;
+  /** Time between SIGTERM and SIGKILL of a timed-out process group. */
+  killGraceMs?: number;
+  tailBytes?: number;
+}
+
 /** Bytes of a captured command's output kept for the failure message. */
 export const TAIL_BYTES = 64 * 1024;
+/** Time a timed-out command's process group gets between SIGTERM and SIGKILL. */
+const KILL_GRACE_MS = 5000;
+
+function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // The group is already gone.
+  }
+}
 
 /**
  * Runs `sh -c <command>` with stdout and stderr on a temporary file and
  * returns the tail of what it wrote. A pipe with spawnSync's maxBuffer would
  * kill a chatty command (a database reset easily prints more than 1 MiB)
  * with ENOBUFS; the file has no such limit and only its end is read back.
+ *
+ * The command runs in its own process group. On a timeout, or when the
+ * launcher itself is told to stop, the whole group is killed: killing only
+ * `sh` would leave the commands it started (`npx supabase start`, its
+ * `docker pull`s) running with nobody waiting for them.
  */
-export function captureCommand(command: string, tailBytes: number = TAIL_BYTES): CapturedCommand {
+export async function captureCommand(
+  command: string,
+  options: CaptureOptions = {},
+): Promise<CapturedCommand> {
+  const { env, timeoutMs, killGraceMs = KILL_GRACE_MS, tailBytes = TAIL_BYTES } = options;
   const dir = mkdtempSync(join(tmpdir(), "sandcastle-prestart-"));
   const file = join(dir, "output.log");
   const fd = openSync(file, "w+");
   try {
-    const result = spawnSync("sh", ["-c", command], { stdio: ["ignore", fd, fd] });
+    const { status, error, timedOut } = await runInGroup(command, fd, env, timeoutMs, killGraceMs);
     const size = fstatSync(fd).size;
     const length = Math.min(size, tailBytes);
     const buffer = Buffer.alloc(length);
     if (length > 0) readSync(fd, buffer, 0, length, size - length);
-    return { status: result.status, error: result.error, output: buffer.toString("utf8") };
+    return { status, error, timedOut, output: buffer.toString("utf8") };
   } finally {
     closeSync(fd);
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+function runInGroup(
+  command: string,
+  fd: number,
+  env: NodeJS.ProcessEnv | undefined,
+  timeoutMs: number | undefined,
+  killGraceMs: number,
+): Promise<{ status: number | null; error?: Error; timedOut: boolean }> {
+  return new Promise((resolveRun) => {
+    const child = spawn("sh", ["-c", command], { stdio: ["ignore", fd, fd], env, detached: true });
+    let timedOut = false;
+    let killed = false;
+    let exited: { status: number | null; error?: Error } | undefined;
+    const settle = (): void => {
+      // A timed-out group is reported only once SIGKILL went out, so nothing
+      // it started outlives the launcher.
+      if (!exited || (timedOut && !killed)) return;
+      clearTimeout(timer);
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      resolveRun({ ...exited, timedOut });
+    };
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            killGroup(child.pid, "SIGTERM");
+            setTimeout(() => {
+              killGroup(child.pid, "SIGKILL");
+              killed = true;
+              settle();
+            }, killGraceMs);
+          }, timeoutMs);
+    // The launcher stopped from outside (Ctrl-C, a runner's own timeout):
+    // take the group down with it, then die of the same signal.
+    function onSignal(signal: NodeJS.Signals): void {
+      killGroup(child.pid, "SIGKILL");
+      process.kill(process.pid, signal);
+    }
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    child.once("error", (error) => {
+      exited = { status: null, error };
+      settle();
+    });
+    child.once("exit", (code) => {
+      exited = { status: code };
+      settle();
+    });
+  });
 }
 
 /** Last `maxLines` non-empty-tail lines of a command's output. */
@@ -156,13 +283,86 @@ export function tailLines(output: string, maxLines: number = OUTPUT_TAIL_LINES):
   return lines.slice(-maxLines);
 }
 
+// A message head followed by the tail of the command's output, or by a hint
+// when the command printed nothing.
+function withOutputTail(
+  head: string,
+  output: string,
+  silentHint: string,
+  maxLines: number,
+): string {
+  const lines = tailLines(output, maxLines);
+  if (lines.length === 0) return `${head}\n  (no output; ${silentHint})`;
+  return [
+    head,
+    `  last ${lines.length} line(s) of output:`,
+    ...lines.map((line) => `  | ${line}`),
+  ].join("\n");
+}
+
+/** What the operator sees when a hostPreStart command runs past its timeout. */
+export function hostPreStartTimeout(
+  command: string,
+  timeoutSeconds: number,
+  output: string,
+  maxLines: number = OUTPUT_TAIL_LINES,
+): string {
+  const head = `hostPreStart command did not finish in ${timeoutSeconds} s and was killed with everything it started: ${command}`;
+  return withOutputTail(
+    head,
+    output,
+    "remove any >/dev/null from the command to see where it stopped",
+    maxLines,
+  );
+}
+
 /**
  * What the operator sees when a hostPreStart command fails. The command's
  * output is captured, so without this the cause would be invisible.
  */
-export function hostPreStartFailure(command: string, status: number | null, output: string, maxLines: number = OUTPUT_TAIL_LINES): string {
+export function hostPreStartFailure(
+  command: string,
+  status: number | null,
+  output: string,
+  maxLines: number = OUTPUT_TAIL_LINES,
+): string {
   const head = `hostPreStart command failed (${status === null ? "killed by a signal" : `exit ${status}`}): ${command}`;
-  const lines = tailLines(output, maxLines);
-  if (lines.length === 0) return `${head}\n  (no output; remove any >/dev/null from the command to see why)`;
-  return [head, `  last ${lines.length} line(s) of output:`, ...lines.map((line) => `  | ${line}`)].join("\n");
+  return withOutputTail(
+    head,
+    output,
+    "remove any >/dev/null from the command to see why",
+    maxLines,
+  );
+}
+
+export interface HostPreStartOptions {
+  env?: NodeJS.ProcessEnv;
+  timeoutSeconds: number;
+  /** Test seam; the launcher uses the defaults. */
+  killGraceMs?: number;
+  log?: (line: string) => void;
+}
+
+/**
+ * Runs the hostPreStart commands in order and stops at the first one that
+ * does not succeed. Returns what the operator should see about that one, or
+ * null when all of them succeeded.
+ */
+export async function runHostPreStartCommands(
+  commands: string[],
+  { env, timeoutSeconds, killGraceMs, log = console.log }: HostPreStartOptions,
+): Promise<string | null> {
+  for (const command of commands) {
+    log(`hostPreStart: ${command}`);
+    const result = await captureCommand(command, {
+      env,
+      timeoutMs: timeoutSeconds * 1000,
+      killGraceMs,
+    });
+    if (result.timedOut) return hostPreStartTimeout(command, timeoutSeconds, result.output);
+    if (result.error)
+      return `hostPreStart command could not start: ${command} (${result.error.message})`;
+    if (result.status !== 0) return hostPreStartFailure(command, result.status, result.output);
+  }
+  return null;
 }

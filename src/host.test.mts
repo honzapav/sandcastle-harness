@@ -1,18 +1,55 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { captureCommand, createAnonymousDockerConfig, dockerBuildArgs, dockerBuildEnv, hostPreStartFailure, imageBuildReason, parseClaudeCodeVersion, parseImageCreated, tailLines } from "./host.mts";
+import {
+  captureCommand,
+  createAnonymousDockerConfig,
+  dockerBuildArgs,
+  dockerBuildEnv,
+  hostPreStartFailure,
+  hostPreStartTimeout,
+  imageBuildReason,
+  parseClaudeCodeVersion,
+  parseImageCreated,
+  runHostPreStartCommands,
+  tailLines,
+} from "./host.mts";
 
 test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
   assert.deepEqual(
-    dockerBuildArgs({ image: "sandcastle:portuni", dockerfile: ".sandcastle/Dockerfile", context: ".sandcastle", uid: 501, gid: 20 }),
-    ["build", "-t", "sandcastle:portuni", "--build-arg", "AGENT_UID=501", "--build-arg", "AGENT_GID=20", "-f", resolve(".sandcastle/Dockerfile"), resolve(".sandcastle")],
+    dockerBuildArgs({
+      image: "sandcastle:portuni",
+      dockerfile: ".sandcastle/Dockerfile",
+      context: ".sandcastle",
+      uid: 501,
+      gid: 20,
+    }),
+    [
+      "build",
+      "-t",
+      "sandcastle:portuni",
+      "--build-arg",
+      "AGENT_UID=501",
+      "--build-arg",
+      "AGENT_GID=20",
+      "-f",
+      resolve(".sandcastle/Dockerfile"),
+      resolve(".sandcastle"),
+    ],
   );
 });
 
 test("docker build args omit the uid/gid flags where the platform has none", () => {
-  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: "." }), ["build", "-t", "img", "-f", resolve("D"), resolve(".")]);
+  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: "." }), [
+    "build",
+    "-t",
+    "img",
+    "-f",
+    resolve("D"),
+    resolve("."),
+  ]);
 });
 
 test("the build environment points DOCKER_CONFIG at the given directory and keeps the rest", () => {
@@ -22,19 +59,34 @@ test("the build environment points DOCKER_CONFIG at the given directory and keep
 });
 
 test("the build environment carries the active context's daemon as DOCKER_HOST", () => {
-  const env = dockerBuildEnv({ PATH: "/usr/bin" }, "/tmp/anon", "unix:///Users/me/.docker/run/docker.sock");
+  const env = dockerBuildEnv(
+    { PATH: "/usr/bin" },
+    "/tmp/anon",
+    "unix:///Users/me/.docker/run/docker.sock",
+  );
   assert.equal(env.DOCKER_HOST, "unix:///Users/me/.docker/run/docker.sock");
 });
 
 test("an explicit DOCKER_HOST wins over the context, and no context sets none", () => {
-  assert.equal(dockerBuildEnv({ DOCKER_HOST: "tcp://build:2375" }, "/tmp/anon", "unix:///x.sock").DOCKER_HOST, "tcp://build:2375");
+  assert.equal(
+    dockerBuildEnv({ DOCKER_HOST: "tcp://build:2375" }, "/tmp/anon", "unix:///x.sock").DOCKER_HOST,
+    "tcp://build:2375",
+  );
   assert.equal("DOCKER_HOST" in dockerBuildEnv({}, "/tmp/anon", undefined), false);
 });
 
 test("the anonymous docker config has no credential helper", () => {
-  const dir = createAnonymousDockerConfig();
+  const dir = createAnonymousDockerConfig(mkdtempSync(join(tmpdir(), "user-docker-")));
   // No credsStore/credHelpers key: docker then never asks the Keychain.
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), { auths: {} });
+  assert.equal(existsSync(join(dir, "cli-plugins")), false);
+});
+
+test("the anonymous docker config links the user's CLI plugins", () => {
+  const user = mkdtempSync(join(tmpdir(), "user-docker-"));
+  mkdirSync(join(user, "cli-plugins"));
+  const dir = createAnonymousDockerConfig(user);
+  assert.equal(readlinkSync(join(dir, "cli-plugins")), join(user, "cli-plugins"));
 });
 
 test("tailLines keeps the last lines and drops the trailing blank ones", () => {
@@ -44,7 +96,12 @@ test("tailLines keeps the last lines and drops the trailing blank ones", () => {
 });
 
 test("a failed hostPreStart command reports the exit code and the tail of its output", () => {
-  const message = hostPreStartFailure("supabase start", 1, "starting...\nfailed to connect to docker\n", 10);
+  const message = hostPreStartFailure(
+    "supabase start",
+    1,
+    "starting...\nfailed to connect to docker\n",
+    10,
+  );
   assert.match(message, /hostPreStart command failed \(exit 1\): supabase start/);
   assert.match(message, /\| failed to connect to docker/);
 });
@@ -55,53 +112,143 @@ test("a killed hostPreStart command says so, and silence says where the output w
   assert.match(message, /no output/);
 });
 
-test("captureCommand keeps the tail of an output far beyond spawnSync's 1 MiB pipe limit", () => {
+test("captureCommand keeps the tail of an output far beyond spawnSync's 1 MiB pipe limit", async () => {
   // 2 MiB of noise, then a marker line, then exit 3: the command must not
   // be killed by ENOBUFS and the marker must be in what is kept.
-  const result = captureCommand("yes 0123456789 | head -c 2097152; echo; echo 'boom at the end' >&2; exit 3");
+  const result = await captureCommand(
+    "yes 0123456789 | head -c 2097152; echo; echo 'boom at the end' >&2; exit 3",
+  );
   assert.equal(result.error, undefined);
   assert.equal(result.status, 3);
   assert.ok(result.output.length <= 64 * 1024);
   assert.match(result.output, /boom at the end\n$/);
 });
 
-test("captureCommand reports a clean exit and an empty output", () => {
-  const result = captureCommand("true");
+test("captureCommand reports a clean exit and an empty output", async () => {
+  const result = await captureCommand("true");
   assert.equal(result.status, 0);
+  assert.equal(result.timedOut, false);
   assert.equal(result.output, "");
+});
+
+test("captureCommand runs the command with the given environment", async () => {
+  const result = await captureCommand('printf %s "$DOCKER_CONFIG"', {
+    env: { ...process.env, DOCKER_CONFIG: "/tmp/anon" },
+  });
+  assert.equal(result.output, "/tmp/anon");
+});
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test("a timed-out command is killed together with everything it started", async () => {
+  // The grandchild ignores SIGTERM, like a process stuck in a syscall that
+  // only SIGKILL ends; its pid is printed before the wait.
+  const result = await captureCommand("sh -c 'trap \"\" TERM; echo $$; sleep 30' & wait", {
+    timeoutMs: 300,
+    killGraceMs: 200,
+  });
+  assert.equal(result.timedOut, true);
+  const pid = Number(result.output.trim());
+  assert.ok(pid > 0);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(alive(pid), false);
+});
+
+test("a timed-out hostPreStart command names the timeout and the tail of its output", () => {
+  const message = hostPreStartTimeout("npx supabase start", 600, "Pulling postgres...\n");
+  assert.match(
+    message,
+    /did not finish in 600 s and was killed with everything it started: npx supabase start/,
+  );
+  assert.match(message, /\| Pulling postgres/);
 });
 
 const at = (iso: string) => new Date(iso);
 
 test("a missing image is built", () => {
-  assert.equal(imageBuildReason({ imageCreated: null, dockerfileModified: at("2026-09-01T10:00:00Z") }), "missing");
+  assert.equal(
+    imageBuildReason({ imageCreated: null, dockerfileModified: at("2026-09-01T10:00:00Z") }),
+    "missing",
+  );
 });
 
 test("a Dockerfile newer than the image triggers a rebuild", () => {
-  assert.equal(imageBuildReason({ imageCreated: at("2026-09-01T10:00:00Z"), dockerfileModified: at("2026-09-02T08:00:00Z") }), "dockerfile-newer");
+  assert.equal(
+    imageBuildReason({
+      imageCreated: at("2026-09-01T10:00:00Z"),
+      dockerfileModified: at("2026-09-02T08:00:00Z"),
+    }),
+    "dockerfile-newer",
+  );
 });
 
 test("an image newer than the Dockerfile, or as old, is kept", () => {
-  assert.equal(imageBuildReason({ imageCreated: at("2026-09-02T10:00:00Z"), dockerfileModified: at("2026-09-01T08:00:00Z") }), null);
-  assert.equal(imageBuildReason({ imageCreated: at("2026-09-02T10:00:00Z"), dockerfileModified: at("2026-09-02T10:00:00Z") }), null);
+  assert.equal(
+    imageBuildReason({
+      imageCreated: at("2026-09-02T10:00:00Z"),
+      dockerfileModified: at("2026-09-01T08:00:00Z"),
+    }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({
+      imageCreated: at("2026-09-02T10:00:00Z"),
+      dockerfileModified: at("2026-09-02T10:00:00Z"),
+    }),
+    null,
+  );
 });
 
 test("parses docker's creation timestamp with nanoseconds", () => {
-  assert.equal(parseImageCreated("2026-09-03T18:39:12.123456789Z\n")?.toISOString(), "2026-09-03T18:39:12.123Z");
-  assert.equal(parseImageCreated("2026-09-03T18:39:12Z")?.toISOString(), "2026-09-03T18:39:12.000Z");
+  assert.equal(
+    parseImageCreated("2026-09-03T18:39:12.123456789Z\n")?.toISOString(),
+    "2026-09-03T18:39:12.123Z",
+  );
+  assert.equal(
+    parseImageCreated("2026-09-03T18:39:12Z")?.toISOString(),
+    "2026-09-03T18:39:12.000Z",
+  );
   assert.equal(parseImageCreated(""), null);
   assert.equal(parseImageCreated("Error: No such image"), null);
 });
 
 test("an image with an older Claude Code than the latest is rebuilt; equal, newer or unknown versions are not", () => {
   const at = (iso: string) => new Date(iso);
-  const base = { imageCreated: at("2026-09-02T10:00:00Z"), dockerfileModified: at("2026-09-01T08:00:00Z") };
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: "2.1.281" }), "claude-code-outdated");
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.99", latestClaudeCode: "2.1.100" }), "claude-code-outdated");
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.281", latestClaudeCode: "2.1.281" }), null);
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.2.0", latestClaudeCode: "2.1.281" }), null);
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: null, latestClaudeCode: "2.1.281" }), null);
-  assert.equal(imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: null }), null);
+  const base = {
+    imageCreated: at("2026-09-02T10:00:00Z"),
+    dockerfileModified: at("2026-09-01T08:00:00Z"),
+  };
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: "2.1.281" }),
+    "claude-code-outdated",
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.99", latestClaudeCode: "2.1.100" }),
+    "claude-code-outdated",
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.281", latestClaudeCode: "2.1.281" }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.2.0", latestClaudeCode: "2.1.281" }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: null, latestClaudeCode: "2.1.281" }),
+    null,
+  );
+  assert.equal(
+    imageBuildReason({ ...base, imageClaudeCode: "2.1.261", latestClaudeCode: null }),
+    null,
+  );
 });
 
 test("Claude Code versions parse from claude --version and npm view output", () => {
@@ -111,5 +258,29 @@ test("Claude Code versions parse from claude --version and npm view output", () 
 });
 
 test("a rebuild for an outdated Claude Code skips the layer cache", () => {
-  assert.deepEqual(dockerBuildArgs({ image: "img", dockerfile: "D", context: ".", noCache: true }), ["build", "-t", "img", "--no-cache", "-f", resolve("D"), resolve(".")]);
+  assert.deepEqual(
+    dockerBuildArgs({ image: "img", dockerfile: "D", context: ".", noCache: true }),
+    ["build", "-t", "img", "--no-cache", "-f", resolve("D"), resolve(".")],
+  );
+});
+
+test("hostPreStart commands run in order and the first failure stops the rest", async () => {
+  const seen: string[] = [];
+  const failure = await runHostPreStartCommands(["true", "echo boom; exit 4", "touch /never"], {
+    timeoutSeconds: 5,
+    log: (line) => seen.push(line),
+  });
+  assert.deepEqual(seen, ["hostPreStart: true", "hostPreStart: echo boom; exit 4"]);
+  assert.match(failure ?? "", /failed \(exit 4\): echo boom; exit 4/);
+});
+
+test("hostPreStart reports a timeout and nothing when every command succeeds", async () => {
+  const log = () => {};
+  const timedOut = await runHostPreStartCommands(["sleep 5"], {
+    timeoutSeconds: 0.2,
+    killGraceMs: 100,
+    log,
+  });
+  assert.match(timedOut ?? "", /did not finish in 0.2 s/);
+  assert.equal(await runHostPreStartCommands(["true"], { timeoutSeconds: 5, log }), null);
 });

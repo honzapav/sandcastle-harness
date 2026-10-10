@@ -43,6 +43,7 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.requireMain, true);
   assert.equal(c.harnessUpdates, "latest");
   assert.deepEqual(c.sandboxSetup, []);
+  assert.equal(c.hostPreStartTimeoutSeconds, 600);
 });
 
 test("keeps explicit values", () => {
@@ -64,6 +65,10 @@ test("keeps explicit values", () => {
   assert.deepEqual(c.sandboxSetup, ["pnpm install --frozen-lockfile"]);
   assert.deepEqual(c.sandboxEnv, { TEST_DATABASE_URL: "postgresql://x" });
   assert.deepEqual(c.hostPreStart, ["npx supabase db reset --local"]);
+  assert.equal(
+    normalizeConfig({ ...minimal, hostPreStartTimeoutSeconds: 1200 }).hostPreStartTimeoutSeconds,
+    1200,
+  );
   assert.equal(c.labels.ready, "agent-ready");
   assert.equal(c.labels.tracking, "ralph-tracking");
   assert.equal(c.requireMain, false);
@@ -81,6 +86,10 @@ test("rejects missing or malformed fields", () => {
   assert.throws(() => normalizeConfig({ ...minimal, sandboxSetup: ["", "ok"] }), /sandboxSetup/);
   assert.throws(() => normalizeConfig({ ...minimal, requireMain: "yes" }), /requireMain/);
   assert.throws(() => normalizeConfig({ ...minimal, harnessUpdates: "main" }), /harnessUpdates/);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, hostPreStartTimeoutSeconds: 0 }),
+    /hostPreStartTimeoutSeconds/,
+  );
 });
 
 test("notify is optional and must be a non-empty string", () => {

@@ -110,7 +110,8 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git` (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
-| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true` |
+| `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true`. They run with the same throwaway Docker config as the image build (no credential helper) |
+| `hostPreStartTimeoutSeconds` | `600` | Each `hostPreStart` command is killed after this long together with everything it started, and `start` stops with the last 30 lines of its output |
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by the harness to a PR whose review findings outlived the last fix round; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
@@ -956,8 +957,8 @@ itself: it compares the image's creation time with the mtime of
 - **`Host mode needs gh as the git credential helper`.** Run `gh auth setup-git`
   on the loop machine once; the launcher checks for `gh auth git-credential`
   in the global `credential.helper`.
-- **The image build fails over ssh.** The launcher builds with an empty
-  `DOCKER_CONFIG`, so a locked login keychain cannot break the pull of the
+- **The image build fails over ssh.** The launcher builds (and runs
+  `hostPreStart`) with an empty `DOCKER_CONFIG`, so a locked login keychain cannot break the pull of the
   public base image; the active context's daemon still travels as
   `DOCKER_HOST`. A build that needs a private registry has to run by hand
   with the machine's own Docker credentials.
@@ -970,3 +971,10 @@ itself: it compares the image's creation time with the mtime of
 - **`hostPreStart command failed`.** The last 30 lines of the command's
   output follow the message; a command that hides its own output behind
   `>/dev/null` shows nothing, so drop the redirect.
+- **`hostPreStart command did not finish in N s`.** The command and every
+  process it started were killed. A `docker pull` that hangs without output
+  under a runner (launchd) usually waits on a macOS permission dialog for
+  Docker Desktop's credential helper; the launcher runs the commands without
+  that helper, so check that the command does not set its own
+  `DOCKER_CONFIG`. A first `supabase start` that pulls many images can need
+  more time: raise `hostPreStartTimeoutSeconds`.
