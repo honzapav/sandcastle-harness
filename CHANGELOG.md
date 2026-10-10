@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0
 
 - `hostPreStart` commands run with the same throwaway Docker config as the
   image build, without Docker Desktop's credential helper. Under a runner
