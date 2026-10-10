@@ -1324,6 +1324,12 @@ test("blocking or major findings start a fix round on the same branch, then a ne
     fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command,
     /--model 'claude-opus-5-5'/,
   );
+  // Implementation, review and fix: no phase loads an MCP server.
+  for (const call of seen)
+    assert.match(
+      call.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command,
+      /^claude --strict-mcp-config /,
+    );
   assert.match(fixPrompt, /for pr in 9; do gh pr view/);
   assert.match(fixPrompt, /fix round 1 of 2/);
   // The batch summary spans several lines; only each event's first one has the separator.

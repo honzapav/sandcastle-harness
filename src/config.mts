@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isLogin } from "./authors.mts";
-import { type EgressConfig, isEgressHost } from "./egress.mts";
+import { EGRESS_PORT, type EgressConfig, isEgressHost } from "./egress.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
@@ -186,7 +186,7 @@ export interface HarnessConfig {
   /**
    * Docker mode: the agent container reaches the outside only through an
    * allowlist proxy (egress.mts). `enabled` defaults to true; `allow` adds
-   * hosts to the defaults.
+   * hosts to the defaults; `hostPorts` opens single host TCP ports.
    */
   egress: EgressConfig;
 }
@@ -298,7 +298,7 @@ export const KNOWN_KEYS = {
   review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
   webhook: ["url", "secretKeychainService"],
-  egress: ["enabled", "allow"],
+  egress: ["enabled", "allow", "hostPorts"],
 } as const;
 
 function rejectUnknownKeys(
@@ -557,8 +557,9 @@ function telemetry(value: unknown): TelemetryConfig | undefined {
 }
 
 function egress(value: unknown): EgressConfig {
-  if (value === undefined) return { enabled: true, allow: [] };
-  if (!isRecord(value)) throw new ConfigError("egress must be an object with enabled and/or allow");
+  if (value === undefined) return { enabled: true, allow: [], hostPorts: [] };
+  if (!isRecord(value))
+    throw new ConfigError("egress must be an object with enabled, allow and/or hostPorts");
   rejectUnknownKeys(value, KNOWN_KEYS.egress, "egress");
   const enabled = value.enabled === undefined ? true : value.enabled;
   if (typeof enabled !== "boolean") throw new ConfigError("egress.enabled must be a boolean");
@@ -568,7 +569,25 @@ function egress(value: unknown): EgressConfig {
     throw new ConfigError(
       `egress.allow: not a host name (host, *.domain or .domain; no scheme, port or path): ${invalid.join(", ")}`,
     );
-  return { enabled, allow };
+  return { enabled, allow, hostPorts: hostPorts(value.hostPorts, enabled) };
+}
+
+function hostPorts(value: unknown, enabled: boolean): number[] {
+  if (value === undefined) return [];
+  if (
+    !Array.isArray(value) ||
+    value.some((p) => typeof p !== "number" || !Number.isInteger(p) || p < 1 || p > 65535)
+  )
+    throw new ConfigError("egress.hostPorts must be an array of TCP ports (1-65535)");
+  if (new Set(value).size !== value.length)
+    throw new ConfigError("egress.hostPorts lists a port twice");
+  if (value.includes(EGRESS_PORT))
+    throw new ConfigError(`egress.hostPorts cannot forward ${EGRESS_PORT}, the proxy's own port`);
+  if (!enabled && value.length > 0)
+    throw new ConfigError(
+      "egress.hostPorts needs the egress fence on; with egress.enabled false the container reaches the host directly",
+    );
+  return value as number[];
 }
 
 function trustedAuthors(value: unknown): string[] | undefined {

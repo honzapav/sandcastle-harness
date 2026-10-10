@@ -12,13 +12,20 @@ import { fileURLToPath } from "node:url";
 // that network and on the default bridge, and forwards only to allowed
 // hosts. A refusal is a 403 for the agent and a JSON line in
 // .sandcastle/logs/egress.log for the human; the supervisor sums the new
-// ones into loop.log after every agent run.
+// ones into loop.log after every agent run. The host itself is closed too,
+// except the ports a project lists in egress.hostPorts: the proxy forwards
+// each one as raw TCP (a scratch database on the host, say).
 
 export interface EgressConfig {
   /** Docker mode only; host mode has no container to fence. Default true. */
   enabled: boolean;
   /** Hosts the project adds to DEFAULT_EGRESS_ALLOW: `host`, `*.domain` or `.domain`. */
   allow: string[];
+  /**
+   * Host TCP ports the proxy forwards raw, each to the same port on the
+   * Docker host; the agent reaches them as `egress-proxy:<port>`. Default none.
+   */
+  hostPorts: number[];
 }
 
 /** What every loop needs: GitHub (git, gh, PRs), Claude Code, npm and crates.io. */
@@ -38,9 +45,11 @@ export const DEFAULT_EGRESS_ALLOW: readonly string[] = [
   "static.crates.io",
 ];
 
-const EGRESS_PORT = 3128;
+export const EGRESS_PORT = 3128;
 /** Name the agent container resolves the proxy by, on the internal network. */
-const EGRESS_ALIAS = "egress-proxy";
+export const EGRESS_ALIAS = "egress-proxy";
+/** The Docker host as the proxy container names it; host ports are forwarded there. */
+export const EGRESS_HOST_TARGET = "host.docker.internal";
 export const EGRESS_LOG_PATH = ".sandcastle/logs/egress.log";
 
 const HOST_RE =
@@ -69,13 +78,16 @@ export function effectiveAllowlist(egress: EgressConfig, telemetryEndpoint?: str
 /** The proxy variables of the agent container; every client the loop uses reads one of them. */
 export function egressProxyEnv(): Record<string, string> {
   const url = `http://${EGRESS_ALIAS}:${EGRESS_PORT}`;
+  // The alias itself is reached directly: an HTTP service on a forwarded host
+  // port must not be sent to the proxy, which would refuse it.
+  const noProxy = `localhost,127.0.0.1,${EGRESS_ALIAS}`;
   return {
     HTTPS_PROXY: url,
     HTTP_PROXY: url,
     https_proxy: url,
     http_proxy: url,
-    NO_PROXY: "localhost,127.0.0.1",
-    no_proxy: "localhost,127.0.0.1",
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
     // Node's own fetch ignores the proxy variables without it.
     NODE_USE_ENV_PROXY: "1",
   };
@@ -123,6 +135,8 @@ export interface EgressOptions {
   image: string;
   repoRoot: string;
   allow: string[];
+  /** egress.hostPorts; empty or unset: no forwarding, no host-gateway entry. */
+  hostPorts?: number[];
   docker?: DockerExec;
   /** Blocks for `ms`; the proxy start is polled synchronously. */
   pause?: (ms: number) => void;
@@ -133,6 +147,7 @@ const pauseSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuf
 export function createEgressRuntime(options: EgressOptions): EgressRuntime {
   const docker = options.docker ?? defaultDocker;
   const pause = options.pause ?? pauseSync;
+  const hostPorts = options.hostPorts ?? [];
   const network = egressNetworkName(options.project);
   const container = egressContainerName(options.project);
   const logPath = resolve(options.repoRoot, EGRESS_LOG_PATH);
@@ -154,6 +169,19 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
         return;
       attempt(["rm", "-f", container]);
       mkdirSync(dirname(logPath), { recursive: true });
+      // Docker Desktop names the host host.docker.internal on its own; Linux
+      // Docker Engine needs the host-gateway entry.
+      const hostForward =
+        hostPorts.length > 0
+          ? [
+              "--add-host",
+              `${EGRESS_HOST_TARGET}:host-gateway`,
+              "-e",
+              `EGRESS_HOST_PORTS=${hostPorts.join(",")}`,
+              "-e",
+              `EGRESS_HOST_TARGET=${EGRESS_HOST_TARGET}`,
+            ]
+          : [];
       docker([
         "run",
         "-d",
@@ -172,6 +200,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
         `EGRESS_PORT=${EGRESS_PORT}`,
         "-e",
         "EGRESS_LOG=/egress/logs/egress.log",
+        ...hostForward,
         "--entrypoint",
         "node",
         options.image,

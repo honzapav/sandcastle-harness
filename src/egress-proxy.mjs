@@ -6,9 +6,14 @@
 // line in the refusal log. Plain JavaScript without dependencies, so the
 // image's own node runs it.
 //
+// Each port of EGRESS_HOST_PORTS is forwarded as raw TCP to the same port on
+// EGRESS_HOST_TARGET (the Docker host), so the agent reaches a host service
+// such as a scratch database as `egress-proxy:<port>`, and no other host port.
+//
 // Env: EGRESS_ALLOW (comma-separated hosts, `*.example.com` or
 // `.example.com` for subdomains), EGRESS_PORT (default 3128), EGRESS_LOG
-// (refusal log path; unset: stderr only).
+// (refusal log path; unset: stderr only), EGRESS_HOST_PORTS (comma-separated
+// ports; unset: none), EGRESS_HOST_TARGET (default host.docker.internal).
 
 import { appendFileSync } from "node:fs";
 import http from "node:http";
@@ -105,6 +110,17 @@ export function createEgressProxy({ allow, log }) {
   return server;
 }
 
+/** Raw TCP to `host:port`, both ways; a target that does not answer drops the client. */
+export function createHostForwarder({ host, port }) {
+  return net.createServer((client) => {
+    const upstream = net.connect(port, host);
+    client.pipe(upstream);
+    upstream.pipe(client);
+    upstream.on("error", () => client.destroy());
+    client.on("error", () => upstream.destroy());
+  });
+}
+
 const isMain = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
 if (isMain) {
   const allow = (process.env.EGRESS_ALLOW ?? "").split(",").filter((entry) => entry.trim());
@@ -123,7 +139,21 @@ if (isMain) {
       }
     },
   });
-  // stdout: the harness polls `docker logs` for this line, which keeps the streams apart.
-  server.listen(port, () => console.log(`egress proxy on :${port}, allow ${allow.join(", ")}`));
+  const hostTarget = process.env.EGRESS_HOST_TARGET ?? "host.docker.internal";
+  const hostPorts = (process.env.EGRESS_HOST_PORTS ?? "")
+    .split(",")
+    .filter((entry) => entry.trim())
+    .map(Number);
+  const listening = (srv, p) => new Promise((done) => srv.listen(p, done));
+  // stdout: the harness polls `docker logs` for this line, which keeps the
+  // streams apart. It comes once every listener is up.
+  Promise.all([
+    listening(server, port),
+    ...hostPorts.map((p) => listening(createHostForwarder({ host: hostTarget, port: p }), p)),
+  ]).then(() => {
+    const forwards =
+      hostPorts.length > 0 ? `; host ports ${hostPorts.join(", ")} to ${hostTarget}` : "";
+    console.log(`egress proxy on :${port}, allow ${allow.join(", ")}${forwards}`);
+  });
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => process.exit(0));
 }

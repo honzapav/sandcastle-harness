@@ -1,6 +1,6 @@
 import { AGENT_REPO_PATH } from "./agentrepo.mts";
 import { CONFIG_PATH, claudeAccountOrder, type HarnessConfig } from "./config.mts";
-import { EGRESS_LOG_PATH, effectiveAllowlist } from "./egress.mts";
+import { EGRESS_ALIAS, EGRESS_LOG_PATH, effectiveAllowlist } from "./egress.mts";
 import { SANDCASTLE_PACKAGE_PATH } from "./install.mts";
 import { notifyLine } from "./notify.mts";
 import { resolveModelPrice } from "./pricing.mts";
@@ -54,9 +54,17 @@ function telemetryLine(config: HarnessConfig): string {
 }
 
 function egressLine(config: HarnessConfig): string {
-  if (config.sandbox === "host") return "Egress: not fenced (host mode has no container).";
+  const ports = config.egress.hostPorts;
+  if (config.sandbox === "host")
+    return ports.length > 0
+      ? "Egress: not fenced (host mode has no container); egress.hostPorts is ignored, the agent reaches localhost directly."
+      : "Egress: not fenced (host mode has no container).";
   if (!config.egress.enabled) return 'Egress: open ("egress": {"enabled": false} in the config).';
-  return `Egress: allowlist proxy, the container reaches only ${effectiveAllowlist(config.egress, config.telemetry?.endpoint).join(", ")}; refusals in ${EGRESS_LOG_PATH}.`;
+  const hostPorts =
+    ports.length > 0
+      ? `; host port${ports.length === 1 ? "" : "s"} ${ports.join(", ")} open to the agent as ${ports.map((p) => `${EGRESS_ALIAS}:${p}`).join(", ")} (raw TCP to the Docker host), no other host port`
+      : "";
+  return `Egress: allowlist proxy, the container reaches only ${effectiveAllowlist(config.egress, config.telemetry?.endpoint).join(", ")}${hostPorts}; refusals in ${EGRESS_LOG_PATH}.`;
 }
 
 function sandboxSecretsLine(config: HarnessConfig): string {

@@ -1,4 +1,5 @@
 import type { Server } from "node:http";
+import type { Server as NetServer } from "node:net";
 
 export interface Refusal {
   time: string;
@@ -13,3 +14,4 @@ export function createEgressProxy(options: {
   allow: readonly string[];
   log: (refusal: Refusal) => void;
 }): Server;
+export function createHostForwarder(options: { host: string; port: number }): NetServer;

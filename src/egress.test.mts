@@ -11,12 +11,18 @@ import { ConfigError, normalizeConfig } from "./config.mts";
 import {
   createEgressRuntime,
   DEFAULT_EGRESS_ALLOW,
+  EGRESS_HOST_TARGET,
   EGRESS_LOG_PATH,
   effectiveAllowlist,
   egressProxyEnv,
   summarizeRefusals,
 } from "./egress.mts";
-import { createEgressProxy, hostAllowed, parseAuthority } from "./egress-proxy.mjs";
+import {
+  createEgressProxy,
+  createHostForwarder,
+  hostAllowed,
+  parseAuthority,
+} from "./egress-proxy.mjs";
 
 test("hostAllowed matches exact hosts and subdomains of wildcard entries only", () => {
   const allow = ["github.com", "*.githubusercontent.com", ".crates.io"];
@@ -112,11 +118,11 @@ test("the proxy forwards plain HTTP to an allowed host and refuses any other", a
 
 test("egress is on by default, and allow takes host names only", () => {
   const base = { project: "p", keychain: { githubToken: "t" } };
-  assert.deepEqual(normalizeConfig(base).egress, { enabled: true, allow: [] });
+  assert.deepEqual(normalizeConfig(base).egress, { enabled: true, allow: [], hostPorts: [] });
   assert.deepEqual(
     normalizeConfig({ ...base, egress: { enabled: false, allow: ["*.supabase.co", "pypi.org"] } })
       .egress,
-    { enabled: false, allow: ["*.supabase.co", "pypi.org"] },
+    { enabled: false, allow: ["*.supabase.co", "pypi.org"], hostPorts: [] },
   );
   for (const bad of ["https://pypi.org", "pypi.org:443", "pypi.org/simple", "*"]) {
     assert.throws(
@@ -131,7 +137,7 @@ test("egress is on by default, and allow takes host names only", () => {
 
 test("the effective allowlist adds the telemetry host and the project's hosts to the defaults", () => {
   const list = effectiveAllowlist(
-    { enabled: true, allow: ["pypi.org", "GitHub.com"] },
+    { enabled: true, allow: ["pypi.org", "GitHub.com"], hostPorts: [] },
     "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
   );
   for (const host of DEFAULT_EGRESS_ALLOW) assert.ok(list.includes(host), host);
@@ -250,4 +256,95 @@ test("a proxy that never says it listens fails ensure with the container name", 
     pause: () => {},
   });
   assert.throws(() => runtime.ensure(), /sandcastle-egress-proxy-p did not start/);
+});
+
+test("egress.hostPorts takes distinct TCP ports, never the proxy's own, and needs the fence on", () => {
+  const base = { project: "p", keychain: { githubToken: "t" } };
+  assert.deepEqual(normalizeConfig({ ...base, egress: { hostPorts: [54322, 54321] } }).egress, {
+    enabled: true,
+    allow: [],
+    hostPorts: [54322, 54321],
+  });
+  for (const bad of [[0], [65536], [1.5], ["54322"], [54322, 54322], [3128], "54322"]) {
+    assert.throws(
+      () => normalizeConfig({ ...base, egress: { hostPorts: bad } }),
+      (e: unknown) => e instanceof ConfigError && /egress\.hostPorts/.test((e as Error).message),
+      JSON.stringify(bad),
+    );
+  }
+  assert.throws(
+    () => normalizeConfig({ ...base, egress: { enabled: false, hostPorts: [54322] } }),
+    /egress\.hostPorts/,
+  );
+});
+
+test("a host port forwarder passes raw TCP both ways to its target", async () => {
+  const upstream = net.createServer((socket) => socket.pipe(socket));
+  const upstreamPort = await listen(upstream);
+  const forwarder = createHostForwarder({ host: "127.0.0.1", port: upstreamPort });
+  const forwardPort = await listen(forwarder);
+  try {
+    const socket = net.connect(forwardPort, "127.0.0.1");
+    await once(socket, "connect");
+    socket.write(Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]));
+    const [chunk] = (await once(socket, "data")) as [Buffer];
+    assert.deepEqual([...chunk], [0, 0, 0, 8, 4, 210, 22, 47]);
+    socket.destroy();
+  } finally {
+    forwarder.close();
+    upstream.close();
+  }
+});
+
+test("a host port forwarder drops the client when the target is down", async () => {
+  const closed = net.createServer();
+  const deadPort = await listen(closed);
+  closed.close();
+  await once(closed, "close");
+  const forwarder = createHostForwarder({ host: "127.0.0.1", port: deadPort });
+  const forwardPort = await listen(forwarder);
+  try {
+    const socket = net.connect(forwardPort, "127.0.0.1");
+    socket.on("error", () => {});
+    await once(socket, "close");
+  } finally {
+    forwarder.close();
+  }
+});
+
+test("the agent reaches the proxy alias directly, not through the proxy", () => {
+  const env = egressProxyEnv();
+  assert.match(env.NO_PROXY, /(^|,)egress-proxy(,|$)/);
+  assert.equal(env.no_proxy, env.NO_PROXY);
+});
+
+test("host ports go to the proxy container with a host-gateway entry; without them, nothing", () => {
+  const runArgs = (hostPorts?: number[]) => {
+    let args: string[] = [];
+    createEgressRuntime({
+      project: "p",
+      image: "i",
+      repoRoot: mkdtempSync(join(tmpdir(), "egress-")),
+      allow: ["github.com"],
+      hostPorts,
+      docker: (a) => {
+        if (a[0] === "run") args = a;
+        if (a[0] === "logs") return "egress proxy on :3128";
+        return "";
+      },
+      pause: () => {},
+    }).ensure();
+    return args;
+  };
+  const withPorts = runArgs([54322, 54321]);
+  assert.ok(withPorts.includes("EGRESS_HOST_PORTS=54322,54321"));
+  assert.ok(withPorts.includes(`EGRESS_HOST_TARGET=${EGRESS_HOST_TARGET}`));
+  const addHost = withPorts.indexOf("--add-host");
+  assert.ok(addHost > 0);
+  assert.equal(withPorts[addHost + 1], `${EGRESS_HOST_TARGET}:host-gateway`);
+  // The image is the last-but-one argument; every option precedes it.
+  assert.ok(addHost < withPorts.indexOf("i"));
+  const without = runArgs();
+  assert.ok(!without.includes("--add-host"));
+  assert.ok(!without.some((a) => a.startsWith("EGRESS_HOST_PORTS=")));
 });
