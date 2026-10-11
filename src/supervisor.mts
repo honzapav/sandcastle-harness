@@ -1345,12 +1345,14 @@ export async function runSupervisor(
     }
   }
 
-  // Ready for review only after a batch that ended well, and only the draft
-  // this start opened: a stop leaves the draft, a resumed PR keeps its state.
+  // Ready for review only after a batch that ended well: the draft this
+  // start opened, or a resumed PR with the agent label (a start that stopped
+  // earlier opened it). A stop leaves the draft; an unlabelled resumed PR,
+  // the agent's or a human's, keeps its state.
   function readyBatchPr(): void {
-    if (!openedDraft || !batchPr) return;
+    if (!trackPr || !batchPr) return;
     try {
-      if (markBatchPrReady(ghBatch, batchPr.number))
+      if (markBatchPrReady(ghBatch, batchPr.number, openedDraft ? undefined : config.labels.agent))
         log(`PR #${batchPr.number} marked ready for review.`);
     } catch (e) {
       log(`Could not mark PR #${batchPr.number} ready for review: ${(e as Error).message}`);

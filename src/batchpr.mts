@@ -4,8 +4,8 @@ import { execFileSync } from "node:child_process";
 // harness's, not the agent's first issue's: a draft opens when the batch
 // starts, so the PR and its URL exist from the first event on (the webhook
 // carries it), every finished issue adds its `Closes #<n>` line, and after a
-// batch that ended well the draft this start opened is marked ready for
-// review. GitHub refuses a PR without commits, so a new batch branch starts
+// batch that ended well the draft is marked ready for review (a resumed one
+// only when it carries the agent label). GitHub refuses a PR without commits, so a new batch branch starts
 // with an empty commit on mainBranch, made through the API. Every call goes
 // through `gh` (or git), which throws on failure with its stderr; the
 // supervisor logs and carries on, and the agent opens the PR as before.
@@ -233,13 +233,19 @@ export function syncCloses(gh: Gh, pr: number, issues: number[]): number[] {
   return issues.filter((issue) => !hasCloses(body, issue));
 }
 
-/** Marks a draft that closes at least one issue ready for review; true when it did. */
-export function markBatchPrReady(gh: Gh, pr: number): boolean {
-  const view = JSON.parse(gh(["pr", "view", String(pr), "--json", "isDraft,body"])) as {
+/**
+ * Marks a draft that closes at least one issue ready for review; true when
+ * it did. With `label`, only a draft that carries it: a resumed PR is the
+ * batch's own only when it has the agent label.
+ */
+export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
+  const view = JSON.parse(gh(["pr", "view", String(pr), "--json", "isDraft,body,labels"])) as {
     isDraft?: boolean;
     body?: string;
+    labels?: { name?: string }[];
   };
   if (!view.isDraft || !/\bcloses\s+#\d+/i.test(view.body ?? "")) return false;
+  if (label !== undefined && !(view.labels ?? []).some((l) => l.name === label)) return false;
   gh(["pr", "ready", String(pr)]);
   return true;
 }
