@@ -1352,13 +1352,7 @@ export async function runSupervisor(
   function readyBatchPr(): void {
     if (!trackPr || !batchPr) return;
     try {
-      if (
-        markBatchPrReady(
-          ghBatch,
-          batchPr.number,
-          openedDraft ? undefined : config.labels.agent,
-        )
-      )
+      if (markBatchPrReady(ghBatch, batchPr.number, openedDraft ? undefined : config.labels.agent))
         log(`PR #${batchPr.number} marked ready for review.`);
     } catch (e) {
       log(`Could not mark PR #${batchPr.number} ready for review: ${(e as Error).message}`);
