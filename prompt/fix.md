@@ -17,6 +17,11 @@ You are the implementing agent in fix round {{FIX_ROUND}} of {{FIX_ROUNDS}}. The
 {{INSTRUCTIONS_NOTE}}
 
 1. Fix every `blocking` and every `major` finding of the last review, and every failed check. Leave `minor` findings as they are.
+   Fix the class of bug a finding belongs to, not only the input it reports:
+   - Name the assumption that does not hold (for example "a list item ends where the indentation ends"). The reported input is one case of it.
+   - List the other cases of that class and cover them with a table test, input to expected output. Take each expected output from an independent source (a parser, a renderer, a spec, the previous implementation), never from your own code.
+   - Where the fix would add an exception to a hand-written heuristic (a regex, indentation, text search), replace the heuristic with a tool that knows the structure (a parser, an AST, a platform API). Keep the heuristic only when no such tool exists, and say why in the comment of step 5.
+   - Before you push, give a subagent with none of your context the PR, the finding and your diff, and ask it for an input on which the fix fails. Fix what it finds and ask again. Say in the comment of step 5 what it found.
 2. A finding you can show is wrong: change no code for it; answer it in the comment of step 5 with the evidence (the command and the line it printed). A finding that needs a decision only a human can make: change no code for it; answer it `not fixed: needs a human decision`, followed by the decision written as "Decisions" below asks. A PR still carrying such a finding after the last round goes to the merge pass and then to a human, and that comment is what the human decides from.
 3. The checked-out branch is the batch branch. A PR from another head branch: `git fetch origin <head> && git worktree add /tmp/pr-<PR> FETCH_HEAD`, work and run the gate there, push with `git push origin HEAD:<head>`, then `git worktree remove --force /tmp/pr-<PR>`. Never run `git worktree prune` or remove any other worktree. Never open a new PR, never push to `{{MAIN_BRANCH}}`.
 4. Run the project's gate before you commit and never commit a red gate. Commit as `{{COMMIT_PREFIX}}: fix(review): <summary>` naming the PR (`PR #<N>`), then push. When a fix changes what the PR body claims (an evidence line, a `Not verified` item), update the body with `gh pr edit <PR> --body-file <file>`.
@@ -24,7 +29,7 @@ You are the implementing agent in fix round {{FIX_ROUND}} of {{FIX_ROUNDS}}. The
 
 ## Rules
 
-- Scope is the findings. No new features, no refactors the review did not ask for, no issue other than the PRs' own.
+- Scope is the findings. No new features, no refactors the review did not ask for, no issue other than the PRs' own. Replacing a heuristic a finding exposed (step 1) is part of the fix, not a refactor.
 - Never merge, never close or reopen an issue, never remove a label, never tag or release. Do not file issues for the findings.
 - Subagents (the `Agent` tool) may take a finding each when they touch different files; run them in the foreground, never with `run_in_background`. The gate, the commits, the push and the comments are yours.
 - Tests wait for a signal, an event or an injected clock, never for a fixed sleep.
