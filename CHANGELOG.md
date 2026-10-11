@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- A fix round fixes the class of bug a finding belongs to, not only the
+  reported input: it names the broken assumption, covers the other cases
+  with a table test checked against an independent source, replaces a
+  hand-written heuristic with a parser where one exists, and has a subagent
+  without its context look for an input that breaks the fix before pushing.
+  Fix rounds that patched one input at a time kept drawing a new finding
+  for the next case of the same bug.
+
 ## 0.21.1
 
 - The egress proxy no longer exits when a client hangs up on a refused
