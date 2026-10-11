@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.22.0
 
 - A fix round fixes the class of bug a finding belongs to, not only the
   reported input: it names the broken assumption, covers the other cases
