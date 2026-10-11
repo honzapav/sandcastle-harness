@@ -194,9 +194,9 @@ batch PR instead:
 - After every finished issue the harness appends a `Closes #<N>` line for
   each issue the batch closed that the body lacks.
 - After a batch that ends well (`batch-summary` with `ok`: backlog done) it
-  marks the draft it opened in this start ready for review, if the body
-  closes at least one issue. A stop, a failure or a signal leaves the draft
-  a draft.
+  marks the batch PR ready for review, if the body closes at least one
+  issue: the draft it opened in this start, or a reused PR that carries
+  `labels.agent`. A stop, a failure or a signal leaves the draft a draft.
 
 Every step is bookkeeping: a `gh` or `git` failure (60 s timeout each) is
 logged with gh's error text and the agent opens the PR as it would without

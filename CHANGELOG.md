@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A batch that ends well marks its PR ready for review also when an earlier start opened the draft and this start resumed it. Before, only a draft opened in the same start was marked ready, so a batch restarted after a failure stayed a draft and the merge pass never took it. A reused PR qualifies only with the agent label; one the agent or a human opened without it keeps its state.
+
 ## 0.22.0
 
 - A fix round fixes the class of bug a finding belongs to, not only the

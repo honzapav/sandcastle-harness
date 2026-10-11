@@ -2292,7 +2292,7 @@ test("a stop leaves the draft a draft", async () => {
   assert.deepEqual(ghCalls.filter(isPrCall("ready")), []);
 });
 
-test("an open PR of the batch branch is reused, gets its Closes lines, and keeps its draft state", async () => {
+test("an open PR of the batch branch is reused, gets its Closes lines, and without the agent label keeps its draft state", async () => {
   const root = makeRepoRoot();
   const { config } = webhookConfig(root);
   const ghCalls: string[][] = [];
@@ -2322,6 +2322,39 @@ test("an open PR of the batch branch is reused, gets its Closes lines, and keeps
     readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8"),
     /The harness tracks this branch's PR #9\./,
   );
+});
+
+test("a resumed batch PR with the agent label is marked ready after a good end", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  const base = batchGh(ghCalls);
+  await withHookSecret(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ...hookDeps,
+        gh: () => {},
+        ghOutput: (args) => {
+          const joined = args.join(" ");
+          if (joined.startsWith("pr list --head")) {
+            ghCalls.push(args);
+            return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]';
+          }
+          if (joined.startsWith("pr view 9 --json isDraft,body,labels")) {
+            ghCalls.push(args);
+            return '{"isDraft":true,"body":"x\\n\\nCloses #3","labels":[{"name":"agent"}]}';
+          }
+          return base(args);
+        },
+        commitMessage: () => "RALPH: x\n\nCloses #3",
+        runAgent: async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.ok(!ghCalls.some(isPrCall("create")));
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), [["pr", "ready", "9"]]);
 });
 
 function hostWebhookConfig() {

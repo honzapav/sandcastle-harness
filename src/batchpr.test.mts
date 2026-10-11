@@ -242,3 +242,16 @@ test("the draft is marked ready at the end when it closes an issue", () => {
   assert.equal(markBatchPrReady(already.gh, 9), false);
   assert.ok(!already.calls.some((c) => c[1] === "ready"));
 });
+
+test("with a label, only a draft that carries it is marked ready", () => {
+  const labelled = fakeGh([
+    ["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[{"name":"agent"}]}'],
+    ["pr ready 9", ""],
+  ]);
+  assert.equal(markBatchPrReady(labelled.gh, 9, "agent"), true);
+  assert.deepEqual(labelled.calls.at(-1), ["pr", "ready", "9"]);
+
+  const bare = fakeGh([["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[]}']]);
+  assert.equal(markBatchPrReady(bare.gh, 9, "agent"), false);
+  assert.ok(!bare.calls.some((c) => c[1] === "ready"));
+});
