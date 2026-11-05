@@ -29,6 +29,7 @@ import {
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
+  resetHostPostStopClaim,
   runHostPostStop,
   runHostPreStartCommands,
 } from "./host.mts";
@@ -479,6 +480,10 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
   if (sessionAlive(config)) {
     throw new StartError(`Session ${socket(config)} is already running: sandcastle-loop watch`);
   }
+  // A new loop's claim is free before its stack comes up: a `stop` that
+  // kills the session before the supervisor reaches its own reset (still
+  // importing, no signal listener yet) must not find the last loop's claim.
+  resetHostPostStopClaim();
   await runHostPreStart(config);
   mkdirSync(".sandcastle/logs", { recursive: true });
 

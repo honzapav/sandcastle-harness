@@ -378,6 +378,24 @@ export async function runSupervisor(
   const config = applyEnvOverrides(baseConfig);
   // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
   resetHostPostStopClaim(repoRoot);
+  // The loop end in progress: every way out waits for it instead of starting
+  // a second one (a signal during the normal end's hostPostStop, say).
+  let ending: Promise<void> | undefined;
+  // Set once everything the batch summary reads exists; a loop that ends
+  // before that sends no summary, as it never did, but runs hostPostStop.
+  let summaryReady = false;
+  // The stack hostPreStart brought up is already running, so a signal ends
+  // the loop through its one end (stopBySignal) from here on: setup, a
+  // --review-only start and the runs alike. Node holds a signal that has a
+  // listener until the next await, and the first await comes after the
+  // notifier and lastRunId the handler reads are set.
+  const onStopSignal =
+    deps.onStopSignal ??
+    ((handler: (signal: string) => Promise<void>) => {
+      for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const)
+        process.once(signal, () => void handler(signal));
+    });
+  onStopSignal((signal) => stopBySignal(signal));
   // Docker mode: the agent works in a clone of its own (agentrepo.mts), never
   // in the host repo's .git. Its git dir is writable from the container, so
   // every git call of this process and of sandcastle's on the host (they
@@ -524,6 +542,7 @@ export async function runSupervisor(
     log(
       `The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`,
     );
+    await finishLoop("stopped before the first run", lastRunId);
     exit(1);
   }
 
@@ -545,6 +564,7 @@ export async function runSupervisor(
     log(
       "No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
     );
+    await finishLoop("stopped before the first run", lastRunId);
     exit(1);
   }
   log(trusted.description);
@@ -1364,17 +1384,48 @@ export async function runSupervisor(
 
   // The one end of the loop, whatever stopped it: the batch summary goes out
   // first, so the phone sees where the batch stands before the host cleanup
-  // (which may take a while) starts.
-  async function finishLoop(outcome: string, runId: string, ok = false): Promise<void> {
-    await sendBatchSummary(outcome, runId, ok);
-    if (config.hostPostStop.length === 0) return;
-    await runHostPostStop(config.hostPostStop, {
-      repoRoot,
-      env: hostCommandEnv(),
-      timeoutSeconds: config.hostPostStopTimeoutSeconds,
-      log,
-      notify: (event, message) => notifier.send(event, message, runId),
-    });
+  // (which may take a while) starts. A second caller gets the end already in
+  // progress, so one loop sends one summary and waits for its hostPostStop.
+  function finishLoop(outcome: string, runId: string, ok = false): Promise<void> {
+    ending ??= (async () => {
+      if (summaryReady) await sendBatchSummary(outcome, runId, ok);
+      if (config.hostPostStop.length === 0) return;
+      // Every way out awaits this promise and exits after it, so it never
+      // rejects: a hostPostStop that cannot even start (no claim file, no
+      // docker config) is a failure like any other, logged and notified.
+      try {
+        await runHostPostStop(config.hostPostStop, {
+          repoRoot,
+          env: hostCommandEnv(),
+          timeoutSeconds: config.hostPostStopTimeoutSeconds,
+          log,
+          notify: (event, message) => notifier.send(event, message, runId),
+        });
+      } catch (e) {
+        const message = `hostPostStop could not run: ${(e as Error).message}`;
+        log(message);
+        await notifier.send("host-post-stop-failed", message, runId);
+      }
+    })();
+    return ending;
+  }
+
+  // A stop by signal (sandcastle-loop stop kills the tmux session) still
+  // tells the phone where the batch stands and takes the stack down. A
+  // signal during an end already under way waits for that end: exiting
+  // would cut its hostPostStop short.
+  async function stopBySignal(signal: string): Promise<void> {
+    const code = signal === "SIGINT" ? 130 : 143;
+    if (ending) {
+      log(`${signal} while the loop was ending; waiting for that end.`);
+      await ending;
+      exit(code);
+    }
+    const message = `Stopped by ${signal}.`;
+    log(message);
+    await notifier.send("stopped", message, lastRunId);
+    await finishLoop(`stopped by ${signal}`, lastRunId);
+    exit(code);
   }
 
   // One message at the end of the loop: what merged, what waits and on what.
@@ -1491,32 +1542,19 @@ export async function runSupervisor(
       every: deps.every,
     });
 
+  if (reviewOnly && !config.review) {
+    log("--review-only was given but the config has no 'review' block.");
+    await finishLoop("stopped before the review", "review");
+    exit(1);
+  }
+  summaryReady = true;
+
   if (reviewOnly) {
-    if (!config.review) {
-      log("--review-only was given but the config has no 'review' block.");
-      exit(1);
-    }
     if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
     await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
     await finishLoop("review-only start finished", "review", true);
     exit(0);
   }
-
-  // A stop by signal (sandcastle-loop stop kills the tmux session) still
-  // tells the phone where the batch stands.
-  const onStopSignal =
-    deps.onStopSignal ??
-    ((handler: (signal: string) => Promise<void>) => {
-      for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const)
-        process.once(signal, () => void handler(signal));
-    });
-  onStopSignal(async (signal) => {
-    const message = `Stopped by ${signal}.`;
-    log(message);
-    await notifier.send("stopped", message, lastRunId);
-    await finishLoop(`stopped by ${signal}`, lastRunId);
-    exit(signal === "SIGINT" ? 130 : 143);
-  });
 
   // With the webhook on and a backlog at start, the harness keeps the batch
   // PR: a draft opens now, so the webhook reports it from the first event

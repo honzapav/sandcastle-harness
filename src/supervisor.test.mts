@@ -1952,6 +1952,191 @@ test("a stop by signal runs hostPostStop too, once", async () => {
   assert.equal(readFileSync(mark, "utf8"), "down\n");
 });
 
+// Every way out of the loop runs hostPostStop: the stack hostPreStart
+// brought up is running before the supervisor's first line. One row per way
+// out that does not go through the runs: a signal during a --review-only
+// start, a stop before the first run, a --review-only start without a review.
+test("hostPostStop runs on every loop end before the runs, a signal during --review-only included", async () => {
+  type Row = {
+    name: string;
+    reviewOnly: boolean;
+    review: boolean;
+    signal?: string;
+    ghFails?: boolean;
+    code: number;
+    events: string[];
+  };
+  const rows: Row[] = [
+    {
+      name: "signal during the review of a --review-only start",
+      reviewOnly: true,
+      review: true,
+      signal: "SIGTERM",
+      code: 143,
+      events: ["review-started", "stopped", "batch-summary"],
+    },
+    {
+      name: "SIGINT during the review of a --review-only start",
+      reviewOnly: true,
+      review: true,
+      signal: "SIGINT",
+      code: 130,
+      events: ["review-started", "stopped", "batch-summary"],
+    },
+    {
+      name: "--review-only without a review block",
+      reviewOnly: true,
+      review: false,
+      code: 1,
+      events: [],
+    },
+    {
+      name: "no trusted issue author",
+      reviewOnly: false,
+      review: false,
+      ghFails: true,
+      code: 1,
+      events: [],
+    },
+  ];
+  for (const row of rows) {
+    const root = makeRepoRoot();
+    const events = join(root, "events.txt");
+    const mark = join(root, "post-stop.txt");
+    const base = row.review
+      ? reviewConfig(root, "run", events)
+      : normalizeConfig({
+          review: false,
+          project: "testproj",
+          keychain: { githubToken: "test.github" },
+          maxRuns: 1,
+          notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
+        });
+    const config = { ...base, hostPostStop: [`echo down >> ${mark}`] };
+    let onStop: ((signal: string) => Promise<void>) | undefined;
+    let stopExit: unknown;
+    if (row.reviewOnly) process.env.SANDCASTLE_REVIEW_ONLY = "1";
+    try {
+      await assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...(row.ghFails
+            ? {
+                ghOutput: () => {
+                  throw new Error("gh: not logged in");
+                },
+              }
+            : {}),
+          onStopSignal: (handler) => {
+            onStop = handler;
+          },
+          runAgent: async () => {
+            if (row.signal)
+              await onStop?.(row.signal).catch((e: unknown) => {
+                stopExit = e;
+              });
+            return {
+              stdout: "",
+              completionSignal: REVIEW_DONE_SIGNAL,
+              iterations: [{}],
+              commits: [],
+            };
+          },
+        }),
+        (e: unknown) => e instanceof ExitError,
+        row.name,
+      );
+    } finally {
+      delete process.env.SANDCASTLE_REVIEW_ONLY;
+    }
+    if (row.signal)
+      assert.ok(stopExit instanceof ExitError && stopExit.code === row.code, row.name);
+    assert.equal(readFileSync(mark, "utf8"), "down\n", row.name);
+    assert.deepEqual(
+      eventLines(events)
+        .filter((l) => l.includes("|"))
+        .map((l) => l.split("|")[0])
+        // After the signal's own end the test's runAgent returns and logs on; only what came first counts.
+        .slice(0, row.signal ? row.events.length : undefined),
+      row.events,
+      row.name,
+    );
+  }
+});
+
+test("the signal handler is in place before the supervisor's first setup step", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const order: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      openPullRequestHeads: () => {
+        order.push("setup");
+        return [];
+      },
+      ghOutput: (args) => {
+        order.push("setup");
+        return baseDeps.ghOutput(args);
+      },
+      onStopSignal: () => {
+        order.push("signal handler");
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.equal(order[0], "signal handler");
+});
+
+test("a signal during the loop's own end waits for its hostPostStop and sends no second summary", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: [`echo up >> ${mark}`, `sleep 2; echo down >> ${mark}`],
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  let signalled: Promise<unknown> | undefined;
+  // The signal arrives while the first hostPostStop command has run and the second is running.
+  const poll = setInterval(() => {
+    if (signalled || !existsSync(mark)) return;
+    signalled = (onStop?.("SIGHUP") ?? Promise.resolve()).then(
+      () => undefined,
+      (e: unknown) => ({ exit: e, mark: readFileSync(mark, "utf8") }),
+    );
+  }, 10);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: (handler) => {
+          onStop = handler;
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    clearInterval(poll);
+  }
+  const stopped = (await signalled) as { exit: unknown; mark: string } | undefined;
+  assert.ok(stopped, "the signal arrived during hostPostStop");
+  assert.ok(stopped.exit instanceof ExitError && stopped.exit.code === 143);
+  // The handler exited only after the second command had finished.
+  assert.equal(stopped.mark, "up\ndown\n");
+  assert.equal(readFileSync(mark, "utf8"), "up\ndown\n");
+  assert.deepEqual(
+    eventLines(events).filter((l) => l.startsWith("batch-summary") || l.startsWith("stopped")),
+    ["batch-summary 1/1"],
+  );
+});
+
 test("docker mode starts the egress proxy before every agent run and logs what it refused", async () => {
   const root = makeRepoRoot();
   const { config } = makeConfig(root, 2);
