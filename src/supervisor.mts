@@ -56,6 +56,7 @@ import {
   effectiveAllowlist,
   egressProxyEnv,
 } from "./egress.mts";
+import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.mts";
 import { installedHarnessVersion } from "./install.mts";
 import { closedIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
@@ -375,6 +376,8 @@ export async function runSupervisor(
   const now = deps.now ?? Date.now;
   const loopStartedAt = new Date(now());
   const config = applyEnvOverrides(baseConfig);
+  // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
+  resetHostPostStopClaim(repoRoot);
   // Docker mode: the agent works in a clone of its own (agentrepo.mts), never
   // in the host repo's .git. Its git dir is writable from the container, so
   // every git call of this process and of sandcastle's on the host (they
@@ -502,7 +505,7 @@ export async function runSupervisor(
         : `maxHours=${config.maxHours} reached; stopping. The remaining backlog needs manual review.`;
     log(message);
     await notifier.send("stopped", message, lastRunId);
-    await sendBatchSummary("stopped at maxHours", lastRunId);
+    await finishLoop("stopped at maxHours", lastRunId);
     return true;
   };
   const price = resolveModelPrice(config.model, config.pricing);
@@ -821,7 +824,7 @@ export async function runSupervisor(
     const message = "No Claude account left: every token was rejected; stopping.";
     log(message);
     await notify("stopped", message);
-    await sendBatchSummary("stopped, no Claude account left", lastRunId);
+    await finishLoop("stopped, no Claude account left", lastRunId);
     return exit(1);
   }
 
@@ -833,7 +836,7 @@ export async function runSupervisor(
         "Seventh consecutive limit wait without an agent call finishing: false limit detection or a stuck state; stopping.";
       log(message);
       await notify("stopped", message);
-      await sendBatchSummary("stopped after seven limit waits in a row", lastRunId);
+      await finishLoop("stopped after seven limit waits in a row", lastRunId);
       exit(1);
     }
     const waitMs = Math.max(pick.until - now(), 0);
@@ -1359,6 +1362,21 @@ export async function runSupervisor(
     }
   }
 
+  // The one end of the loop, whatever stopped it: the batch summary goes out
+  // first, so the phone sees where the batch stands before the host cleanup
+  // (which may take a while) starts.
+  async function finishLoop(outcome: string, runId: string, ok = false): Promise<void> {
+    await sendBatchSummary(outcome, runId, ok);
+    if (config.hostPostStop.length === 0) return;
+    await runHostPostStop(config.hostPostStop, {
+      repoRoot,
+      env: hostCommandEnv(),
+      timeoutSeconds: config.hostPostStopTimeoutSeconds,
+      log,
+      notify: (event, message) => notifier.send(event, message, runId),
+    });
+  }
+
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
     runLog.append({ type: "loop-end", outcome });
@@ -1480,7 +1498,7 @@ export async function runSupervisor(
     }
     if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
     await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
-    await sendBatchSummary("review-only start finished", "review", true);
+    await finishLoop("review-only start finished", "review", true);
     exit(0);
   }
 
@@ -1496,7 +1514,7 @@ export async function runSupervisor(
     const message = `Stopped by ${signal}.`;
     log(message);
     await notifier.send("stopped", message, lastRunId);
-    await sendBatchSummary(`stopped by ${signal}`, lastRunId);
+    await finishLoop(`stopped by ${signal}`, lastRunId);
     exit(signal === "SIGINT" ? 130 : 143);
   });
 
@@ -1751,7 +1769,7 @@ export async function runSupervisor(
       const completeMessage = `Agent reported COMPLETE, backlog empty. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
       log(completeMessage);
       await notify("complete", completeMessage);
-      await sendBatchSummary("complete, backlog empty", runId, true);
+      await finishLoop("complete, backlog empty", runId, true);
       exit(0);
     }
 
@@ -1782,7 +1800,7 @@ export async function runSupervisor(
       const message = `Authentication failed, stopping: ${failed.message.slice(0, 300)}`;
       log(message);
       await notify("stopped", message);
-      await sendBatchSummary("stopped, authentication failed", runId);
+      await finishLoop("stopped, authentication failed", runId);
       exit(1);
     }
 
@@ -1793,7 +1811,7 @@ export async function runSupervisor(
           "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
         log(message);
         await notify("stopped", message);
-        await sendBatchSummary("stopped after six failures without branch movement", runId);
+        await finishLoop("stopped after six failures without branch movement", runId);
         exit(1);
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
@@ -1812,7 +1830,7 @@ export async function runSupervisor(
   const exhaustedMessage = `${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`;
   log(exhaustedMessage);
   await notifier.send("stopped", exhaustedMessage, `${config.maxRuns}/${config.maxRuns}`);
-  await sendBatchSummary(
+  await finishLoop(
     `stopped, ${config.maxRuns} runs exhausted`,
     `${config.maxRuns}/${config.maxRuns}`,
   );

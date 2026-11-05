@@ -23,6 +23,7 @@
   "sandboxEnv": {},
   "egress": { "enabled": true, "allow": [] },
   "hostPreStart": [],
+  "hostPostStop": [],
   "labels": {
     "ready": "ready-for-agent",
     "tracking": "ralph-tracking",

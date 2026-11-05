@@ -5,14 +5,21 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   captureCommand,
+  claimHostPostStop,
   createAnonymousDockerConfig,
   dockerBuildArgs,
   dockerBuildEnv,
+  HOST_POST_STOP_CLAIM_PATH,
+  hostCommandFailure,
+  hostCommandTimeout,
   hostPreStartFailure,
   hostPreStartTimeout,
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
+  resetHostPostStopClaim,
+  runHostCommands,
+  runHostPostStop,
   runHostPreStartCommands,
   tailLines,
 } from "./host.mts";
@@ -283,4 +290,99 @@ test("hostPreStart reports a timeout and nothing when every command succeeds", a
   });
   assert.match(timedOut ?? "", /did not finish in 0.2 s/);
   assert.equal(await runHostPreStartCommands(["true"], { timeoutSeconds: 5, log }), null);
+});
+
+test("hostPostStop messages name their phase, with the tail of the output", () => {
+  const failed = hostCommandFailure("hostPostStop", "supabase stop", 1, "a\nb\nc\n", 2);
+  assert.match(failed, /^hostPostStop command failed \(exit 1\): supabase stop/);
+  assert.ok(failed.endsWith("last 2 line(s) of output:\n  | b\n  | c"));
+  const timedOut = hostCommandTimeout("hostPostStop", "docker compose down", 600, "");
+  assert.match(timedOut, /^hostPostStop command did not finish in 600 s/);
+  assert.match(timedOut, /no output/);
+});
+
+test("hostPostStop commands run in order, the first failure stops the rest and is reported", async () => {
+  const seen: string[] = [];
+  const failure = await runHostCommands(
+    "hostPostStop",
+    ["true", "echo gone; exit 3", "touch /never"],
+    {
+      timeoutSeconds: 5,
+      log: (line) => seen.push(line),
+    },
+  );
+  assert.deepEqual(seen, ["hostPostStop: true", "hostPostStop: echo gone; exit 3"]);
+  assert.match(failure ?? "", /^hostPostStop command failed \(exit 3\): echo gone; exit 3/);
+  assert.match(failure ?? "", /\| gone/);
+});
+
+test("a hostPostStop command past its timeout is reported as killed; all good is null", async () => {
+  const log = () => {};
+  const timedOut = await runHostCommands("hostPostStop", ["sleep 5"], {
+    timeoutSeconds: 0.2,
+    killGraceMs: 100,
+    log,
+  });
+  assert.match(timedOut ?? "", /^hostPostStop command did not finish in 0.2 s/);
+  assert.equal(await runHostCommands("hostPostStop", ["true"], { timeoutSeconds: 5, log }), null);
+});
+
+test("the hostPostStop claim goes to the first caller only, until it is reset", () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-claim-"));
+  assert.equal(claimHostPostStop(root), true);
+  assert.ok(existsSync(join(root, HOST_POST_STOP_CLAIM_PATH)));
+  assert.equal(claimHostPostStop(root), false);
+  resetHostPostStopClaim(root);
+  assert.equal(claimHostPostStop(root), true);
+  // Resetting a claim that was never made is fine.
+  resetHostPostStopClaim(mkdtempSync(join(tmpdir(), "sandcastle-claim-")));
+});
+
+test("hostPostStop runs once per loop end, logs its commands and notifies a failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-"));
+  const mark = join(root, "ran");
+  const seen: string[] = [];
+  const notified: string[] = [];
+  const options = {
+    repoRoot: root,
+    timeoutSeconds: 5,
+    log: (line: string) => seen.push(line),
+    notify: async (event: string, message: string) => {
+      notified.push(`${event}: ${message.split("\n")[0]}`);
+    },
+  };
+  // Nothing configured: no claim, nothing run.
+  assert.deepEqual(await runHostPostStop([], options), { ran: false, failure: null });
+  assert.equal(existsSync(join(root, HOST_POST_STOP_CLAIM_PATH)), false);
+
+  const first = await runHostPostStop([`echo one >> ${mark}`, "echo oops >&2; exit 2"], options);
+  assert.equal(first.ran, true);
+  assert.match(first.failure ?? "", /^hostPostStop command failed \(exit 2\)/);
+  assert.equal(readFileSync(mark, "utf8"), "one\n");
+  assert.deepEqual(seen.slice(0, 2), [
+    `hostPostStop: echo one >> ${mark}`,
+    "hostPostStop: echo oops >&2; exit 2",
+  ]);
+  assert.match(seen[2], /^hostPostStop command failed \(exit 2\)/);
+  assert.ok(seen.some((line) => line.includes("| oops")));
+  assert.deepEqual(notified, [
+    "host-post-stop-failed: hostPostStop command failed (exit 2): echo oops >&2; exit 2",
+  ]);
+
+  // The other party of the same loop end finds the claim taken.
+  const second = await runHostPostStop([`echo two >> ${mark}`], options);
+  assert.deepEqual(second, { ran: false, failure: null });
+  assert.equal(readFileSync(mark, "utf8"), "one\n");
+  assert.equal(seen.at(-1), "hostPostStop: already run for this loop, skipping.");
+  assert.equal(notified.length, 1);
+
+  // A success notifies nothing.
+  resetHostPostStopClaim(root);
+  notified.length = 0;
+  assert.deepEqual(await runHostPostStop([`echo two >> ${mark}`], options), {
+    ran: true,
+    failure: null,
+  });
+  assert.equal(readFileSync(mark, "utf8"), "one\ntwo\n");
+  assert.deepEqual(notified, []);
 });

@@ -1870,6 +1870,88 @@ test("a stop by signal sends stopped and the batch summary", async () => {
   ]);
 });
 
+test("hostPostStop runs once after the batch summary, whichever way the loop ends", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: [`echo "$SANDCASTLE_EVENT" >> ${mark}; echo down >> ${mark}`],
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  // COMPLETE ends the loop.
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => okResult() }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(readFileSync(mark, "utf8"), "\ndown\n");
+  assert.deepEqual(eventLines(events).slice(-2), ["complete 1/1", "batch-summary 1/1"]);
+
+  // maxRuns exhausted ends it with stopped; the new loop gets its own run.
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => incompleteResult() }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.equal(readFileSync(mark, "utf8"), "\ndown\n\ndown\n");
+  assert.deepEqual(eventLines(events).slice(-2), ["stopped 1/1", "batch-summary 1/1"]);
+});
+
+test("a failing hostPostStop is notified after the batch summary and changes nothing else", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: ["echo no such stack >&2; exit 7"],
+    notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_MESSAGE" | head -1 >> ${events}`,
+  });
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => okResult() }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const lines = eventLines(events);
+  assert.match(lines.at(-2) ?? "", /^batch-summary 1\/1 /);
+  assert.equal(
+    lines.at(-1),
+    "host-post-stop-failed 1/1 hostPostStop command failed (exit 7): echo no such stack >&2; exit 7",
+  );
+  // The loop end stays a good one: the runs ledger says complete.
+  assert.equal(runRecords(root).at(-1)?.outcome, "complete, backlog empty");
+});
+
+test("a stop by signal runs hostPostStop too, once", async () => {
+  const root = makeRepoRoot();
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 2,
+    hostPostStop: [`echo down >> ${mark}`],
+  });
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      onStopSignal: (handler) => {
+        onStop = handler;
+      },
+      runAgent: async () => {
+        await onStop?.("SIGTERM").catch(() => {});
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  // The signal handler ran it; the complete that followed in this test found the claim taken.
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+});
+
 test("docker mode starts the egress proxy before every agent run and logs what it refused", async () => {
   const root = makeRepoRoot();
   const { config } = makeConfig(root, 2);

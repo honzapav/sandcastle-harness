@@ -25,9 +25,11 @@ import {
   DOCKERFILE_PATH,
   dockerBuildArgs,
   dockerBuildEnv,
+  hostCommandEnv,
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
+  runHostPostStop,
   runHostPreStartCommands,
 } from "./host.mts";
 import {
@@ -44,6 +46,7 @@ import {
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
+import { createNotifier, type NotifyEvent } from "./notify.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
@@ -382,12 +385,33 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
 // pull that waits on something nobody answers ends as a start error.
 async function runHostPreStart(config: HarnessConfig): Promise<void> {
   if (config.hostPreStart.length === 0) return;
-  const env = dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost());
   const failure = await runHostPreStartCommands(config.hostPreStart, {
-    env,
+    env: hostCommandEnv(),
     timeoutSeconds: config.hostPreStartTimeoutSeconds,
   });
   if (failure) throw new StartError(failure);
+}
+
+// A `stop` runs outside the tmux session, so its notify secrets are read
+// here, when a failure needs them. With the login keychain locked (plain
+// ssh) a secret stays unset and the notify command fails on its own; the
+// notifier says so once.
+function notifyFromStop(config: HarnessConfig, event: NotifyEvent, message: string): Promise<void> {
+  if (!config.notify) return Promise.resolve();
+  const env: Record<string, string> = {};
+  for (const [name, service] of Object.entries(config.keychain.notifySecrets)) {
+    const result = spawnSync("security", ["find-generic-password", "-s", service, "-w"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const value = (result.stdout ?? "").trim();
+    if (result.status === 0 && value !== "") env[name] = value;
+  }
+  return createNotifier(
+    config.notify,
+    { project: config.project, branch: describeBatchBranch(config).branch },
+    { env, warn: (line) => console.error(line) },
+  ).send(event, message, "stop");
 }
 
 // The loop process reads its own tokens: the Keychain is unlocked by the
@@ -488,15 +512,25 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
   console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop`);
 }
 
-function stop(config: HarnessConfig): void {
+// The supervisor gets a SIGHUP from the kill and runs hostPostStop itself
+// when it lives long enough; the claim (host.mts) keeps the two from both
+// running it, so this side runs the commands whenever the supervisor did not.
+async function stop(config: HarnessConfig): Promise<void> {
   if (!sessionAlive(config)) {
     console.log(`No session ${socket(config)} running.`);
     return;
   }
-  tmux(config, ["kill-session", "-t", socket(config)]);
+  const killed = tmux(config, ["kill-session", "-t", socket(config)]);
+  if (killed.status !== 0) throw new StartError(`tmux kill-session failed for ${socket(config)}.`);
   console.log(
     `Session ${socket(config)} stopped. The worktree and batch branch stay; the next start resumes them.`,
   );
+  if (config.hostPostStop.length === 0) return;
+  await runHostPostStop(config.hostPostStop, {
+    env: hostCommandEnv(),
+    timeoutSeconds: config.hostPostStopTimeoutSeconds,
+    notify: (event, message) => notifyFromStop(config, event, message),
+  });
 }
 
 function watch(config: HarnessConfig): void {

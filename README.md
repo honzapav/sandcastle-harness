@@ -112,6 +112,8 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true`. They run with the same throwaway Docker config as the image build (no credential helper) |
 | `hostPreStartTimeoutSeconds` | `600` | Each `hostPreStart` command is killed after this long together with everything it started, and `start` stops with the last 30 lines of its output |
+| `hostPostStop` | `[]` | Host commands run once when the loop ends, whatever ended it (`complete`, any `stopped`, `stop`, Ctrl-C), so a stack `hostPreStart` brought up does not stay up for weeks: `["supabase stop"]`, `["docker compose -f .sandcastle/scratch-db.yml down"]`. Same environment and output capture as `hostPreStart`. A failure never changes the outcome of the batch: the last 30 lines go to `loop.log` (or the `stop` terminal) and `notify` gets `host-post-stop-failed` |
+| `hostPostStopTimeoutSeconds` | `600` | Each `hostPostStop` command is killed after this long together with everything it started |
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
@@ -442,9 +444,10 @@ pass; the event keeps its name so notify commands and the webhook receiver
 that switch on it keep working),
 `complete`, `run-failed`, `account-switch` (the loop moved to the next
 Claude account, with the reason), `limit-wait` (every account is out), `stopped` (any
-terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C), and
-`batch-summary` (last, once per loop end, after `complete` or `stopped`, and
-after a `--review-only` start). The
+terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C),
+`batch-summary` (once per loop end, after `complete` or `stopped`, and
+after a `--review-only` start), and `host-post-stop-failed` (a `hostPostStop`
+command failed or timed out after the summary; the batch's outcome stands). The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
@@ -572,7 +575,13 @@ and fix rounds likewise, e.g. `...-20260926T081530Z-review-1.log`), plus
 the run records in `.sandcastle/logs/runs.jsonl`, `sessions/` and `prompts/`
 (Metrics -> Run records). The loop
 start (UTC) is in the name because run numbers restart at every `start`, so a
-restart on the same branch writes new files instead of appending to the old ones. `stop` kills the session; the worktree and the batch branch stay. The
+restart on the same branch writes new files instead of appending to the old ones. `stop` kills the session and then runs the `hostPostStop`
+commands (the supervisor runs them itself when it ends on its own; a claim
+file in `.sandcastle/logs/` makes sure one loop end runs them once, whichever
+side gets there first, so the `stop` terminal says `already run for this loop`
+when the supervisor was faster). A supervisor process that dies without
+reaching its end (a crash, `kill -9`) leaves the stack up, and `stop` with no
+session running does not touch it: stop the stack by hand. The worktree and the batch branch stay. The
 next `start` resumes the newest batch branch whose PR into `mainBranch` is
 still open (any day, so a batch under review keeps growing instead of a
 second PR opening beside it); with no open batch PR it starts today's branch.
@@ -1025,3 +1034,7 @@ itself: it compares the image's creation time with the mtime of
   that helper, so check that the command does not set its own
   `DOCKER_CONFIG`. A first `supabase start` that pulls many images can need
   more time: raise `hostPreStartTimeoutSeconds`.
+- **`hostPostStop command failed`** or **`did not finish in N s`** in
+  `loop.log`, or a `host-post-stop-failed` notification. The loop had ended
+  already and its outcome stands; the last 30 lines of the command's output
+  follow the message. The stack may still be up: run the command by hand.
