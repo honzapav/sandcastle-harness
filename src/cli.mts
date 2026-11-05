@@ -105,12 +105,18 @@ function sh(command: string, args: string[]): string {
   }).trim();
 }
 
-function keychainReadable(service: string): boolean {
+/** The value of a Keychain entry, or undefined when it is missing, empty or the keychain is locked. */
+function keychainValue(service: string): string | undefined {
   const result = spawnSync("security", ["find-generic-password", "-s", service, "-w"], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
   });
-  return result.status === 0 && (result.stdout ?? "").trim() !== "";
+  const value = (result.stdout ?? "").trim();
+  return result.status === 0 && value !== "" ? value : undefined;
+}
+
+function keychainReadable(service: string): boolean {
+  return keychainValue(service) !== undefined;
 }
 
 function requireTool(name: string): void {
@@ -400,12 +406,8 @@ function notifyFromStop(config: HarnessConfig, event: NotifyEvent, message: stri
   if (!config.notify) return Promise.resolve();
   const env: Record<string, string> = {};
   for (const [name, service] of Object.entries(config.keychain.notifySecrets)) {
-    const result = spawnSync("security", ["find-generic-password", "-s", service, "-w"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const value = (result.stdout ?? "").trim();
-    if (result.status === 0 && value !== "") env[name] = value;
+    const value = keychainValue(service);
+    if (value !== undefined) env[name] = value;
   }
   return createNotifier(
     config.notify,

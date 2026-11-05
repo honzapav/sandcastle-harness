@@ -435,12 +435,10 @@ export function claimHostPostStop(repoRoot: string = process.cwd()): boolean {
   }
 }
 
-export const HOST_POST_STOP_FAILED_EVENT = "host-post-stop-failed";
-
 export interface HostPostStopOptions extends HostCommandOptions {
   repoRoot?: string;
   /** Gets the failure message; the loop's result does not depend on it. */
-  notify?: (event: typeof HOST_POST_STOP_FAILED_EVENT, message: string) => Promise<void>;
+  notify?: (event: "host-post-stop-failed", message: string) => Promise<void>;
 }
 
 export interface HostPostStopResult {
@@ -467,7 +465,7 @@ export async function runHostPostStop(
   const failure = await runHostCommands("hostPostStop", commands, { ...options, log });
   if (failure) {
     log(failure);
-    await notify?.(HOST_POST_STOP_FAILED_EVENT, failure);
+    await notify?.("host-post-stop-failed", failure);
   }
   return { ran: true, failure };
 }
