@@ -215,10 +215,7 @@ on it, as one PR; that is the operator's choice, and the only way to mix.
 
 Open PRs of dated branches (`<branchPrefix>/YYYY-MM-DD`, the scheme up to
 0.22) get no new work: the issues they left open are themes like any other.
-At every start, a batch PR no theme will touch (a dated one, or a theme PR with
-nothing workable left) is marked ready for review if it is a draft with
-`labels.agent` and at least one `Closes #<N>`, so the merge pass takes it. Other
-drafts stay as they are.
+A draft PR no theme will touch stays a draft: the loop never releases unfinished work to the merge pass, a human decides.
 
 ### Batch PR
 

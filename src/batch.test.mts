@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   type Backlog,
-  idleBatchPrs,
   isBatchBranch,
   isThemeBranch,
   listOpenPullRequests,
@@ -345,14 +344,3 @@ test("the note names the branch, the issues and the tracking issue", () => {
   );
 });
 
-test("idle batch PRs: dated ones and theme PRs no planned theme touches", () => {
-  const prs = [
-    pr(1, "backlog/2026-09-13", "a"),
-    pr(2, "backlog/issue-3", "b"),
-    pr(3, "backlog/issue-4", "c"),
-    pr(4, "backlog/tracking-5", "d"),
-    pr(5, "feature/x", "e"),
-  ];
-  const themes = [{ branch: "backlog/issue-3", issues: [3], resumed: true }];
-  assert.deepEqual(idleBatchPrs(config, prs, themes, "backlog/tracking-5"), [1, 3]);
-});

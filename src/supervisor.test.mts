@@ -475,7 +475,7 @@ test("a stop leaves the theme: no next theme, a restart resumes it", async () =>
   assert.equal(eventLines(out).at(-1), "batch-summary 1/1 backlog/issue-4");
 });
 
-test("an open dated PR gets no new work and its draft is released to the merge pass", async () => {
+test("an open dated PR gets no new work and its draft stays a draft", async () => {
   const root = makeRepoRoot();
   const { config } = themeConfig(root);
   const calls: string[][] = [];
@@ -505,8 +505,8 @@ test("an open dated PR gets no new work and its draft is released to the merge p
   );
   assert.deepEqual(branches, ["backlog/issue-3"]);
   assert.deepEqual(
-    calls.filter((c) => c[0] === "pr" && c[1] === "ready"),
-    [["pr", "ready", "40"]],
+    calls.filter((c) => c[0] === "pr" && c[1] === "ready" && c[2] === "40"),
+    [],
   );
 });
 

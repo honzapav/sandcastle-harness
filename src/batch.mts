@@ -239,23 +239,6 @@ export function themeNote(theme: Theme): string {
   return `This branch (\`${theme.branch}\`) and its PR carry one theme: ${list}.${source} Work on these issues only; every other issue belongs to another branch and PR.`;
 }
 
-/**
- * Open PRs of batch branches no theme will touch: dated PRs of the previous
- * scheme, and theme PRs with nothing workable left. Nothing else marks such a
- * PR ready for review, so a draft among them would never reach the merge pass.
- */
-export function idleBatchPrs(
-  config: HarnessConfig,
-  openPrs: OpenPullRequest[],
-  themes: Theme[],
-  current: string,
-): number[] {
-  const busy = new Set([current, ...themes.map((theme) => theme.branch)]);
-  return openPrs
-    .filter((pr) => isBatchBranch(config, pr.head) && !busy.has(pr.head))
-    .map((pr) => pr.number);
-}
-
 // Which PRs a review phase reads. The agent sometimes opens a PR from a side
 // branch of its own; reading only the batch branch's PR left those without a
 // review. A snapshot of the open PRs at supervisor start is compared with the

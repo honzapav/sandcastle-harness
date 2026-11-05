@@ -21,7 +21,6 @@ import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
-  idleBatchPrs,
   isThemeBranch,
   listOpenPullRequests,
   openPullRequestHeads,
@@ -1557,21 +1556,6 @@ export async function runSupervisor(
       promptHash = runLog.archivePrompt(promptFile);
     }
   }
-
-  // A batch PR no theme will touch again is finished: ready for review, on
-  // the rules of a batch that ended well.
-  function releaseIdlePrs(themes: Theme[]): void {
-    for (const pr of idleBatchPrs(config, listOpenPullRequests(ghOutput) ?? [], themes, branch)) {
-      try {
-        if (markBatchPrReady(ghBatch, pr, config.labels.agent))
-          log(`PR #${pr} has no work left on its branch: marked ready for review.`);
-      } catch (e) {
-        log(`Could not mark PR #${pr} ready for review: ${reasonOf(e)}`);
-      }
-    }
-  }
-
-  if (planned) releaseIdlePrs(planned);
 
   if (themed && !theme) {
     if (!planned) {

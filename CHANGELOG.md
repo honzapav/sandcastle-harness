@@ -5,7 +5,7 @@
 - One PR carries one theme. A tracking issue and the issues it lists share the branch `<branchPrefix>/tracking-<n>` and one PR, with no cap on their number; an issue no tracking issue lists gets `<branchPrefix>/issue-<n>` and a PR of its own. The harness chooses the theme, the agent gets only its issue texts, and when a theme ends the loop reviews it, marks its PR ready and goes on with the next theme in the same start. Before, a dated branch took every `ready-for-agent` issue, so one PR mixed unrelated work.
 - A follow-up (`Regression of #<PR>`, `Scope cut of #<PR>`) of an open batch PR joins that PR's branch, which holds the code it is about.
 - `maxRuns` now counts per theme; `maxHours` still caps the whole start. `complete`, `batch-summary`, `loop-start` and `loop-end` come once per theme, and `session` records carry `branch`.
-- Open PRs of dated branches get no new work. At every start a draft batch PR no theme will touch is marked ready for review if it has the agent label and closes an issue, so the merge pass takes it.
+- Open PRs of dated branches get no new work. A draft PR no theme will touch stays a draft until a human decides.
 - A start stops when gh cannot read the issues or PRs, instead of falling back to today's branch, and ends without an agent call when nothing is workable. `--review-only` reviews the newest open batch PR.
 
 ## 0.22.1
