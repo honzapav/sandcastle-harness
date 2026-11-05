@@ -53,8 +53,8 @@ test("fills labels, prefix, main branch and the project section", () => {
     /## Issue texts\n\n!`gh issue list --state open --label agent-ready [^\n]*--jq 'def trusted: /,
   );
   // Tracking issues are few and carry the rules, so their bodies stay.
-  assert.match(prompt, /--label batch --limit 10 --json number,author,body --jq 'def trusted: /);
-  assert.match(prompt, /--label batch --limit 10/);
+  assert.match(prompt, /--label batch --limit 100 --json number,author,body --jq 'def trusted: /);
+  assert.match(prompt, /--label batch --limit 100/);
   assert.match(prompt, /Never pick a `humans` issue/);
   assert.match(prompt, /--grep="BOT"/);
   assert.match(prompt, /`BOT: <summary>`/);
@@ -433,6 +433,34 @@ test("an issue's text is cut at 20000 characters", {
   const texts = runFilter(prompt, "agent-ready", [long], TEXTS);
   assert.match(texts, /\(Cut at 20000 characters: split the issue\.\)/);
   assert.ok(texts.length < 20_200);
+});
+
+test("a theme limits the issue texts to its issues, a list of all issues stays", {
+  skip: !HAS_JQ && "jq not installed",
+}, () => {
+  const root = repoWithProjectSection("x");
+  const issues = [3, 4, 5].map((number) => ({ ...issue("honzapav", []), number }));
+  const themed = assemblePrompt(config, root, TRUSTED, undefined, [3, 5]);
+  const texts = runFilter(themed, "agent-ready", issues, TEXTS);
+  assert.match(texts, /### #3 /);
+  assert.match(texts, /### #5 /);
+  assert.doesNotMatch(texts, /### #4 /);
+  // Dependencies are read off the list, so it keeps the other themes' issues.
+  assert.deepEqual(
+    JSON.parse(runFilter(themed, "agent-ready", issues)).map((i: { number: number }) => i.number),
+    [3, 4, 5],
+  );
+  // A pinned branch has no theme.
+  const pinned = assemblePrompt(config, root, TRUSTED);
+  assert.match(runFilter(pinned, "agent-ready", issues, TEXTS), /### #4 /);
+});
+
+test("the agent stops at the end of the theme, not of the backlog", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
+  assert.match(prompt, /issue of this branch's theme whose predecessors/);
+  assert.match(prompt, /Never pick an issue outside the theme/);
+  assert.match(prompt, /issue is left in this branch's theme/);
+  assert.doesNotMatch(prompt, /They never limit the scope/);
 });
 
 test("tracking issue bodies by other users are left out", {

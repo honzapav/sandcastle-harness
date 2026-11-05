@@ -1,16 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { batchBranch, type HarnessConfig } from "./config.mts";
 
-// Which batch branch a start works on. The dated name is computed at
-// supervisor start, so a restart the next day opened a new branch and a new
-// PR while the previous PR still waited for review, and the agent (syncing
-// with main only) drifted from it. A start now continues on the newest
-// batch branch that still has an open PR; a new dated branch is opened only
-// when no batch is under review. SANDCASTLE_BRANCH pins one explicitly.
+// Which batch branch a start works on. One PR carries one theme: a tracking
+// issue and the issues it lists share a branch and a PR, an issue no tracking
+// issue lists gets its own (planThemes). Branch names are derived from the
+// issue numbers, so a restart lands on the same branch and its open PR.
+// Dated branches are the previous scheme: nothing new goes on them, their open
+// PRs only wait to be merged. SANDCASTLE_BRANCH pins one branch explicitly.
 
 export interface BatchBranchChoice {
   branch: string;
-  /** True when an open PR's branch was picked over today's dated name. */
+  /** True when an open batch PR's branch was picked over today's dated name. */
   resumed: boolean;
 }
 
@@ -41,6 +41,26 @@ export function openPullRequestHeads(config: HarnessConfig, cwd: string = proces
     .filter(Boolean);
 }
 
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** `<prefix>/tracking-<n>` or `<prefix>/issue-<n>`: a branch that carries one theme. */
+export function isThemeBranch(config: HarnessConfig, head: string): boolean {
+  return new RegExp(`^${escapeRegExp(config.branchPrefix)}/(?:tracking|issue)-\\d+$`).test(head);
+}
+
+/** A theme branch, or `<prefix>/YYYY-MM-DD` of the previous scheme. */
+export function isBatchBranch(config: HarnessConfig, head: string): boolean {
+  return (
+    isThemeBranch(config, head) ||
+    new RegExp(`^${escapeRegExp(config.branchPrefix)}/\\d{4}-\\d{2}-\\d{2}$`).test(head)
+  );
+}
+
+/**
+ * The branch of a start that works on no theme (`--review-only`, a pin) and
+ * what `status` shows: the pin, the newest open batch PR (`heads` come from gh
+ * newest first), or today's dated name.
+ */
 export function resolveBatchBranch(
   config: HarnessConfig,
   openHeads: () => string[],
@@ -49,21 +69,191 @@ export function resolveBatchBranch(
 ): BatchBranchChoice {
   const dated = batchBranch(config, env, now);
   if (env.SANDCASTLE_BRANCH) return { branch: dated, resumed: false };
-  const pattern = new RegExp(
-    `^${config.branchPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/\\d{4}-\\d{2}-\\d{2}$`,
-  );
   let heads: string[];
   try {
     heads = openHeads();
   } catch {
     heads = [];
   }
-  // Dated names sort chronologically as strings. A merged or closed PR is
-  // not in the list, so a reviewed batch never grows after its merge.
-  const open = heads.filter((head) => pattern.test(head)).sort();
-  const newest = open.at(-1);
+  // A merged or closed PR is not in the list, so a reviewed batch never grows
+  // after its merge.
+  const newest = heads.find((head) => isBatchBranch(config, head));
   if (!newest || newest === dated) return { branch: dated, resumed: false };
   return { branch: newest, resumed: true };
+}
+
+/** What the harness reads to choose themes; text by untrusted authors never gets here. */
+export interface Backlog {
+  /**
+   * Workable issues: open, ready, neither human-only, blocked nor tracking.
+   * `followsPr` is the PR a `Regression of #<PR>` or `Scope cut of #<PR>` first line names.
+   */
+  ready: { number: number; followsPr?: number }[];
+  /** Open tracking issues by trusted authors. */
+  tracking: { number: number; body: string }[];
+}
+
+type GhOutput = (args: string[]) => string;
+
+function ghJsonList(gh: GhOutput, args: string[]): Record<string, unknown>[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(gh(args));
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const FOLLOW_UP_RE = /^\s*(?:Regression|Scope cut) of #(\d+)/;
+
+/** The backlog from gh; undefined when gh fails or prints no list. */
+export function readBacklog(
+  gh: GhOutput,
+  labels: HarnessConfig["labels"],
+  trusted: string[],
+): Backlog | undefined {
+  const byTrusted = (issue: Record<string, unknown>): boolean => {
+    const author = issue.author as { login?: unknown } | null | undefined;
+    return trusted.includes(String(author?.login ?? "").toLowerCase());
+  };
+  const ready = ghJsonList(gh, [
+    "issue",
+    "list",
+    "--state",
+    "open",
+    "--label",
+    labels.ready,
+    "--search",
+    `-label:"${labels.humanOnly}" -label:"${labels.blocked}" -label:"${labels.tracking}"`,
+    "--limit",
+    "500",
+    "--json",
+    "number,author,body",
+  ]);
+  const tracking = ghJsonList(gh, [
+    "issue",
+    "list",
+    "--state",
+    "open",
+    "--label",
+    labels.tracking,
+    "--limit",
+    "100",
+    "--json",
+    "number,author,body",
+  ]);
+  if (!ready || !tracking) return undefined;
+  return {
+    ready: ready.map((issue) => {
+      const follows = byTrusted(issue) ? FOLLOW_UP_RE.exec(String(issue.body ?? "")) : null;
+      return {
+        number: Number(issue.number),
+        ...(follows ? { followsPr: Number(follows[1]) } : {}),
+      };
+    }),
+    tracking: tracking
+      .filter(byTrusted)
+      .map((issue) => ({ number: Number(issue.number), body: String(issue.body ?? "") })),
+  };
+}
+
+/** Issue numbers a text lists: `#12`, not `other/repo#12` or `a#12`. */
+export function trackedIssues(body: string): number[] {
+  return [...new Set([...body.matchAll(/(?<![\w/#])#(\d+)\b/g)].map((m) => Number(m[1])))];
+}
+
+/** One branch, one PR: a tracking issue's issues, or a single issue. */
+export interface Theme {
+  branch: string;
+  /** The tracking issue that defines the theme. */
+  tracking?: number;
+  /** Workable issues of the theme, ascending. */
+  issues: number[];
+  /** True when the branch has an open PR. */
+  resumed: boolean;
+}
+
+/** Issue number -> the tracking issue it belongs to: the oldest that lists it. */
+function trackingOwners(tracking: Backlog["tracking"]): Map<number, number> {
+  const owner = new Map<number, number>();
+  for (const { number, body } of [...tracking].sort((a, b) => a.number - b.number)) {
+    for (const issue of trackedIssues(body)) if (!owner.has(issue)) owner.set(issue, number);
+  }
+  return owner;
+}
+
+/**
+ * The themes with work in them, in working order: those with an open PR
+ * first, so what is started gets finished, then by lowest issue number. An
+ * issue two tracking issues list belongs to the older one. A follow-up of an
+ * open batch PR (`Regression of #<PR>`) that no tracking issue lists joins
+ * that PR's branch: a branch off the main branch would not hold the code it
+ * is about.
+ */
+export function planThemes(
+  config: HarnessConfig,
+  backlog: Backlog,
+  openPrs: OpenPullRequest[],
+): Theme[] {
+  const owner = trackingOwners(backlog.tracking);
+  const heads = new Map(openPrs.map((pr) => [pr.number, pr.head]));
+  const open = new Set(openPrs.map((pr) => pr.head));
+  const branchOf = ({ number, followsPr }: Backlog["ready"][number]): string => {
+    const tracking = owner.get(number);
+    if (tracking !== undefined) return `${config.branchPrefix}/tracking-${tracking}`;
+    const followed = heads.get(followsPr ?? 0) ?? "";
+    return isBatchBranch(config, followed) ? followed : `${config.branchPrefix}/issue-${number}`;
+  };
+  const themes = new Map<string, Theme>();
+  for (const issue of [...backlog.ready].sort((a, b) => a.number - b.number)) {
+    const branch = branchOf(issue);
+    const theme: Theme = themes.get(branch) ?? { branch, issues: [], resumed: open.has(branch) };
+    const tracking = owner.get(issue.number);
+    if (tracking !== undefined) theme.tracking = tracking;
+    theme.issues.push(issue.number);
+    themes.set(branch, theme);
+  }
+  return [...themes.values()].sort(
+    (a, b) => Number(b.resumed) - Number(a.resumed) || a.issues[0] - b.issues[0],
+  );
+}
+
+/**
+ * The themes SANDCASTLE_SCOPE leaves: a scope that names issues (`only issue
+ * #84`) keeps those and nothing else of their themes; a scope without issue
+ * numbers is free text for the agent and keeps every theme.
+ */
+export function themesInScope(themes: Theme[], scope: string): Theme[] {
+  const named = new Set(trackedIssues(scope));
+  if (named.size === 0) return themes;
+  return themes
+    .map((theme) => ({ ...theme, issues: theme.issues.filter((issue) => named.has(issue)) }))
+    .filter((theme) => theme.issues.length > 0);
+}
+
+/** What the agent is told about its theme, in the prompt's `{{SCOPE}}`. */
+export function themeNote(theme: Theme): string {
+  const list = theme.issues.map((issue) => `#${issue}`).join(", ");
+  const source =
+    theme.tracking === undefined ? "" : ` It is defined by tracking issue #${theme.tracking}.`;
+  return `This branch (\`${theme.branch}\`) and its PR carry one theme: ${list}.${source} Work on these issues only; every other issue belongs to another branch and PR.`;
+}
+
+/**
+ * Open PRs of batch branches no theme will touch: dated PRs of the previous
+ * scheme, and theme PRs with nothing workable left. Nothing else marks such a
+ * PR ready for review, so a draft among them would never reach the merge pass.
+ */
+export function idleBatchPrs(
+  config: HarnessConfig,
+  openPrs: OpenPullRequest[],
+  themes: Theme[],
+  current: string,
+): number[] {
+  const busy = new Set([current, ...themes.map((theme) => theme.branch)]);
+  return openPrs
+    .filter((pr) => isBatchBranch(config, pr.head) && !busy.has(pr.head))
+    .map((pr) => pr.number);
 }
 
 // Which PRs a review phase reads. The agent sometimes opens a PR from a side
