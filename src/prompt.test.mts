@@ -468,6 +468,12 @@ const queryOf = (args: string[]) => {
   return { label: at("--label"), search: at("--search"), limit: at("--limit") };
 };
 
+function harnessQuery(queries: ReturnType<typeof queryOf>[], label: string) {
+  const query = queries.find((q) => q.label === label);
+  assert.ok(query, `harness query for ${label}`);
+  return query;
+}
+
 // The harness picks themes from readBacklog; the agent reads the issues from
 // the prompt's lists. Any difference in search or limit lets a theme issue
 // fall out of the agent's view (codex review on #101: 500 vs 100).
@@ -483,15 +489,15 @@ test("the prompt lists the issues with the harness's own queries", () => {
     TRUSTED,
   );
   const harness = asked.map(queryOf);
-  const ready = harness.find((q) => q.label === "agent-ready");
-  const tracking = harness.find((q) => q.label === "batch");
+  const ready = harnessQuery(harness, "agent-ready");
+  const tracking = harnessQuery(harness, "batch");
   const queries = promptQueries(prompt).map(queryOf);
   assert.equal(queries.length, 3);
   // Both ready lists (the list and the texts), then the tracking issues.
   for (const [i, expected] of [ready, ready, tracking].entries())
     assert.deepEqual(queries[i], expected, `prompt query ${i}`);
-  assert.equal(ready?.limit, "500");
-  assert.match(ready?.search ?? "", /-label:"humans"/);
+  assert.equal(ready.limit, "500");
+  assert.match(String(ready.search), /-label:"humans"/);
 });
 
 test("the theme filter finds an issue older than the 100 newest", {
