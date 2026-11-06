@@ -25,7 +25,9 @@ import {
   listOpenPullRequests,
   openPullRequestHeads,
   planThemes,
+  READY_ISSUE_LIMIT,
   readBacklog,
+  readyIssueSearch,
   resolveBatchBranch,
   reviewTargets,
   type Theme,
@@ -513,9 +515,9 @@ export async function runSupervisor(
         "--label",
         config.labels.ready,
         "--search",
-        `-label:"${config.labels.humanOnly}" -label:"${config.labels.blocked}"`,
+        readyIssueSearch(config.labels),
         "--limit",
-        "500",
+        String(READY_ISSUE_LIMIT),
         "--json",
         "number",
         "--jq",
@@ -1578,12 +1580,14 @@ export async function runSupervisor(
   // Issues of finished themes. A theme the agent left with issues open (an
   // open predecessor) is not taken again in this start unless it gained one.
   const attempted = new Set<number>();
-  const nextTheme = (): Theme | undefined => {
+  // The theme after this one; "unreadable" when gh cannot read the issues or
+  // PRs, which is not an empty backlog: themes may be left.
+  const nextTheme = (): Theme | "unreadable" | undefined => {
     if (!theme || pinned) return undefined;
     for (const issue of theme.issues) attempted.add(issue);
     const themes = planNow();
-    if (!themes) log("Could not read the backlog after the theme; the next start goes on.");
-    return themesInScope(themes ?? [], scope).find((t) =>
+    if (!themes) return "unreadable";
+    return themesInScope(themes, scope).find((t) =>
       t.issues.some((issue) => !attempted.has(issue)),
     );
   };
@@ -1852,6 +1856,13 @@ export async function runSupervisor(
     if (completed) {
       const next = nextTheme();
       const done = theme ? `Theme ${branch} done` : "Agent reported COMPLETE";
+      if (next === "unreadable") {
+        const message = `${done}, but the issues and PRs could not be read from GitHub, so the next theme is unknown; stopping, the next start goes on. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
+        log(message);
+        await notify("stopped", message);
+        await sendBatchSummary("theme done, backlog unreadable", runId, true);
+        exit(1);
+      }
       const completeMessage = `${done}, ${next ? `next ${next.branch}` : "backlog empty"}. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
       log(completeMessage);
       await notify("complete", completeMessage);

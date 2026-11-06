@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readBacklog } from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
 import {
   assembleFixPrompt,
@@ -45,12 +46,12 @@ const config = normalizeConfig({
 test("fills labels, prefix, main branch and the project section", () => {
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assemblePrompt(config, root, TRUSTED);
-  assert.match(prompt, /--label agent-ready --limit 100 --json number,title,labels,author /);
+  assert.match(prompt, /--label agent-ready --limit 500 --json number,title,labels,author /);
   // Issue texts come filtered through the harness, never from gh issue view.
   assert.doesNotMatch(prompt, /gh issue view <N> --comments/);
   assert.match(
     prompt,
-    /## Issue texts\n\n!`gh issue list --state open --label agent-ready [^\n]*--jq 'def trusted: /,
+    /## Issue texts\n\n!`gh issue list --state open [^\n]*--label agent-ready [^\n]*--jq 'def trusted: /,
   );
   // Tracking issues are few and carry the rules, so their bodies stay.
   assert.match(prompt, /--label batch --limit 100 --json number,author,body --jq 'def trusted: /);
@@ -453,6 +454,61 @@ test("a theme limits the issue texts to its issues, a list of all issues stays",
   // A pinned branch has no theme.
   const pinned = assemblePrompt(config, root, TRUSTED);
   assert.match(runFilter(pinned, "agent-ready", issues, TEXTS), /### #4 /);
+});
+
+/** gh arguments of a prompt expression, up to `--json` (the query, not the fields or the filter). */
+function promptQueries(prompt: string): string[][] {
+  return [...prompt.matchAll(/!`gh issue list (.*?) --json /g)].map((m) =>
+    [...m[1].matchAll(/'([^']*)'|(\S+)/g)].map((part) => part[1] ?? part[2]),
+  );
+}
+
+const queryOf = (args: string[]) => {
+  const at = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+  return { label: at("--label"), search: at("--search"), limit: at("--limit") };
+};
+
+// The harness picks themes from readBacklog; the agent reads the issues from
+// the prompt's lists. Any difference in search or limit lets a theme issue
+// fall out of the agent's view (codex review on #101: 500 vs 100).
+test("the prompt lists the issues with the harness's own queries", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED, undefined, [1]);
+  const asked: string[][] = [];
+  readBacklog(
+    (args) => {
+      asked.push(args);
+      return "[]";
+    },
+    config.labels,
+    TRUSTED,
+  );
+  const harness = asked.map(queryOf);
+  const ready = harness.find((q) => q.label === "agent-ready");
+  const tracking = harness.find((q) => q.label === "batch");
+  const queries = promptQueries(prompt).map(queryOf);
+  assert.equal(queries.length, 3);
+  // Both ready lists (the list and the texts), then the tracking issues.
+  for (const [i, expected] of [ready, ready, tracking].entries())
+    assert.deepEqual(queries[i], expected, `prompt query ${i}`);
+  assert.equal(ready?.limit, "500");
+  assert.match(ready?.search ?? "", /-label:"humans"/);
+});
+
+test("the theme filter finds an issue older than the 100 newest", {
+  skip: !HAS_JQ && "jq not installed",
+}, () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED, undefined, [1]);
+  const limit = Number(queryOf(promptQueries(prompt)[1]).limit);
+  // gh lists newest first and cuts at the limit: #101 down to #1 fit in 500.
+  const issues = Array.from({ length: Math.min(101, limit) }, (_, i) => ({
+    ...issue("honzapav", []),
+    number: 101 - i,
+  }));
+  const texts = runFilter(prompt, "agent-ready", issues, TEXTS);
+  assert.match(texts, /### #1 fix it/);
+  assert.doesNotMatch(texts, /### #2 /);
+  const list = JSON.parse(runFilter(prompt, "agent-ready", issues)) as { number: number }[];
+  assert.ok(list.some((i) => i.number === 1));
 });
 
 test("the agent stops at the end of the theme, not of the backlog", () => {

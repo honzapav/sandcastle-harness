@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { trustedJqDef } from "./authors.mts";
+import { READY_ISSUE_LIMIT, readyIssueSearch, TRACKING_ISSUE_LIMIT } from "./batch.mts";
 import {
   GENERATED_FIX_PROMPT_PATH,
   GENERATED_PROMPT_PATH,
@@ -114,6 +115,14 @@ function themeJq(issues: number[] | undefined): string {
   return `| select(.number as $n | any([${issues.join(",")}][]; . == $n)) `;
 }
 
+/**
+ * The gh arguments of the ready issue lists: the harness's own query
+ * (readBacklog), so the agent sees every issue of the theme it is given.
+ */
+function readyIssues(config: HarnessConfig): string {
+  return `--search '${readyIssueSearch(config.labels)}' --label ${config.labels.ready} --limit ${READY_ISSUE_LIMIT}`;
+}
+
 function placeholderValues(
   config: HarnessConfig,
   project: string,
@@ -125,6 +134,8 @@ function placeholderValues(
   return {
     BATCH_PR_NOTE: batchPrNote(note),
     THEME_JQ: themeJq(themeIssues),
+    READY_ISSUES: readyIssues(config),
+    TRACKING_LIMIT: String(TRACKING_ISSUE_LIMIT),
     TRUSTED_JQ: trustedJqDef(trusted),
     INSTRUCTIONS_FILE: config.instructionsFile,
     INSTRUCTIONS_NOTE: instructionsNote(config.instructionsFile),

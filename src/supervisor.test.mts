@@ -411,6 +411,52 @@ test("a theme the agent leaves with blocked issues is not taken again in this st
   assert.deepEqual(branches, ["backlog/issue-3", "backlog/issue-4"]);
 });
 
+// After a theme, gh failing on the issues or on the PRs is no empty backlog:
+// themes may be left, so the start stops (exit 1) instead of reporting done.
+for (const failing of ["issues", "prs"] as const) {
+  test(`after a theme, unreadable ${failing} stop the start instead of an empty backlog`, async () => {
+    const root = makeRepoRoot();
+    const { config, out } = themeConfig(root);
+    const branches: string[] = [];
+    const prs = ghWithPrs([]);
+    await unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ghOutput: (args) => {
+            if (
+              failing === "prs" &&
+              branches.length > 0 &&
+              args.slice(0, 2).join(" ") === "pr list"
+            )
+              throw new Error("gh: offline");
+            return prs(args);
+          },
+          backlog: () =>
+            failing === "issues" && branches.length > 0
+              ? undefined
+              : { ready: [{ number: 3 }, { number: 4 }], tracking: [] },
+          runAgent: async (options) => {
+            branches.push((options.branchStrategy as { branch: string }).branch);
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 1,
+      ),
+    );
+    assert.deepEqual(branches, ["backlog/issue-3"]);
+    const lines = eventLines(out);
+    assert.ok(lines.includes("stopped 1/3 backlog/issue-3"), lines.join("\n"));
+    assert.ok(!lines.some((line) => line.startsWith("complete ")), lines.join("\n"));
+    assert.deepEqual(
+      runRecords(root)
+        .filter((r) => r.type === "loop-end")
+        .map((r) => r.outcome),
+      ["theme done, backlog unreadable"],
+    );
+  });
+}
+
 test("a theme that gained an issue during the start is taken again", async () => {
   const root = makeRepoRoot();
   const { config } = themeConfig(root);

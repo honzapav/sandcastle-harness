@@ -104,6 +104,22 @@ function ghJsonList(gh: GhOutput, args: string[]): Record<string, unknown>[] | u
   }
 }
 
+/**
+ * How the harness and the prompt list the workable issues: the same search and
+ * the same limit, so every issue of a theme the harness picks is in the lists
+ * the agent reads (prompt/core.md). gh lists newest first and cuts at the
+ * limit; a smaller limit in the prompt, or a search that lets more issues in,
+ * would drop the oldest issues of the backlog from the agent's view only.
+ */
+export const READY_ISSUE_LIMIT = 500;
+/** Open tracking issues the harness and the prompt read. */
+export const TRACKING_ISSUE_LIMIT = 100;
+
+/** The search that leaves human-only, blocked and tracking issues out of the ready list. */
+export function readyIssueSearch(labels: HarnessConfig["labels"]): string {
+  return `-label:"${labels.humanOnly}" -label:"${labels.blocked}" -label:"${labels.tracking}"`;
+}
+
 const FOLLOW_UP_RE = /^\s*(?:Regression|Scope cut) of #(\d+)/;
 
 /** The backlog from gh; undefined when gh fails or prints no list. */
@@ -124,9 +140,9 @@ export function readBacklog(
     "--label",
     labels.ready,
     "--search",
-    `-label:"${labels.humanOnly}" -label:"${labels.blocked}" -label:"${labels.tracking}"`,
+    readyIssueSearch(labels),
     "--limit",
-    "500",
+    String(READY_ISSUE_LIMIT),
     "--json",
     "number,author,body",
   ]);
@@ -138,7 +154,7 @@ export function readBacklog(
     "--label",
     labels.tracking,
     "--limit",
-    "100",
+    String(TRACKING_ISSUE_LIMIT),
     "--json",
     "number,author,body",
   ]);

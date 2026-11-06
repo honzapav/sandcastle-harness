@@ -7,6 +7,8 @@
 - `maxRuns` now counts per theme; `maxHours` still caps the whole start. `complete`, `batch-summary`, `loop-start` and `loop-end` come once per theme, and `session` records carry `branch`.
 - Open PRs of dated branches get no new work. A draft PR no theme will touch stays a draft until a human decides.
 - A start stops when gh cannot read the issues or PRs, instead of falling back to today's branch, and ends without an agent call when nothing is workable. `--review-only` reviews the newest open batch PR.
+- The prompt lists the ready issues with the harness's own query (search without `humanOnly`, `blocked` and `tracking` issues, up to 500 newest), so every issue of the chosen theme is in the agent's lists. Before, the prompt read only the 100 newest and could miss an older theme issue. The lists in the prompt now leave out `humanOnly` and `tracking`-labelled issues too.
+- When the issues or PRs cannot be read after a theme, the start stops (`stopped`, loop end `theme done, backlog unreadable`, exit 1) instead of reporting an empty backlog with exit 0.
 
 ## 0.22.1
 

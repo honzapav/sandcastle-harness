@@ -207,7 +207,12 @@ counts as open, because its PR still waits for the merge.
 
 With nothing workable the start ends without an agent call. When gh cannot
 read the issues or PRs, the start stops (`stopped`, exit 1) rather than mix
-issues on one branch.
+issues on one branch. The same holds after a theme: the theme is closed as done,
+then the start stops instead of reporting an empty backlog.
+
+The harness and the prompt list the ready issues with one query: open,
+`ready`, without `humanOnly`, `blocked` and `tracking` issues, the 500 newest.
+Every issue of the chosen theme is therefore in the agent's lists.
 
 `SANDCASTLE_BRANCH` pins one branch. A theme's branch means that theme and
 nothing after it. Any other branch means the agent works the whole issue list
