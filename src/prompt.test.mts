@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readBacklog } from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
 import {
   assembleFixPrompt,
@@ -45,16 +46,16 @@ const config = normalizeConfig({
 test("fills labels, prefix, main branch and the project section", () => {
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assemblePrompt(config, root, TRUSTED);
-  assert.match(prompt, /--label agent-ready --limit 100 --json number,title,labels,author /);
+  assert.match(prompt, /--label agent-ready --limit 500 --json number,title,labels,author /);
   // Issue texts come filtered through the harness, never from gh issue view.
   assert.doesNotMatch(prompt, /gh issue view <N> --comments/);
   assert.match(
     prompt,
-    /## Issue texts\n\n!`gh issue list --state open --label agent-ready [^\n]*--jq 'def trusted: /,
+    /## Issue texts\n\n!`gh issue list --state open [^\n]*--label agent-ready [^\n]*--jq 'def trusted: /,
   );
   // Tracking issues are few and carry the rules, so their bodies stay.
-  assert.match(prompt, /--label batch --limit 10 --json number,author,body --jq 'def trusted: /);
-  assert.match(prompt, /--label batch --limit 10/);
+  assert.match(prompt, /--label batch --limit 100 --json number,author,body --jq 'def trusted: /);
+  assert.match(prompt, /--label batch --limit 100/);
   assert.match(prompt, /Never pick a `humans` issue/);
   assert.match(prompt, /--grep="BOT"/);
   assert.match(prompt, /`BOT: <summary>`/);
@@ -433,6 +434,95 @@ test("an issue's text is cut at 20000 characters", {
   const texts = runFilter(prompt, "agent-ready", [long], TEXTS);
   assert.match(texts, /\(Cut at 20000 characters: split the issue\.\)/);
   assert.ok(texts.length < 20_200);
+});
+
+test("a theme limits the issue texts to its issues, a list of all issues stays", {
+  skip: !HAS_JQ && "jq not installed",
+}, () => {
+  const root = repoWithProjectSection("x");
+  const issues = [3, 4, 5].map((number) => ({ ...issue("honzapav", []), number }));
+  const themed = assemblePrompt(config, root, TRUSTED, undefined, [3, 5]);
+  const texts = runFilter(themed, "agent-ready", issues, TEXTS);
+  assert.match(texts, /### #3 /);
+  assert.match(texts, /### #5 /);
+  assert.doesNotMatch(texts, /### #4 /);
+  // Dependencies are read off the list, so it keeps the other themes' issues.
+  assert.deepEqual(
+    JSON.parse(runFilter(themed, "agent-ready", issues)).map((i: { number: number }) => i.number),
+    [3, 4, 5],
+  );
+  // A pinned branch has no theme.
+  const pinned = assemblePrompt(config, root, TRUSTED);
+  assert.match(runFilter(pinned, "agent-ready", issues, TEXTS), /### #4 /);
+});
+
+/** gh arguments of a prompt expression, up to `--json` (the query, not the fields or the filter). */
+function promptQueries(prompt: string): string[][] {
+  return [...prompt.matchAll(/!`gh issue list (.*?) --json /g)].map((m) =>
+    [...m[1].matchAll(/'([^']*)'|(\S+)/g)].map((part) => part[1] ?? part[2]),
+  );
+}
+
+const queryOf = (args: string[]) => {
+  const at = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+  return { label: at("--label"), search: at("--search"), limit: at("--limit") };
+};
+
+function harnessQuery(queries: ReturnType<typeof queryOf>[], label: string) {
+  const query = queries.find((q) => q.label === label);
+  assert.ok(query, `harness query for ${label}`);
+  return query;
+}
+
+// The harness picks themes from readBacklog; the agent reads the issues from
+// the prompt's lists. Any difference in search or limit lets a theme issue
+// fall out of the agent's view (codex review on #101: 500 vs 100).
+test("the prompt lists the issues with the harness's own queries", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED, undefined, [1]);
+  const asked: string[][] = [];
+  readBacklog(
+    (args) => {
+      asked.push(args);
+      return "[]";
+    },
+    config.labels,
+    TRUSTED,
+  );
+  const harness = asked.map(queryOf);
+  const ready = harnessQuery(harness, "agent-ready");
+  const tracking = harnessQuery(harness, "batch");
+  const queries = promptQueries(prompt).map(queryOf);
+  assert.equal(queries.length, 3);
+  // Both ready lists (the list and the texts), then the tracking issues.
+  for (const [i, expected] of [ready, ready, tracking].entries())
+    assert.deepEqual(queries[i], expected, `prompt query ${i}`);
+  assert.equal(ready.limit, "500");
+  assert.match(String(ready.search), /-label:"humans"/);
+});
+
+test("the theme filter finds an issue older than the 100 newest", {
+  skip: !HAS_JQ && "jq not installed",
+}, () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED, undefined, [1]);
+  const limit = Number(queryOf(promptQueries(prompt)[1]).limit);
+  // gh lists newest first and cuts at the limit: #101 down to #1 fit in 500.
+  const issues = Array.from({ length: Math.min(101, limit) }, (_, i) => ({
+    ...issue("honzapav", []),
+    number: 101 - i,
+  }));
+  const texts = runFilter(prompt, "agent-ready", issues, TEXTS);
+  assert.match(texts, /### #1 fix it/);
+  assert.doesNotMatch(texts, /### #2 /);
+  const list = JSON.parse(runFilter(prompt, "agent-ready", issues)) as { number: number }[];
+  assert.ok(list.some((i) => i.number === 1));
+});
+
+test("the agent stops at the end of the theme, not of the backlog", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
+  assert.match(prompt, /issue of this branch's theme whose predecessors/);
+  assert.match(prompt, /Never pick an issue outside the theme/);
+  assert.match(prompt, /issue is left in this branch's theme/);
+  assert.doesNotMatch(prompt, /They never limit the scope/);
 });
 
 test("tracking issue bodies by other users are left out", {

@@ -42,6 +42,8 @@ export interface LoopStartRecord {
 
 export interface SessionRecord {
   type: "session";
+  /** The batch branch the session worked for; a loop can go through several themes. */
+  branch: string;
   /** Run number within the loop; review-only starts use 1. */
   run: number;
   phase: AgentPhase;

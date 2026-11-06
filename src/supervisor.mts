@@ -20,10 +20,19 @@ import { loopAgent } from "./agent.mts";
 import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
 import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
+  type Backlog,
+  isThemeBranch,
   listOpenPullRequests,
   openPullRequestHeads,
+  planThemes,
+  READY_ISSUE_LIMIT,
+  readBacklog,
+  readyIssueSearch,
   resolveBatchBranch,
   reviewTargets,
+  type Theme,
+  themeNote,
+  themesInScope,
 } from "./batch.mts";
 import {
   type BatchPr,
@@ -46,6 +55,7 @@ import {
 } from "./bounds.mts";
 import {
   applyEnvOverrides,
+  batchBranch,
   CLAUDE_HOME_PATH,
   type HarnessConfig,
   REVIEW_ONLY_ENV,
@@ -57,7 +67,7 @@ import {
   egressProxyEnv,
 } from "./egress.mts";
 import { installedHarnessVersion } from "./install.mts";
-import { closedIssues } from "./issues.mts";
+import { closedIssues, formatIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
@@ -316,8 +326,10 @@ export interface SupervisorDeps {
   commitMessage?: (sha: string) => string;
   /** Clock for the maxHours deadline. */
   now?: () => number;
-  /** Head branches of open PRs (batch branch resume); production asks gh. */
+  /** Head branches of open PRs (`--review-only`, a pinned branch); production asks gh. */
   openPullRequestHeads?: () => string[];
+  /** The issues themes are chosen from; production asks gh. */
+  backlog?: () => Backlog | undefined;
   /** Runs `gh` on the host and returns its trimmed stdout; throws when gh fails. */
   ghOutput?: (args: string[]) => string;
   /** Docker mode: the agent's own clone, ready for a run; returns its path. */
@@ -384,13 +396,57 @@ export async function runSupervisor(
   if (inContainer) Object.assign(process.env, hostGitEnv(process.env));
   const prepare = deps.prepareAgentRepo ?? prepareAgentRepo;
   let agentRepo = repoRoot;
-  const batch = resolveBatchBranch(
-    config,
-    deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)),
-  );
-  const branch = batch.branch;
-  if (batch.resumed)
-    log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
+  // The gh calls of the webhook and the batch PR: stderr in the error, 60 s at most.
+  const ghBatch = deps.ghOutput ?? ghRunner(repoRoot);
+  // Issue text by anyone else never reaches a prompt: the repo may be
+  // public, and a comment the agent reads is an instruction to it.
+  const lookup = (args: string[]): string | undefined => {
+    try {
+      return ghOutput(args) || undefined;
+    } catch (e) {
+      log(`gh ${args.join(" ")} failed: ${(e as Error).message}`);
+      return undefined;
+    }
+  };
+  const trusted = resolveTrustedAuthors(config.trustedAuthors, {
+    owner: () => lookup(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
+    self: () => lookup(["api", "user", "--jq", ".login"]),
+  });
+  if (trusted.logins.length === 0) {
+    log(
+      "No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
+    );
+    exit(1);
+  }
+  log(trusted.description);
+
+  // One PR carries one theme. A pin to a branch that is no theme's, and a
+  // review-only start, work on no theme: the pin is the operator's explicit
+  // choice of one branch for everything.
+  const reviewOnly = process.env[REVIEW_ONLY_ENV] === "1";
+  const pinned = process.env.SANDCASTLE_BRANCH || undefined;
+  const scope = process.env.SANDCASTLE_SCOPE ?? "";
+  const themed = !reviewOnly && (pinned === undefined || isThemeBranch(config, pinned));
+  const backlogNow = deps.backlog ?? (() => readBacklog(ghBatch, config.labels, trusted.logins));
+  const planNow = (): Theme[] | undefined => {
+    const backlog = backlogNow();
+    const prs = listOpenPullRequests(ghOutput);
+    return backlog && prs ? planThemes(config, backlog, prs) : undefined;
+  };
+  const planned = themed ? planNow() : undefined;
+  let theme: Theme | undefined = (
+    pinned ? planned?.filter((t) => t.branch === pinned) : themesInScope(planned ?? [], scope)
+  )?.[0];
+  const batch =
+    themed && !pinned
+      ? { branch: batchBranch(config), resumed: false }
+      : resolveBatchBranch(
+          config,
+          deps.openPullRequestHeads ?? (() => openPullRequestHeads(config, repoRoot)),
+        );
+  let branch = theme?.branch ?? batch.branch;
+  const resumed = theme?.resumed ?? batch.resumed;
+  if (resumed) log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
   // The batch as the loop webhook reports it: its PR, the issues this start
   // closed (the PR gets a Closes line for each), and what it cost so far.
   // `trackPr`: the harness keeps the batch PR (webhook on and a backlog at
@@ -399,6 +455,9 @@ export async function runSupervisor(
   let trackPr = false;
   let openedDraft = false;
   const closedInBatch = new Set<number>();
+  // Issues earlier themes of this start closed; `postup` counts the start.
+  let closedEarlier = 0;
+  let summarySince = loopStartedAt;
   let batchCostUsd: number | undefined;
   let batchOk: boolean | undefined;
   let openAtStart: number | undefined;
@@ -406,11 +465,9 @@ export async function runSupervisor(
     if (usd !== undefined) batchCostUsd = (batchCostUsd ?? 0) + usd;
   };
   const progress = (): string => {
-    const done = closedInBatch.size;
+    const done = closedEarlier + closedInBatch.size;
     return openAtStart === undefined ? String(done) : `${done}/${Math.max(openAtStart, done)}`;
   };
-  // The gh calls of the webhook and the batch PR: stderr in the error, 60 s at most.
-  const ghBatch = deps.ghOutput ?? ghRunner(repoRoot);
   const batchGit = deps.batchGit ?? ((args: string[], cwd: string) => gitRunner(cwd)(args));
   const ghQuiet = (args: string[]): string | undefined => {
     try {
@@ -458,9 +515,9 @@ export async function runSupervisor(
         "--label",
         config.labels.ready,
         "--search",
-        `-label:"${config.labels.humanOnly}" -label:"${config.labels.blocked}"`,
+        readyIssueSearch(config.labels),
         "--limit",
-        "500",
+        String(READY_ISSUE_LIMIT),
         "--json",
         "number",
         "--jq",
@@ -482,18 +539,17 @@ export async function runSupervisor(
         new Date(now()),
       ),
     );
+  const notifyContext = { project: config.project, branch };
   const notifier = withWebhook(
-    createNotifier(
-      config.notify,
-      { project: config.project, branch },
-      { warn: log, env: takeNotifySecrets(config) },
-    ),
+    createNotifier(config.notify, notifyContext, { warn: log, env: takeNotifySecrets(config) }),
     webhookOn ? postEvent : async () => {},
   );
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
   // stretched by limit waits and backoffs cannot run for days unnoticed.
   const deadline = config.maxHours === undefined ? Infinity : now() + config.maxHours * 3_600_000;
-  let lastRunId = `0/${config.maxRuns}`;
+  // maxRuns caps the runs of one theme; a new theme gets its own.
+  let lastRun = config.maxRuns;
+  let lastRunId = `0/${lastRun}`;
   const deadlineReached = async (afterMs = 0): Promise<boolean> => {
     if (now() + afterMs < deadline) return false;
     const message =
@@ -524,29 +580,7 @@ export async function runSupervisor(
     exit(1);
   }
 
-  // Issue text by anyone else never reaches a prompt: the repo may be
-  // public, and a comment the agent reads is an instruction to it.
-  const lookup = (args: string[]): string | undefined => {
-    try {
-      return ghOutput(args) || undefined;
-    } catch (e) {
-      log(`gh ${args.join(" ")} failed: ${(e as Error).message}`);
-      return undefined;
-    }
-  };
-  const trusted = resolveTrustedAuthors(config.trustedAuthors, {
-    owner: () => lookup(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
-    self: () => lookup(["api", "user", "--jq", ".login"]),
-  });
-  if (trusted.logins.length === 0) {
-    log(
-      "No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
-    );
-    exit(1);
-  }
-  log(trusted.description);
-
-  let promptFile = writePrompt(config, repoRoot, trusted.logins);
+  let promptFile = writePrompt(config, repoRoot, trusted.logins, undefined, theme?.issues);
   const runLog = createRunLog(repoRoot, loopStartedAt, log);
   let promptHash = runLog.archivePrompt(promptFile);
   // The review phase reads the batch as its own session, without the
@@ -555,7 +589,6 @@ export async function runSupervisor(
   const reviewPromptFile = config.review
     ? writeReviewPrompt(config, repoRoot, trusted.logins)
     : undefined;
-  const reviewOnly = process.env[REVIEW_ONLY_ENV] === "1";
   // Open PRs at start: a review covers the batch PR plus every PR opened or
   // pushed to after this point (reviewTargets). A review-only start has no
   // run behind it, so it reads the batch PR alone.
@@ -595,24 +628,26 @@ export async function runSupervisor(
       `telemetry is configured but ${HEADER_ENV} is empty; the agent runs without it. Check the Keychain entry ${config.telemetry.headerKeychainService}.`,
     );
   }
-  runLog.append({
-    type: "loop-start",
-    project: config.project,
-    branch,
-    resumed: batch.resumed,
-    harnessVersion: installedHarnessVersion(),
-    sandbox: config.sandbox,
-    profile,
-    model: config.model,
-    reviewModel: config.review?.model,
-    reviewFallbackModel: config.review?.fallbackModel,
-    maxIterations: config.maxIterations,
-    maxRuns: config.maxRuns,
-    maxHours: config.maxHours,
-    scope: process.env.SANDCASTLE_SCOPE || undefined,
-    prompt: reviewOnly ? undefined : promptHash,
-    trustedAuthors: trusted.logins,
-  });
+  const recordLoopStart = (resumedBranch: boolean): void =>
+    runLog.append({
+      type: "loop-start",
+      project: config.project,
+      branch,
+      resumed: resumedBranch,
+      harnessVersion: installedHarnessVersion(),
+      sandbox: config.sandbox,
+      profile,
+      model: config.model,
+      reviewModel: config.review?.model,
+      reviewFallbackModel: config.review?.fallbackModel,
+      maxIterations: config.maxIterations,
+      maxRuns: config.maxRuns,
+      maxHours: config.maxHours,
+      scope: process.env.SANDCASTLE_SCOPE || undefined,
+      prompt: reviewOnly ? undefined : promptHash,
+      trustedAuthors: trusted.logins,
+    });
+  recordLoopStart(resumed);
 
   // One record per agent session, its transcript copied out of Claude Code's
   // store (which prunes old sessions) under the loop's id.
@@ -620,13 +655,14 @@ export async function runSupervisor(
     iteration: AgentIteration | undefined,
     fields: Omit<
       SessionRecord,
-      "type" | "agentLog" | "sessionId" | "transcript" | "claudeCodeVersion"
+      "type" | "branch" | "agentLog" | "sessionId" | "transcript" | "claudeCodeVersion"
     >,
   ): void {
     const archived = runLog.archiveSession(iteration?.sessionFilePath, fields.name);
     runLog.append({
       type: "session",
       ...fields,
+      branch,
       sessionId: archived?.sessionId ?? iteration?.sessionId,
       transcript: archived?.transcript,
       claudeCodeVersion: archived?.claudeCodeVersion,
@@ -1368,7 +1404,7 @@ export async function runSupervisor(
       gh: ghRead,
       mainBranch: config.mainBranch,
       branch,
-      since: loopStartedAt,
+      since: summarySince,
       labels: { agent: config.labels.agent, needsHuman: config.labels.needsHuman },
       trusted: trusted.logins,
       handedToMerge,
@@ -1398,12 +1434,12 @@ export async function runSupervisor(
     }
   };
 
-  const batchSpec = {
+  const batchSpec = () => ({
     branch,
     mainBranch: config.mainBranch,
     label: config.labels.agent,
     commitPrefix: config.commitPrefix,
-  };
+  });
   const reasonOf = (e: unknown) => (e as Error).message;
 
   // Creates the batch branch on origin; a reason when the draft path is off
@@ -1422,7 +1458,7 @@ export async function runSupervisor(
       if (local.kind === "unsafe") return `local branch ${branch} in ${cwd}: ${local.reason}`;
     }
     try {
-      createBatchBranch(ghBatch, batchSpec);
+      createBatchBranch(ghBatch, batchSpec());
     } catch (e) {
       return reasonOf(e);
     }
@@ -1456,7 +1492,7 @@ export async function runSupervisor(
     const skipped = batchBranchOnOrigin(checkoutRepo());
     try {
       if (skipped) throw new Error(skipped);
-      batchPr = createDraftPr(ghBatch, batchSpec);
+      batchPr = createDraftPr(ghBatch, batchSpec());
       openedDraft = true;
       log(`Opened draft PR #${batchPr.number} for ${branch}: ${batchPr.url}`);
     } catch (e) {
@@ -1500,30 +1536,91 @@ export async function runSupervisor(
     exit(signal === "SIGINT" ? 130 : 143);
   });
 
-  // With the webhook on and a backlog at start, the harness keeps the batch
+  // With the webhook on and work on the branch, the harness keeps the batch
   // PR: a draft opens now, so the webhook reports it from the first event
   // on. An open PR of the branch (a resumed batch) is the batch PR already.
   // Without the webhook the agent opens the PR with its first issue, as it
   // always did. Every step is bookkeeping: a failure is logged, and the
   // agent opens the PR instead.
-  if (config.webhook && openAtStart !== undefined && openAtStart > 0) {
+  function openBatchPr(): void {
+    if (!config.webhook || !(theme || (openAtStart !== undefined && openAtStart > 0))) return;
     trackPr = true;
     batchPr = findBatchPr(ghBatch, branch);
     if (!batchPr) openBatchDraft();
     if (batchPr) {
-      promptFile = writePrompt(config, repoRoot, trusted.logins, {
-        pr: batchPr.number,
-        opened: openedDraft,
-      });
+      promptFile = writePrompt(
+        config,
+        repoRoot,
+        trusted.logins,
+        { pr: batchPr.number, opened: openedDraft },
+        theme?.issues,
+      );
       promptHash = runLog.archivePrompt(promptFile);
     }
   }
 
+  if (themed && !theme) {
+    if (!planned) {
+      const message =
+        "Could not read the issues and PRs from GitHub, so no theme can be chosen; stopping rather than mixing issues on one branch.";
+      log(message);
+      await notifier.send("stopped", message, lastRunId);
+      await sendBatchSummary("stopped, backlog unreadable", lastRunId);
+      exit(1);
+    }
+    const message = "No workable issue, backlog empty.";
+    log(message);
+    await notifier.send("complete", message, lastRunId);
+    await sendBatchSummary("complete, backlog empty", lastRunId, true);
+    exit(0);
+  }
+
+  openBatchPr();
+
+  // Issues of finished themes. A theme the agent left with issues open (an
+  // open predecessor) is not taken again in this start unless it gained one.
+  const attempted = new Set<number>();
+  // The theme after this one; "unreadable" when gh cannot read the issues or
+  // PRs, which is not an empty backlog: themes may be left.
+  const nextTheme = (): Theme | "unreadable" | undefined => {
+    if (!theme || pinned) return undefined;
+    for (const issue of theme.issues) attempted.add(issue);
+    const themes = planNow();
+    if (!themes) return "unreadable";
+    return themesInScope(themes, scope).find((t) =>
+      t.issues.some((issue) => !attempted.has(issue)),
+    );
+  };
+  function enterTheme(next: Theme): void {
+    theme = next;
+    branch = next.branch;
+    eventContext.branch = branch;
+    notifyContext.branch = branch;
+    closedEarlier += closedInBatch.size;
+    closedInBatch.clear();
+    summarySince = new Date(now());
+    batchPr = undefined;
+    trackPr = false;
+    openedDraft = false;
+    log(`Next theme: ${branch}, issues ${formatIssues(next.issues)}.`);
+    promptFile = writePrompt(config, repoRoot, trusted.logins, undefined, next.issues);
+    promptHash = runLog.archivePrompt(promptFile);
+    openBatchPr();
+    recordLoopStart(next.resumed);
+  }
+  // No issue of the theme is workable any more: nothing for an agent to do.
+  const themeFinished = (): boolean => {
+    const current = theme;
+    if (!current) return false;
+    const ready = backlogNow()?.ready;
+    return ready !== undefined && !ready.some((i) => current.issues.includes(i.number));
+  };
+
   let otherFailures = 0;
   let stuck: StuckState | undefined;
 
-  for (let runNumber = 1; runNumber <= config.maxRuns; runNumber++) {
-    const runId = `${runNumber}/${config.maxRuns}`;
+  for (let runNumber = 1; runNumber <= lastRun; runNumber++) {
+    const runId = `${runNumber}/${lastRun}`;
     lastRunId = runId;
     if (await deadlineReached()) exit(1);
     // notify() runs the user's command from config and never throws; awaiting
@@ -1637,7 +1734,9 @@ export async function runSupervisor(
             agent: loopAgent(config.model),
             promptFile,
             // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
-            promptArgs: { SCOPE: process.env.SANDCASTLE_SCOPE ?? "" },
+            promptArgs: {
+              SCOPE: [theme ? themeNote(theme) : "", scope].filter(Boolean).join("\n\n"),
+            },
             maxIterations: budget,
             idleTimeoutSeconds: config.idleTimeoutSeconds,
             completionSignal: [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL],
@@ -1695,10 +1794,17 @@ export async function runSupervisor(
           break;
         }
         if (result.completionSignal === ISSUE_DONE_SIGNAL) {
+          const finished = themeFinished();
           log(
-            `Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`,
+            finished
+              ? `Issue done, no workable issue left in theme ${branch}.`
+              : `Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`,
           );
           if (config.review?.when === "issue") await runReviewPhase(runNumber, notify);
+          if (finished) {
+            completed = true;
+            break;
+          }
           continue;
         }
         // No signal: the call spent its whole budget without finishing an
@@ -1748,11 +1854,28 @@ export async function runSupervisor(
     }
 
     if (completed) {
-      const completeMessage = `Agent reported COMPLETE, backlog empty. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
+      const next = nextTheme();
+      const done = theme ? `Theme ${branch} done` : "Agent reported COMPLETE";
+      if (next === "unreadable") {
+        const message = `${done}, but the issues and PRs could not be read from GitHub, so the next theme is unknown; stopping, the next start goes on. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
+        log(message);
+        await notify("stopped", message);
+        await sendBatchSummary("theme done, backlog unreadable", runId, true);
+        exit(1);
+      }
+      const completeMessage = `${done}, ${next ? `next ${next.branch}` : "backlog empty"}. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
       log(completeMessage);
       await notify("complete", completeMessage);
-      await sendBatchSummary("complete, backlog empty", runId, true);
-      exit(0);
+      await sendBatchSummary(
+        next ? "complete, theme done" : "complete, backlog empty",
+        runId,
+        true,
+      );
+      if (!next) exit(0);
+      enterTheme(next);
+      otherFailures = 0;
+      lastRun = runNumber + config.maxRuns;
+      continue;
     }
 
     // A limit makes Claude Code exit non-zero (or the guard aborted the call
@@ -1811,10 +1934,7 @@ export async function runSupervisor(
 
   const exhaustedMessage = `${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`;
   log(exhaustedMessage);
-  await notifier.send("stopped", exhaustedMessage, `${config.maxRuns}/${config.maxRuns}`);
-  await sendBatchSummary(
-    `stopped, ${config.maxRuns} runs exhausted`,
-    `${config.maxRuns}/${config.maxRuns}`,
-  );
+  await notifier.send("stopped", exhaustedMessage, `${lastRun}/${lastRun}`);
+  await sendBatchSummary(`stopped, ${config.maxRuns} runs exhausted`, `${lastRun}/${lastRun}`);
   exit(1);
 }

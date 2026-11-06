@@ -8,9 +8,10 @@ and reaches every repo through a version bump.
 Built on [`@ai-hero/sandcastle`](https://github.com/mattpocock/sandcastle):
 the agent (Claude Code, subscription auth) runs in a Docker container over a
 bind-mounted git worktree, works through GitHub issues labelled
-`ready-for-agent` one per iteration, commits to a batch branch
-`backlog/YYYY-MM-DD` (continued across days while its PR is open),
-pushes, opens or updates one PR per batch and never merges. The loop never
+`ready-for-agent` one per iteration, commits to one branch per theme
+(`backlog/tracking-<n>` for a tracking issue and the issues it lists,
+`backlog/issue-<n>` for an issue no tracking issue lists),
+pushes, opens or updates one PR per theme and never merges. The loop never
 runs on extra usage and never stops on a Claude limit: a call that bills as
 extra usage or hits a limit is aborted, its account is set aside until the
 reset, and the loop goes on on the next account; only when every account is
@@ -41,9 +42,10 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
    ```
 
 2. GitHub labels: `ready-for-agent`, `ralph-tracking`, `human-only` (names
-   configurable). A `ralph-tracking` issue is optional; it orders a batch and
-   prescribes the PR title. It never limits scope: the agent works every open
-   `ready-for-agent` issue.
+   configurable). A `ralph-tracking` issue is optional; it defines a theme:
+   the issues it lists share one branch and one PR, in its order, under the
+   PR title it prescribes. Every other `ready-for-agent` issue gets a branch
+   and a PR of its own.
 
 3. Keychain entries on the machine that runs the loop (values never on disk;
    over ssh unlock the login keychain in the same `ssh -t` command):
@@ -101,7 +103,7 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
 | `keychain.notifySecrets` | `{}` | Secrets of the `notify` command, `ENV_NAME` -> Keychain service (`{ "NTFY_TOPIC": "sandcastle.ntfy.topic" }`). Read like the tokens, handed to the notify command's environment only, never the agent's; `check` lists the names. `SANDCASTLE_*` and the two token names are refused |
 | `model` | `claude-opus-5-5` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
-| `branchPrefix` | `backlog` | Batch branch `<prefix>/YYYY-MM-DD`; a start continues on the newest such branch with an open PR, `SANDCASTLE_BRANCH` pins one |
+| `branchPrefix` | `backlog` | Theme branches `<prefix>/tracking-<n>` and `<prefix>/issue-<n>`; `SANDCASTLE_BRANCH` pins one branch (see Themes) |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
 | `switchAccountAt` | `{ "fiveHour": 85, "sevenDay": 95 }` | Percent of a subscription window at which an account gets no new agent call: the loop moves to the next account before the window runs out mid-call. The 5-hour window resets within hours and gets the wider margin; a 7-day one parked early keeps the account off for days. A number sets both. Integers 1-100 |
@@ -133,7 +135,9 @@ keys listed), so a typo cannot silently leave a default in force. This holds
 for every nested block too; `keychain.claudeTokens` and `pricing` are
 free-form maps.
 
-`SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a run.
+`SANDCASTLE_SCOPE` (e.g. `"only issue #84"`) narrows the issue selection for a
+start: a scope that names issues keeps only those, in their themes; any other
+text goes to the agent as it is.
 
 ### Host mode
 
@@ -162,23 +166,66 @@ One iteration is one issue and one fresh context. The agent picks an issue,
 finishes it (commit pushed, PR open, issue closed) and ends its turn with
 `<promise>ISSUE_DONE</promise>`; the harness starts the next iteration on the
 same branch with a context that holds nothing of the previous issue. The other
-signal, `<promise>COMPLETE</promise>`, means the backlog is empty and stops the
-loop.
+signal, `<promise>COMPLETE</promise>`, means the theme has no workable issue left and
+ends the theme. The harness ends it by itself, without another agent call,
+when an issue was the theme's last.
 
 A run is up to `maxIterations` such issues; then the run ends, the next one
-starts a new sandbox and syncs the branch. Capacity of a loop is therefore
-`maxIterations x maxRuns` issues, and an iteration that ends without a signal
+starts a new sandbox and syncs the branch. Capacity of a theme is therefore
+`maxIterations x maxRuns` issues; each theme gets `maxRuns` of its own and
+`maxHours` caps the whole start. An iteration that ends without a signal
 (the agent spent the budget without finishing) costs the rest of that run's
 budget, not the loop. Nothing is lost between iterations: the worktree and the
 batch branch stay, and an unfinished issue is simply open again on the next
 issue list.
 
+### Themes
+
+One PR carries one theme. At start, and when a theme ends, the harness reads
+the open `labels.ready` issues (not `labels.humanOnly`, `labels.blocked` or
+`labels.tracking`) and the open `labels.tracking` issues by trusted authors,
+and groups them:
+
+- A tracking issue is a theme on `<branchPrefix>/tracking-<n>`. It holds every
+  workable issue the tracking issue's body names as `#<n>`, however many. An
+  issue two tracking issues name belongs to the older one.
+- An issue no tracking issue names is a theme of its own on
+  `<branchPrefix>/issue-<n>`.
+- A follow-up (`Regression of #<PR>` or `Scope cut of #<PR>` on the first line
+  of an issue by a trusted author) of an open batch PR joins that PR's branch,
+  since a branch off `mainBranch` would not hold the code it is about. A
+  tracking issue that names the follow-up goes first.
+
+Themes with an open PR come first, then the lowest issue number. The agent
+gets the theme in its prompt and only the theme's issue texts. When the theme
+ends, the harness closes it like a loop end (review, ready for review, `complete`,
+`batch-summary`) and goes on with the next theme on its own branch, in the same
+start. A theme the agent left with issues open (an open predecessor) is taken
+again in that start only if it gained an issue; the next start tries it again.
+A closed predecessor whose code is on neither the branch nor `mainBranch`
+counts as open, because its PR still waits for the merge.
+
+With nothing workable the start ends without an agent call. When gh cannot
+read the issues or PRs, the start stops (`stopped`, exit 1) rather than mix
+issues on one branch. The same holds after a theme: the theme is closed as done,
+then the start stops instead of reporting an empty backlog.
+
+The harness and the prompt list the ready issues with one query: open,
+`ready`, without `humanOnly`, `blocked` and `tracking` issues, the 500 newest.
+Every issue of the chosen theme is therefore in the agent's lists.
+
+`SANDCASTLE_BRANCH` pins one branch. A theme's branch means that theme and
+nothing after it. Any other branch means the agent works the whole issue list
+on it, as one PR; that is the operator's choice, and the only way to mix.
+
+Open PRs of dated branches (`<branchPrefix>/YYYY-MM-DD`, the scheme up to
+0.22) get no new work: the issues they left open are themes like any other.
+A draft PR no theme will touch stays a draft: the loop never releases unfinished work to the merge pass, a human decides.
+
 ### Batch PR
 
 Without `webhook`, the agent opens the batch PR with its first issue. With
-`webhook` set and at least one open `labels.ready` issue at start (not
-counting `labels.humanOnly` and `labels.blocked`), the harness keeps the
-batch PR instead:
+`webhook` set, the harness keeps the PR of every theme instead:
 
 - It opens the PR as a draft before the first iteration (label
   `labels.agent`, title `chore(sandcastle): batch <branch>`). An open PR of
@@ -193,7 +240,7 @@ batch PR instead:
 - The prompt names the PR, so the agent updates it instead of opening one.
 - After every finished issue the harness appends a `Closes #<N>` line for
   each issue the batch closed that the body lacks.
-- After a batch that ends well (`batch-summary` with `ok`: backlog done) it
+- After a theme that ends well (`batch-summary` with `ok`) it
   marks the batch PR ready for review, if the body closes at least one
   issue: the draft it opened in this start, or a reused PR that carries
   `labels.agent`. A stop, a failure or a signal leaves the draft a draft.
@@ -443,8 +490,10 @@ that switch on it keep working),
 `complete`, `run-failed`, `account-switch` (the loop moved to the next
 Claude account, with the reason), `limit-wait` (every account is out), `stopped` (any
 terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C), and
-`batch-summary` (last, once per loop end, after `complete` or `stopped`, and
-after a `--review-only` start). The
+`batch-summary` (once per theme end and last at the loop end, after `complete`
+or `stopped`, and after a `--review-only` start). `complete` is sent per theme
+too, and `SANDCASTLE_BRANCH` of every event is the branch of the theme it
+belongs to. The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
@@ -573,12 +622,10 @@ the run records in `.sandcastle/logs/runs.jsonl`, `sessions/` and `prompts/`
 (Metrics -> Run records). The loop
 start (UTC) is in the name because run numbers restart at every `start`, so a
 restart on the same branch writes new files instead of appending to the old ones. `stop` kills the session; the worktree and the batch branch stay. The
-next `start` resumes the newest batch branch whose PR into `mainBranch` is
-still open (any day, so a batch under review keeps growing instead of a
-second PR opening beside it); with no open batch PR it starts today's branch.
-A merged or closed PR is never resumed. `start` and `status` say
-`(resumed, its PR is open)` when that happened; a failing `gh` (offline, no
-auth) falls back to today's branch.
+next `start` chooses the theme again (see Themes): a theme with an open PR
+comes first, so an interrupted theme goes on on its branch. `start` and
+`status` name the newest open batch PR; the supervisor's choice is in
+`loop.log`.
 
 ### Webhook
 
@@ -615,12 +662,12 @@ application/json`. The body:
 | `projekt` | `project` |
 | `repo` | `owner/name`, from `gh repo view` at start, else from the origin URL |
 | `stroj` | the machine's host name without `.local` |
-| `vetev` | the batch branch |
-| `pr_url` | the batch PR, once known |
+| `vetev` | the theme's branch |
+| `pr_url` | the theme's PR, once known |
 | `znacka_behu` | `SANDCASTLE_RUN_TAG` from the loop's environment, `""` when unset |
 | `postup` | issues this start closed, `done/total` with the open `labels.ready` issues at start as the total |
 | `cena_usd` | estimated cost of this start so far, all phases; left out without a price for the model |
-| `ok` | `batch-summary` only: `true` when the backlog is done (or a `--review-only` start finished), else `false` |
+| `ok` | `batch-summary` only: `true` when the theme is done (or a `--review-only` start finished), else `false` |
 | `cas` | ISO time of the event |
 
 Posts go out one at a time in the order of the events, so a heartbeat never
@@ -840,10 +887,10 @@ A repo that sets none of them gets a prompt without those three lines, which
 is the point: a rule about runtimes a project does not have is noise in every
 iteration's context.
 
-Tracking issues (`ralph-tracking`): order and dependencies for the issues
-they list, operating rules, the batch PR title. All open tracking issues
-apply; the newest one's PR title wins. Issues no tracking issue mentions are
-still in scope and are picked by number.
+Tracking issues (`ralph-tracking`): the theme, order and dependencies for the
+issues they list, operating rules, the PR title of their own PR. The dependency
+lists of all open tracking issues apply. Issues no tracking issue mentions stand
+alone (see Themes).
 
 ## Metrics
 
@@ -883,10 +930,10 @@ names) and `at`.
 
 | `type` | Written | Fields |
 |---|---|---|
-| `loop-start` | once per start | `project`, `branch`, `resumed`, `harnessVersion`, `sandbox`, `profile`, `model`, `reviewModel`, `reviewFallbackModel`, `maxIterations`, `maxRuns`, `maxHours`, `scope`, `prompt`, `trustedAuthors` |
-| `session` | after every agent session: implement iteration, review, fix round | `run`, `phase` (`implement`, `review`, `fix`), `name`, `iteration`, `model`, `sessionId`, `transcript`, `agentLog`, `claudeCodeVersion`, `issue`, `closed`, `prs`, `completionSignal`, `aborted`, `durationMs`, `usage`, `costUsd`, `subagents`, `commits`, `prompt` |
+| `loop-start` | once per theme of a start, under the same `loop` | `project`, `branch`, `resumed`, `harnessVersion`, `sandbox`, `profile`, `model`, `reviewModel`, `reviewFallbackModel`, `maxIterations`, `maxRuns`, `maxHours`, `scope`, `prompt`, `trustedAuthors` |
+| `session` | after every agent session: implement iteration, review, fix round | `branch`, `run`, `phase` (`implement`, `review`, `fix`), `name`, `iteration`, `model`, `sessionId`, `transcript`, `agentLog`, `claudeCodeVersion`, `issue`, `closed`, `prs`, `completionSignal`, `aborted`, `durationMs`, `usage`, `costUsd`, `subagents`, `commits`, `prompt` |
 | `run-end` | after every run | `run`, `outcome` (`finished`, `complete`, `failed`), `error`, `iterations`, `commits`, `closed`, `durationMs`, `usage`, `costUsd` |
-| `loop-end` | when the loop stops, whatever stops it | `outcome` (the batch summary's first line) |
+| `loop-end` | when a theme ends and when the loop stops, whatever stops it | `outcome` (the batch summary's first line) |
 
 A field without a value is left out. For review sessions `iteration` is the
 review round (0 before any fix round), for fix sessions the fix round.
@@ -912,7 +959,7 @@ Nothing prunes `.sandcastle/logs/`; a transcript is a few MB at most. Writing
 the record never stops the loop: a failed write logs one line in `loop.log`.
 
 Outcomes stay on GitHub and are joined by `issue` and `prs`, and by the
-`branch` of the loop's `loop-start` (merged or not, `Regression of #<PR>`, `Scope cut of #<PR>`, `needs-human` set by a human,
+`branch` of the session (merged or not, `Regression of #<PR>`, `Scope cut of #<PR>`, `needs-human` set by a human,
 `agent-blocked`). Examples:
 
 ```bash
@@ -996,8 +1043,9 @@ itself: it compares the image's creation time with the mtime of
   `ssh -t` and start again.
 - **Agent outputs COMPLETE with issues left.** Issues blocked by an open
   predecessor (tracking issue dependency list) or labelled `human-only` are
-  not workable; everything else is. Prompt core 0.1.0 states that a
-  tracking issue never bounds the scope.
+  not workable, and COMPLETE ends the theme, not the backlog: the harness
+  goes on with the next theme. Issues of a theme left open wait for the next
+  start.
 - **`Could not fetch from origin (reusing worktree ...)`** in `loop.log` is
   the host git talking to origin with the host credentials; harmless, the
   agent syncs with `origin/<main>` inside the container.

@@ -47,7 +47,7 @@ export interface HarnessConfig {
   };
   /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
   model: string;
-  /** Batch branch is `<branchPrefix>/YYYY-MM-DD`. `SANDCASTLE_BRANCH` overrides. */
+  /** Theme branches are `<branchPrefix>/tracking-<n>` and `<branchPrefix>/issue-<n>`. `SANDCASTLE_BRANCH` overrides. */
   branchPrefix: string;
   /** Iterations per run. `SANDCASTLE_MAX_ITERATIONS` overrides. */
   maxIterations: number;
