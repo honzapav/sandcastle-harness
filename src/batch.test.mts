@@ -343,4 +343,3 @@ test("the note names the branch, the issues and the tracking issue", () => {
     /tracking issue/,
   );
 });
-
