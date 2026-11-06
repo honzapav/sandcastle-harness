@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.0
 
 - One PR carries one theme. A tracking issue and the issues it lists share the branch `<branchPrefix>/tracking-<n>` and one PR, with no cap on their number; an issue no tracking issue lists gets `<branchPrefix>/issue-<n>` and a PR of its own. The harness chooses the theme, the agent gets only its issue texts, and when a theme ends the loop reviews it, marks its PR ready and goes on with the next theme in the same start. Before, a dated branch took every `ready-for-agent` issue, so one PR mixed unrelated work.
 - A follow-up (`Regression of #<PR>`, `Scope cut of #<PR>`) of an open batch PR joins that PR's branch, which holds the code it is about.
