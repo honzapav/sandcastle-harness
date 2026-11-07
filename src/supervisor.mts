@@ -38,7 +38,6 @@ import {
   type BatchPr,
   createBatchBranch,
   createDraftPr,
-  dropFalseCloses,
   findBatchPr,
   ghRunner,
   gitRunner,
@@ -1389,11 +1388,6 @@ export async function runSupervisor(
   function readyBatchPr(): void {
     if (!trackPr || !batchPr) return;
     try {
-      const open = dropFalseCloses(ghBatch, batchPr.number);
-      if (open.length > 0)
-        log(
-          `PR #${batchPr.number}: issues ${open.join(", ")} are open, their Closes text removed.`,
-        );
       if (markBatchPrReady(ghBatch, batchPr.number, openedDraft ? undefined : config.labels.agent))
         log(`PR #${batchPr.number} marked ready for review.`);
     } catch (e) {

@@ -249,30 +249,13 @@ export function withoutFalseCloses(
 }
 
 /**
- * Drops the closing keywords of issues that are still open from the PR body;
- * returns those issues. An agent explaining that it left an issue open writes
- * `Closes #<n>` in that very sentence: it made an empty PR ready for review,
- * and its merge closed the unfinished issue. A finished issue is closed by
- * now, so its line stays.
- */
-export function dropFalseCloses(gh: Gh, pr: number): number[] {
-  const body = gh(["pr", "view", String(pr), "--json", "body", "--jq", ".body"]);
-  const open = new Set<number>();
-  const next = withoutFalseCloses(body, (issue) => {
-    const state = gh(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]);
-    if (state.trim() !== "OPEN") return false;
-    open.add(issue);
-    return true;
-  });
-  if (next === undefined) return [];
-  gh(["pr", "edit", String(pr), "--body", next]);
-  return [...open].sort((a, b) => a - b);
-}
-
-/**
  * Marks a draft that closes at least one issue ready for review; true when
  * it did. With `label`, only a draft that carries it: a resumed PR is the
- * batch's own only when it has the agent label.
+ * batch's own only when it has the agent label. An agent explaining that it
+ * left an issue open writes `Closes #<n>` in that very sentence, which made an
+ * empty PR ready and closed the unfinished issue on merge, so the closing
+ * keywords of open issues go first, in a PR of the batch only. A finished
+ * issue is closed by now, so its line stays.
  */
 export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
   const view = JSON.parse(gh(["pr", "view", String(pr), "--json", "isDraft,body,labels"])) as {
@@ -280,8 +263,15 @@ export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
     body?: string;
     labels?: { name?: string }[];
   };
-  if (!view.isDraft || !/\bcloses\s+#\d+/i.test(view.body ?? "")) return false;
+  if (!view.isDraft) return false;
   if (label !== undefined && !(view.labels ?? []).some((l) => l.name === label)) return false;
+  const body = view.body ?? "";
+  const next = withoutFalseCloses(body, (issue) => {
+    const state = gh(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]);
+    return state.trim() === "OPEN";
+  });
+  if (next !== undefined) gh(["pr", "edit", String(pr), "--body", next]);
+  if (!/\bcloses\s+#\d+/i.test(next ?? body)) return false;
   gh(["pr", "ready", String(pr)]);
   return true;
 }

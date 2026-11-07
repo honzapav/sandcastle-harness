@@ -6,7 +6,6 @@ import { test } from "node:test";
 import {
   createBatchBranch,
   createDraftPr,
-  dropFalseCloses,
   findBatchPr,
   ghRunner,
   localBranchState,
@@ -231,6 +230,7 @@ test("syncCloses edits the PR body only when a Closes line is missing", () => {
 test("the draft is marked ready at the end when it closes an issue", () => {
   const ready = fakeGh([
     ["pr view 9", '{"isDraft":true,"body":"x\\n\\nCloses #3"}'],
+    ["issue view 3", "CLOSED"],
     ["pr ready 9", ""],
   ]);
   assert.equal(markBatchPrReady(ready.gh, 9), true);
@@ -248,6 +248,7 @@ test("the draft is marked ready at the end when it closes an issue", () => {
 test("with a label, only a draft that carries it is marked ready", () => {
   const labelled = fakeGh([
     ["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[{"name":"agent"}]}'],
+    ["issue view 3", "CLOSED"],
     ["pr ready 9", ""],
   ]);
   assert.equal(markBatchPrReady(labelled.gh, 9, "agent"), true);
@@ -273,10 +274,10 @@ test("withoutFalseCloses keeps the keywords of closed issues", () => {
     assert.equal(withoutFalseCloses(body, open), expected, body);
 });
 
-test("dropFalseCloses leaves a PR that left its issue open without a closing keyword", () => {
+test("markBatchPrReady keeps a draft that only mentions an open issue", () => {
   let body = "PR nemá řádek `Closes #59`.";
   const { gh, calls } = fakeGh([
-    ["pr view 9 --json body --jq", () => body],
+    ["pr view", () => JSON.stringify({ isDraft: true, body, labels: [] })],
     ["issue view 59", "OPEN"],
     [
       "pr edit",
@@ -285,19 +286,36 @@ test("dropFalseCloses leaves a PR that left its issue open without a closing key
         return "";
       },
     ],
-    ["pr view 9 --json isDraft", () => JSON.stringify({ isDraft: true, body, labels: [] })],
   ]);
-  assert.deepEqual(dropFalseCloses(gh, 9), [59]);
-  assert.equal(body, "PR nemá řádek `issue #59`.");
   assert.equal(markBatchPrReady(gh, 9), false);
-  assert.ok(!calls.some((c) => c[0] === "pr" && c[1] === "ready"));
+  assert.equal(body, "PR nemá řádek `issue #59`.");
+  assert.ok(!calls.some((c) => c[1] === "ready"));
 });
 
-test("dropFalseCloses leaves the body of a PR whose issues are closed", () => {
+test("markBatchPrReady keeps the line of a closed issue and drops only the open one", () => {
+  let body = "Closes #3\nnemá `Closes #59`";
   const { gh, calls } = fakeGh([
-    ["pr view", "Closes #3"],
+    ["pr view", () => JSON.stringify({ isDraft: true, body, labels: [] })],
     ["issue view 3", "CLOSED"],
+    ["issue view 59", "OPEN"],
+    [
+      "pr edit",
+      (args) => {
+        body = args[args.indexOf("--body") + 1] ?? "";
+        return "";
+      },
+    ],
+    ["pr ready", ""],
   ]);
-  assert.deepEqual(dropFalseCloses(gh, 9), []);
-  assert.ok(!calls.some((c) => c[1] === "edit"));
+  assert.equal(markBatchPrReady(gh, 9), true);
+  assert.equal(body, "Closes #3\nnemá `issue #59`");
+  assert.ok(calls.some((c) => c[1] === "ready"));
+});
+
+test("markBatchPrReady leaves the body of a PR the batch does not own", () => {
+  const { gh, calls } = fakeGh([
+    ["pr view", JSON.stringify({ isDraft: true, body: "Closes #59", labels: [{ name: "human" }] })],
+  ]);
+  assert.equal(markBatchPrReady(gh, 9, "agent"), false);
+  assert.ok(!calls.some((c) => c[1] === "edit" || c[0] === "issue"));
 });
