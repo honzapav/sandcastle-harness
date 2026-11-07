@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   createBatchBranch,
   createDraftPr,
+  dropFalseClosesOfBatchPr,
   findBatchPr,
   ghRunner,
   localBranchState,
@@ -339,4 +340,44 @@ test("markBatchPrReady leaves the body of a PR the batch does not own", () => {
   ]);
   assert.equal(markBatchPrReady(gh, 9, "agent"), false);
   assert.ok(!calls.some((c) => c[1] === "edit" || c[0] === "issue"));
+});
+
+test("dropFalseClosesOfBatchPr edits the body of a PR of the batch only", () => {
+  // [labels, head, own] -> whether `Fixes #59` (issue open) becomes a plain mention.
+  const cases: [string[], string, boolean, boolean][] = [
+    [[], "human/fix", false, false], // a human's PR pushed to during the run
+    [["bug"], "human/fix", false, false], // a human's PR with other labels
+    [["agent"], "human/fix", false, true], // the agent's PR
+    [["bug", "agent"], "backlog/issue-7", false, true],
+    [[], "backlog/issue-3", false, true], // the batch branch's PR, resumed without the label
+    [[], "human/fix", true, true], // the draft this start opened
+  ];
+  for (const [labels, head, own, edited] of cases) {
+    const { gh, calls } = fakeGh([
+      [
+        "pr view 12",
+        JSON.stringify({
+          body: "Fixes #59",
+          headRefName: head,
+          labels: labels.map((name) => ({ name })),
+        }),
+      ],
+      ["issue view 59", "OPEN"],
+      ["pr edit 12", ""],
+    ]);
+    dropFalseClosesOfBatchPr(gh, 12, { label: "agent", branch: "backlog/issue-3", own });
+    const edit = calls.find((c) => c[1] === "edit");
+    assert.equal(edit !== undefined, edited, `${labels.join(",")} ${head} own=${own}`);
+    if (edit) assert.equal(edit[edit.indexOf("--body") + 1], "issue #59");
+    // A human's PR is not even checked against the issues.
+    if (!edited) assert.ok(!calls.some((c) => c[0] === "issue"));
+  }
+});
+
+test("dropFalseClosesOfBatchPr throws when the PR cannot be read", () => {
+  const { gh } = fakeGh([["pr view 12", new Error("HTTP 502")]]);
+  assert.throws(
+    () => dropFalseClosesOfBatchPr(gh, 12, { label: "agent", branch: "b", own: true }),
+    /HTTP 502/,
+  );
 });

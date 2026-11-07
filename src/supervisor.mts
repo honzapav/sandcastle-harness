@@ -38,7 +38,7 @@ import {
   type BatchPr,
   createBatchBranch,
   createDraftPr,
-  dropFalseCloses,
+  dropFalseClosesOfBatchPr,
   findBatchPr,
   ghRunner,
   gitRunner,
@@ -1008,11 +1008,13 @@ export async function runSupervisor(
   // Bookkeeping like markBlocked: a gh failure is logged, never thrown.
   // `gh pr ready` on a PR that is already ready changes nothing.
   function handToMergePass(pr: number, reason: string): boolean {
-    // The PRs handed over are the ones this start reviewed. A PR whose keywords
-    // could not be checked stays where it is: its merge could close an open issue.
+    // The PRs handed over are the ones this start reviewed, a human's among
+    // them; only a PR of the batch loses the closing keywords of open issues.
+    // A PR whose keywords could not be checked stays where it is: its merge
+    // could close an open issue.
     try {
-      const body = ghBatch(["pr", "view", String(pr), "--json", "body", "--jq", ".body"]);
-      dropFalseCloses(ghBatch, pr, body);
+      const own = openedDraft && batchPr?.number === pr;
+      dropFalseClosesOfBatchPr(ghBatch, pr, { label: config.labels.agent, branch, own });
     } catch (e) {
       log(`Could not check the closing keywords of PR #${pr}: ${(e as Error).message}`);
       return false;

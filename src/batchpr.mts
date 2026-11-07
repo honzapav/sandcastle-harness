@@ -264,6 +264,32 @@ export function dropFalseCloses(gh: Gh, pr: number, body: string): string {
 }
 
 /**
+ * dropFalseCloses for a PR the merge pass gets from the review phase. The
+ * review also covers PRs a human pushed to during the run; their closing
+ * keywords are theirs and stay. The body changes only in a PR of the batch,
+ * by the batch summary's rule: one carrying `label` or whose head is the
+ * batch `branch`, or `own` (the draft this start opened). Throws when gh
+ * fails, so the caller can keep a PR it could not check.
+ */
+export function dropFalseClosesOfBatchPr(
+  gh: Gh,
+  pr: number,
+  batch: { label: string; branch: string; own: boolean },
+): void {
+  const view = JSON.parse(gh(["pr", "view", String(pr), "--json", "body,labels,headRefName"])) as {
+    body?: string;
+    labels?: { name?: string }[];
+    headRefName?: string;
+  };
+  const ofBatch =
+    batch.own ||
+    view.headRefName === batch.branch ||
+    (view.labels ?? []).some((l) => l.name === batch.label);
+  if (!ofBatch) return;
+  dropFalseCloses(gh, pr, view.body ?? "");
+}
+
+/**
  * Marks a draft that closes at least one issue ready for review; true when
  * it did. With `label`, only a draft that carries it: a resumed PR is the
  * batch's own only when it has the agent label. An agent explaining that it

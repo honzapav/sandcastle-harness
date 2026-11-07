@@ -2,7 +2,7 @@
 
 ## 0.23.1
 
-- A batch PR no longer counts as closing an issue that is still open. An agent explaining why it left an issue open wrote `Closes #<n>` in that sentence: the empty PR was marked ready for review, merged, and its commit message closed the unfinished issue. Before marking a PR ready the harness turns the closing keywords of open issues into a plain mention, so such a PR stays a draft, and the prompt forbids them.
+- A batch PR no longer counts as closing an issue that is still open. An agent explaining why it left an issue open wrote `Closes #<n>` in that sentence: the empty PR was marked ready for review, merged, and its commit message closed the unfinished issue. Before marking a PR ready the harness turns the closing keywords of open issues into a plain mention, so such a PR stays a draft, and the prompt forbids them. A PR of the batch handed to the merge pass loses them too; a human's PR the review covered keeps its closing keywords.
 - New config `dockerContext` (default `.sandcastle`): the build context of the image. A Dockerfile that copies files from the repo sets `.`; with the fixed context its rebuild failed at every new Claude Code version.
 
 ## 0.23.0
