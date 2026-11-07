@@ -240,7 +240,10 @@ test("the draft is marked ready at the end when it closes an issue", () => {
   assert.equal(markBatchPrReady(empty.gh, 9), false);
   assert.ok(!empty.calls.some((c) => c[1] === "ready"));
 
-  const already = fakeGh([["pr view 9", '{"isDraft":false,"body":"Closes #3"}']]);
+  const already = fakeGh([
+    ["pr view 9", '{"isDraft":false,"body":"Closes #3"}'],
+    ["issue view 3", "CLOSED"],
+  ]);
   assert.equal(markBatchPrReady(already.gh, 9), false);
   assert.ok(!already.calls.some((c) => c[1] === "ready"));
 });
@@ -310,6 +313,24 @@ test("markBatchPrReady keeps the line of a closed issue and drops only the open 
   assert.equal(markBatchPrReady(gh, 9), true);
   assert.equal(body, "Closes #3\nnemá `issue #59`");
   assert.ok(calls.some((c) => c[1] === "ready"));
+});
+
+test("markBatchPrReady drops the keyword of an open issue from a PR already ready", () => {
+  let body = "nemá `Closes #59`";
+  const { gh, calls } = fakeGh([
+    ["pr view", () => JSON.stringify({ isDraft: false, body, labels: [{ name: "agent" }] })],
+    ["issue view 59", "OPEN"],
+    [
+      "pr edit",
+      (args) => {
+        body = args[args.indexOf("--body") + 1] ?? "";
+        return "";
+      },
+    ],
+  ]);
+  assert.equal(markBatchPrReady(gh, 9, "agent"), false);
+  assert.equal(body, "nemá `issue #59`");
+  assert.ok(!calls.some((c) => c[1] === "ready"));
 });
 
 test("markBatchPrReady leaves the body of a PR the batch does not own", () => {

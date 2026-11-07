@@ -38,6 +38,7 @@ import {
   type BatchPr,
   createBatchBranch,
   createDraftPr,
+  dropFalseCloses,
   findBatchPr,
   ghRunner,
   gitRunner,
@@ -1008,6 +1009,8 @@ export async function runSupervisor(
   // `gh pr ready` on a PR that is already ready changes nothing.
   function handToMergePass(pr: number, reason: string): boolean {
     try {
+      const body = ghBatch(["pr", "view", String(pr), "--json", "body", "--jq", ".body"]);
+      dropFalseCloses(ghBatch, pr, body);
       gh(["pr", "ready", String(pr)]);
     } catch (e) {
       log(`Could not mark PR #${pr} ready for review: ${(e as Error).message}`);

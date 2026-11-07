@@ -248,6 +248,17 @@ export function withoutFalseCloses(
   return next === body ? undefined : next;
 }
 
+/** Edits the PR body when it names an open issue with a closing keyword; returns the body it left. */
+export function dropFalseCloses(gh: Gh, pr: number, body: string): string {
+  const next = withoutFalseCloses(body, (issue) => {
+    const state = gh(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]);
+    return state.trim() === "OPEN";
+  });
+  if (next === undefined) return body;
+  gh(["pr", "edit", String(pr), "--body", next]);
+  return next;
+}
+
 /**
  * Marks a draft that closes at least one issue ready for review; true when
  * it did. With `label`, only a draft that carries it: a resumed PR is the
@@ -263,15 +274,9 @@ export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
     body?: string;
     labels?: { name?: string }[];
   };
-  if (!view.isDraft) return false;
   if (label !== undefined && !(view.labels ?? []).some((l) => l.name === label)) return false;
-  const body = view.body ?? "";
-  const next = withoutFalseCloses(body, (issue) => {
-    const state = gh(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]);
-    return state.trim() === "OPEN";
-  });
-  if (next !== undefined) gh(["pr", "edit", String(pr), "--body", next]);
-  if (!/\bcloses\s+#\d+/i.test(next ?? body)) return false;
+  const body = dropFalseCloses(gh, pr, view.body ?? "");
+  if (!view.isDraft || !/\bcloses\s+#\d+/i.test(body)) return false;
   gh(["pr", "ready", String(pr)]);
   return true;
 }
