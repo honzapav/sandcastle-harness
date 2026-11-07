@@ -249,7 +249,7 @@ export function withoutFalseCloses(
 }
 
 /** Edits the PR body when it names an open issue with a closing keyword; returns the body it left. */
-export function dropFalseCloses(gh: Gh, pr: number, body: string): string {
+function dropFalseCloses(gh: Gh, pr: number, body: string): string {
   const open = new Map<number, boolean>();
   const next = withoutFalseCloses(body, (issue) => {
     const known = open.get(issue);

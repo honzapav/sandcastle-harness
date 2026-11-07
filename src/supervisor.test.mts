@@ -1813,14 +1813,13 @@ test("the hand-over drops a false close from the batch's PR and leaves a human's
       ...baseDeps,
       gh: (args) => void ghCalls.push(args),
       ghOutput: (args) => {
-        if (args[0] === "pr" && args[1] === "view" && args.includes("body,labels,headRefName"))
-          return JSON.stringify(views[args[2]]);
-        if (args[0] === "issue" && args[1] === "view") return "OPEN";
-        if (args[0] === "pr" && args[1] === "edit") {
-          edits.push(args);
-          return "";
-        }
-        return baseDeps.ghOutput(args);
+        const answers: [string[], () => string][] = [
+          [["view", "body,labels,headRefName"], () => JSON.stringify(views[args[2]])],
+          [["issue", "view"], () => "OPEN"],
+          [["pr", "edit"], () => String(edits.push(args) && "")],
+        ];
+        const hit = answers.find(([words]) => words.every((w) => args.includes(w)));
+        return hit ? hit[1]() : baseDeps.ghOutput(args);
       },
       runAgent: async (options) => {
         const phase = phaseOf(options);
