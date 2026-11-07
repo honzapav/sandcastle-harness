@@ -19,8 +19,6 @@ import { join, resolve } from "node:path";
 
 /** Dockerfile the launcher builds the sandbox image from. */
 export const DOCKERFILE_PATH = ".sandcastle/Dockerfile";
-/** Build context: the .sandcastle directory, as `sandcastle docker build-image` uses it. */
-export const DOCKER_CONTEXT_PATH = ".sandcastle";
 /** Lines of a failed command's output the launcher prints. */
 export const OUTPUT_TAIL_LINES = 30;
 
