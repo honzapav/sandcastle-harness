@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   createBatchBranch,
   createDraftPr,
+  dropFalseClosesOfBatchPr,
   findBatchPr,
   ghRunner,
   localBranchState,
@@ -13,6 +14,7 @@ import {
   remoteBranchSha,
   syncCloses,
   withCloses,
+  withoutFalseCloses,
 } from "./batchpr.mts";
 
 // gh is faked by a table of answers keyed on the start of its argv; every
@@ -229,6 +231,7 @@ test("syncCloses edits the PR body only when a Closes line is missing", () => {
 test("the draft is marked ready at the end when it closes an issue", () => {
   const ready = fakeGh([
     ["pr view 9", '{"isDraft":true,"body":"x\\n\\nCloses #3"}'],
+    ["issue view 3", "CLOSED"],
     ["pr ready 9", ""],
   ]);
   assert.equal(markBatchPrReady(ready.gh, 9), true);
@@ -238,7 +241,10 @@ test("the draft is marked ready at the end when it closes an issue", () => {
   assert.equal(markBatchPrReady(empty.gh, 9), false);
   assert.ok(!empty.calls.some((c) => c[1] === "ready"));
 
-  const already = fakeGh([["pr view 9", '{"isDraft":false,"body":"Closes #3"}']]);
+  const already = fakeGh([
+    ["pr view 9", '{"isDraft":false,"body":"Closes #3"}'],
+    ["issue view 3", "CLOSED"],
+  ]);
   assert.equal(markBatchPrReady(already.gh, 9), false);
   assert.ok(!already.calls.some((c) => c[1] === "ready"));
 });
@@ -246,6 +252,7 @@ test("the draft is marked ready at the end when it closes an issue", () => {
 test("with a label, only a draft that carries it is marked ready", () => {
   const labelled = fakeGh([
     ["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[{"name":"agent"}]}'],
+    ["issue view 3", "CLOSED"],
     ["pr ready 9", ""],
   ]);
   assert.equal(markBatchPrReady(labelled.gh, 9, "agent"), true);
@@ -254,4 +261,123 @@ test("with a label, only a draft that carries it is marked ready", () => {
   const bare = fakeGh([["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[]}']]);
   assert.equal(markBatchPrReady(bare.gh, 9, "agent"), false);
   assert.ok(!bare.calls.some((c) => c[1] === "ready"));
+});
+
+test("withoutFalseCloses keeps the keywords of closed issues", () => {
+  const open = (issue: number) => issue !== 3;
+  const cases: [string, string | undefined][] = [
+    ["Closes #3", undefined],
+    ["PR nemá řádek `Closes #59`.", "PR nemá řádek `issue #59`."],
+    ["žádné `closes #62`", "žádné `issue #62`"],
+    ["Fixes: #7 and resolved #8", "issue #7 and issue #8"],
+    ["Closes #3\nCloses #59", "Closes #3\nissue #59"],
+    ["`Closes #<N>` line, see #59", undefined],
+    ["encloses #59", undefined],
+  ];
+  for (const [body, expected] of cases)
+    assert.equal(withoutFalseCloses(body, open), expected, body);
+});
+
+test("markBatchPrReady keeps a draft that only mentions an open issue", () => {
+  let body = "PR nemá řádek `Closes #59`.";
+  const { gh, calls } = fakeGh([
+    ["pr view", () => JSON.stringify({ isDraft: true, body, labels: [] })],
+    ["issue view 59", "OPEN"],
+    [
+      "pr edit",
+      (args) => {
+        body = args[args.indexOf("--body") + 1] ?? "";
+        return "";
+      },
+    ],
+  ]);
+  assert.equal(markBatchPrReady(gh, 9), false);
+  assert.equal(body, "PR nemá řádek `issue #59`.");
+  assert.ok(!calls.some((c) => c[1] === "ready"));
+});
+
+test("markBatchPrReady keeps the line of a closed issue and drops only the open one", () => {
+  let body = "Closes #3\nnemá `Closes #59`";
+  const { gh, calls } = fakeGh([
+    ["pr view", () => JSON.stringify({ isDraft: true, body, labels: [] })],
+    ["issue view 3", "CLOSED"],
+    ["issue view 59", "OPEN"],
+    [
+      "pr edit",
+      (args) => {
+        body = args[args.indexOf("--body") + 1] ?? "";
+        return "";
+      },
+    ],
+    ["pr ready", ""],
+  ]);
+  assert.equal(markBatchPrReady(gh, 9), true);
+  assert.equal(body, "Closes #3\nnemá `issue #59`");
+  assert.ok(calls.some((c) => c[1] === "ready"));
+});
+
+test("markBatchPrReady drops the keyword of an open issue from a PR already ready", () => {
+  let body = "nemá `Closes #59`";
+  const { gh, calls } = fakeGh([
+    ["pr view", () => JSON.stringify({ isDraft: false, body, labels: [{ name: "agent" }] })],
+    ["issue view 59", "OPEN"],
+    [
+      "pr edit",
+      (args) => {
+        body = args[args.indexOf("--body") + 1] ?? "";
+        return "";
+      },
+    ],
+  ]);
+  assert.equal(markBatchPrReady(gh, 9, "agent"), false);
+  assert.equal(body, "nemá `issue #59`");
+  assert.ok(!calls.some((c) => c[1] === "ready"));
+});
+
+test("markBatchPrReady leaves the body of a PR the batch does not own", () => {
+  const { gh, calls } = fakeGh([
+    ["pr view", JSON.stringify({ isDraft: true, body: "Closes #59", labels: [{ name: "human" }] })],
+  ]);
+  assert.equal(markBatchPrReady(gh, 9, "agent"), false);
+  assert.ok(!calls.some((c) => c[1] === "edit" || c[0] === "issue"));
+});
+
+test("dropFalseClosesOfBatchPr edits the body of a PR of the batch only", () => {
+  // [labels, head, own] -> whether `Fixes #59` (issue open) becomes a plain mention.
+  const cases: [string[], string, boolean, boolean][] = [
+    [[], "human/fix", false, false], // a human's PR pushed to during the run
+    [["bug"], "human/fix", false, false], // a human's PR with other labels
+    [["agent"], "human/fix", false, true], // the agent's PR
+    [["bug", "agent"], "backlog/issue-7", false, true],
+    [[], "backlog/issue-3", false, true], // the batch branch's PR, resumed without the label
+    [[], "human/fix", true, true], // the draft this start opened
+  ];
+  for (const [labels, head, own, edited] of cases) {
+    const { gh, calls } = fakeGh([
+      [
+        "pr view 12",
+        JSON.stringify({
+          body: "Fixes #59",
+          headRefName: head,
+          labels: labels.map((name) => ({ name })),
+        }),
+      ],
+      ["issue view 59", "OPEN"],
+      ["pr edit 12", ""],
+    ]);
+    dropFalseClosesOfBatchPr(gh, 12, { label: "agent", branch: "backlog/issue-3", own });
+    const edit = calls.find((c) => c[1] === "edit");
+    assert.equal(edit !== undefined, edited, `${labels.join(",")} ${head} own=${own}`);
+    if (edit) assert.equal(edit[edit.indexOf("--body") + 1], "issue #59");
+    // A human's PR is not even checked against the issues.
+    if (!edited) assert.ok(!calls.some((c) => c[0] === "issue"));
+  }
+});
+
+test("dropFalseClosesOfBatchPr throws when the PR cannot be read", () => {
+  const { gh } = fakeGh([["pr view 12", new Error("HTTP 502")]]);
+  assert.throws(
+    () => dropFalseClosesOfBatchPr(gh, 12, { label: "agent", branch: "b", own: true }),
+    /HTTP 502/,
+  );
 });

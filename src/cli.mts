@@ -21,7 +21,6 @@ import {
 import {
   createAnonymousDockerConfig,
   currentDockerHost,
-  DOCKER_CONTEXT_PATH,
   DOCKERFILE_PATH,
   dockerBuildArgs,
   dockerBuildEnv,
@@ -363,7 +362,7 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
   const args = dockerBuildArgs({
     image: config.image,
     dockerfile: DOCKERFILE_PATH,
-    context: DOCKER_CONTEXT_PATH,
+    context: config.dockerContext,
     uid: process.getuid?.(),
     gid: process.getgid?.(),
     noCache,

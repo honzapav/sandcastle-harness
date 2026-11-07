@@ -91,7 +91,12 @@ const baseDeps = {
   },
   sleep: async () => {},
   openPullRequestHeads: () => [] as string[],
-  ghOutput: (args: string[]) => (args[0] === "api" ? "sandcastle-bot" : "honzapav"),
+  ghOutput: (args: string[]) =>
+    args[0] === "api"
+      ? "sandcastle-bot"
+      : args.includes("body,labels,headRefName")
+        ? '{"body":"","labels":[]}'
+        : "honzapav",
   // Docker mode clones the repo; agentrepo.test.mts covers the clone itself.
   prepareAgentRepo: (root: string) => root,
   // Docker mode fences the container behind a proxy; egress.test.mts covers it.
@@ -1746,7 +1751,7 @@ test("findings left after the last fix round hand the PR to the merge pass, read
       ...baseDeps,
       gh: (args) => void ghCalls.push(args),
       ghOutput: (args) =>
-        args[0] === "pr" && args[1] === "view"
+        args[0] === "pr" && args[1] === "view" && args.includes("reviews")
           ? "blocking: src/a.ts:3 still wrong\nminor: naming"
           : baseDeps.ghOutput(args),
       runAgent: async (options) => {
@@ -1788,6 +1793,50 @@ test("findings left after the last fix round hand the PR to the merge pass, read
     lines.some(
       (l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 left to the merge pass."),
     ),
+  );
+});
+
+test("the hand-over drops a false close from the batch's PR and leaves a human's PR as it is", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 1);
+  const ghCalls: string[][] = [];
+  const edits: string[][] = [];
+  // #9: the agent's PR naming an issue it left open; #12: a human's PR that
+  // closes issue #59 on merge, open until then.
+  const views: Record<string, unknown> = {
+    "9": { body: "nemá řádek `Closes #60`", labels: [{ name: "agent" }] },
+    "12": { body: "Fixes #59", labels: [] },
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      ghOutput: (args) => {
+        const answers: [string[], () => string][] = [
+          [["view", "body,labels,headRefName"], () => JSON.stringify(views[args[2]])],
+          [["issue", "view"], () => "OPEN"],
+          [["pr", "edit"], () => String(edits.push(args) && "")],
+        ];
+        const hit = answers.find(([words]) => words.every((w) => args.includes(w)));
+        return hit ? hit[1]() : baseDeps.ghOutput(args);
+      },
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("12 9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(edits, [["pr", "edit", "9", "--body", "nemá řádek `issue #60`"]]);
+  // Both are handed over; the human's PR keeps its keyword for the merge.
+  assert.deepEqual(
+    ghCalls.filter((c) => c[1] === "ready"),
+    [
+      ["pr", "ready", "9"],
+      ["pr", "ready", "12"],
+    ],
   );
 });
 

@@ -97,6 +97,7 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `project` | required | Short id; tmux socket and session are `sandcastle-<project>` |
 | `sandbox` | `docker` | `docker`: isolated container over the worktree. `host`: the agent runs directly on the loop machine — see Host mode |
 | `image` | `sandcastle:<project>` | Docker image (`sandbox: docker`) |
+| `dockerContext` | `.sandcastle` | Build context of the image, relative to the repo root; `.` when the Dockerfile copies files from the repo |
 | `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token used when `start` gets no profile |
 | `keychain.claudeTokens` | `{}` | Profile -> Keychain service. `start <profile>` picks the account the loop starts on, the rest are the accounts it switches to on a limit, in this order. An unknown profile is refused, never defaulted |
 | `keychain.githubToken` | required | Keychain service of the GitHub PAT |
