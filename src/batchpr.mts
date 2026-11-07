@@ -250,8 +250,12 @@ export function withoutFalseCloses(
 
 /** Edits the PR body when it names an open issue with a closing keyword; returns the body it left. */
 export function dropFalseCloses(gh: Gh, pr: number, body: string): string {
+  const open = new Map<number, boolean>();
   const next = withoutFalseCloses(body, (issue) => {
+    const known = open.get(issue);
+    if (known !== undefined) return known;
     const state = gh(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]);
+    open.set(issue, state.trim() === "OPEN");
     return state.trim() === "OPEN";
   });
   if (next === undefined) return body;

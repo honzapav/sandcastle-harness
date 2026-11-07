@@ -1008,9 +1008,16 @@ export async function runSupervisor(
   // Bookkeeping like markBlocked: a gh failure is logged, never thrown.
   // `gh pr ready` on a PR that is already ready changes nothing.
   function handToMergePass(pr: number, reason: string): boolean {
+    // The PRs handed over are the ones this start reviewed. A PR whose keywords
+    // could not be checked stays where it is: its merge could close an open issue.
     try {
       const body = ghBatch(["pr", "view", String(pr), "--json", "body", "--jq", ".body"]);
       dropFalseCloses(ghBatch, pr, body);
+    } catch (e) {
+      log(`Could not check the closing keywords of PR #${pr}: ${(e as Error).message}`);
+      return false;
+    }
+    try {
       gh(["pr", "ready", String(pr)]);
     } catch (e) {
       log(`Could not mark PR #${pr} ready for review: ${(e as Error).message}`);
