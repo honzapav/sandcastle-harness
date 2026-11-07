@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   createBatchBranch,
   createDraftPr,
+  dropFalseCloses,
   findBatchPr,
   ghRunner,
   localBranchState,
@@ -13,6 +14,7 @@ import {
   remoteBranchSha,
   syncCloses,
   withCloses,
+  withoutFalseCloses,
 } from "./batchpr.mts";
 
 // gh is faked by a table of answers keyed on the start of its argv; every
@@ -254,4 +256,48 @@ test("with a label, only a draft that carries it is marked ready", () => {
   const bare = fakeGh([["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[]}']]);
   assert.equal(markBatchPrReady(bare.gh, 9, "agent"), false);
   assert.ok(!bare.calls.some((c) => c[1] === "ready"));
+});
+
+test("withoutFalseCloses keeps the keywords of closed issues", () => {
+  const open = (issue: number) => issue !== 3;
+  const cases: [string, string | undefined][] = [
+    ["Closes #3", undefined],
+    ["PR nemá řádek `Closes #59`.", "PR nemá řádek `issue #59`."],
+    ["žádné `closes #62`", "žádné `issue #62`"],
+    ["Fixes: #7 and resolved #8", "issue #7 and issue #8"],
+    ["Closes #3\nCloses #59", "Closes #3\nissue #59"],
+    ["`Closes #<N>` line, see #59", undefined],
+    ["encloses #59", undefined],
+  ];
+  for (const [body, expected] of cases)
+    assert.equal(withoutFalseCloses(body, open), expected, body);
+});
+
+test("dropFalseCloses leaves a PR that left its issue open without a closing keyword", () => {
+  let body = "PR nemá řádek `Closes #59`.";
+  const { gh, calls } = fakeGh([
+    ["pr view 9 --json body --jq", () => body],
+    ["issue view 59", "OPEN"],
+    [
+      "pr edit",
+      (args) => {
+        body = args[args.indexOf("--body") + 1] ?? "";
+        return "";
+      },
+    ],
+    ["pr view 9 --json isDraft", () => JSON.stringify({ isDraft: true, body, labels: [] })],
+  ]);
+  assert.deepEqual(dropFalseCloses(gh, 9), [59]);
+  assert.equal(body, "PR nemá řádek `issue #59`.");
+  assert.equal(markBatchPrReady(gh, 9), false);
+  assert.ok(!calls.some((c) => c[0] === "pr" && c[1] === "ready"));
+});
+
+test("dropFalseCloses leaves the body of a PR whose issues are closed", () => {
+  const { gh, calls } = fakeGh([
+    ["pr view", "Closes #3"],
+    ["issue view 3", "CLOSED"],
+  ]);
+  assert.deepEqual(dropFalseCloses(gh, 9), []);
+  assert.ok(!calls.some((c) => c[1] === "edit"));
 });

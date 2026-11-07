@@ -233,6 +233,42 @@ export function syncCloses(gh: Gh, pr: number, issues: number[]): number[] {
   return issues.filter((issue) => !hasCloses(body, issue));
 }
 
+// Every keyword GitHub reads as closing an issue, in a PR body or, after a
+// squash merge, in the commit message. Backticks do not stop it there.
+const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+#(\d+)/gi;
+
+/** `body` with the closing keywords of open issues turned into a plain mention; undefined when none. */
+export function withoutFalseCloses(
+  body: string,
+  isOpen: (issue: number) => boolean,
+): string | undefined {
+  const next = body.replace(CLOSING_KEYWORD, (match, issue: string) =>
+    isOpen(Number(issue)) ? `issue #${issue}` : match,
+  );
+  return next === body ? undefined : next;
+}
+
+/**
+ * Drops the closing keywords of issues that are still open from the PR body;
+ * returns those issues. An agent explaining that it left an issue open writes
+ * `Closes #<n>` in that very sentence: it made an empty PR ready for review,
+ * and its merge closed the unfinished issue. A finished issue is closed by
+ * now, so its line stays.
+ */
+export function dropFalseCloses(gh: Gh, pr: number): number[] {
+  const body = gh(["pr", "view", String(pr), "--json", "body", "--jq", ".body"]);
+  const open = new Set<number>();
+  const next = withoutFalseCloses(body, (issue) => {
+    const state = gh(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]);
+    if (state.trim() !== "OPEN") return false;
+    open.add(issue);
+    return true;
+  });
+  if (next === undefined) return [];
+  gh(["pr", "edit", String(pr), "--body", next]);
+  return [...open].sort((a, b) => a - b);
+}
+
 /**
  * Marks a draft that closes at least one issue ready for review; true when
  * it did. With `label`, only a draft that carries it: a resumed PR is the
