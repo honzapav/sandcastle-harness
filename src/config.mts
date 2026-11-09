@@ -86,6 +86,10 @@ export interface HarnessConfig {
   hostPreStart: string[];
   /** Each hostPreStart command is killed, with everything it started, after this long. */
   hostPreStartTimeoutSeconds: number;
+  /** Host commands run once when the loop ends or `stop` kills it (the scratch DB's shutdown). */
+  hostPostStop: string[];
+  /** Each hostPostStop command is killed, with everything it started, after this long. */
+  hostPostStopTimeoutSeconds: number;
   /** GitHub labels the prompt queries. */
   labels: {
     ready: string;
@@ -225,6 +229,8 @@ const DEFAULTS = {
   sandboxEnv: {} as Record<string, string>,
   hostPreStart: [] as string[],
   hostPreStartTimeoutSeconds: 600,
+  hostPostStop: [] as string[],
+  hostPostStopTimeoutSeconds: 600,
   labels: {
     ready: "ready-for-agent",
     tracking: "ralph-tracking",
@@ -279,6 +285,8 @@ export const KNOWN_KEYS = {
     "sandboxEnv",
     "hostPreStart",
     "hostPreStartTimeoutSeconds",
+    "hostPostStop",
+    "hostPostStopTimeoutSeconds",
     "labels",
     "pricing",
     "commitPrefix",
@@ -732,6 +740,12 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       raw.hostPreStartTimeoutSeconds,
       "hostPreStartTimeoutSeconds",
       DEFAULTS.hostPreStartTimeoutSeconds,
+    ),
+    hostPostStop: stringList(raw.hostPostStop, "hostPostStop"),
+    hostPostStopTimeoutSeconds: positiveInt(
+      raw.hostPostStopTimeoutSeconds,
+      "hostPostStopTimeoutSeconds",
+      DEFAULTS.hostPostStopTimeoutSeconds,
     ),
     labels,
     pricing: pricing(raw.pricing),

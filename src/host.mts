@@ -3,19 +3,22 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
-// Pure helpers for the host-side steps of `start`/`check`: building the
-// sandbox image and reporting a failed hostPreStart command. They are here,
-// not in cli.mts, because cli.mts runs main() on import and cannot be tested.
+// Helpers for the host-side steps of `start`, `stop` and the loop end:
+// building the sandbox image, running the hostPreStart and hostPostStop
+// commands and reporting a failed one. They are here, not in cli.mts,
+// because cli.mts runs main() on import and cannot be tested.
 
 /** Dockerfile the launcher builds the sandbox image from. */
 export const DOCKERFILE_PATH = ".sandcastle/Dockerfile";
@@ -174,6 +177,14 @@ export interface CaptureOptions {
   /** Time between SIGTERM and SIGKILL of a timed-out process group. */
   killGraceMs?: number;
   tailBytes?: number;
+  /**
+   * What SIGINT or SIGTERM to this process does to the command. True (the
+   * launcher, default): the group is killed and this process dies of the
+   * same signal. False: the caller owns its signals and waits for the
+   * command, which runs on to its end or its timeout (the supervisor's loop
+   * end, whose hostPostStop must finish however the loop was stopped).
+   */
+  stopOnSignal?: boolean;
 }
 
 /** Bytes of a captured command's output kept for the failure message. */
@@ -205,12 +216,25 @@ export async function captureCommand(
   command: string,
   options: CaptureOptions = {},
 ): Promise<CapturedCommand> {
-  const { env, timeoutMs, killGraceMs = KILL_GRACE_MS, tailBytes = TAIL_BYTES } = options;
+  const {
+    env,
+    timeoutMs,
+    killGraceMs = KILL_GRACE_MS,
+    tailBytes = TAIL_BYTES,
+    stopOnSignal = true,
+  } = options;
   const dir = mkdtempSync(join(tmpdir(), "sandcastle-prestart-"));
   const file = join(dir, "output.log");
   const fd = openSync(file, "w+");
   try {
-    const { status, error, timedOut } = await runInGroup(command, fd, env, timeoutMs, killGraceMs);
+    const { status, error, timedOut } = await runInGroup(
+      command,
+      fd,
+      env,
+      timeoutMs,
+      killGraceMs,
+      stopOnSignal,
+    );
     const size = fstatSync(fd).size;
     const length = Math.min(size, tailBytes);
     const buffer = Buffer.alloc(length);
@@ -228,6 +252,7 @@ function runInGroup(
   env: NodeJS.ProcessEnv | undefined,
   timeoutMs: number | undefined,
   killGraceMs: number,
+  stopOnSignal: boolean,
 ): Promise<{ status: number | null; error?: Error; timedOut: boolean }> {
   return new Promise((resolveRun) => {
     const child = spawn("sh", ["-c", command], { stdio: ["ignore", fd, fd], env, detached: true });
@@ -261,8 +286,10 @@ function runInGroup(
       killGroup(child.pid, "SIGKILL");
       process.kill(process.pid, signal);
     }
-    process.once("SIGINT", onSignal);
-    process.once("SIGTERM", onSignal);
+    if (stopOnSignal) {
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+    }
     child.once("error", (error) => {
       exited = { status: null, error };
       settle();
@@ -298,14 +325,18 @@ function withOutputTail(
   ].join("\n");
 }
 
-/** What the operator sees when a hostPreStart command runs past its timeout. */
-export function hostPreStartTimeout(
+/** The config key a host command came from; it names the command in every message. */
+export type HostPhase = "hostPreStart" | "hostPostStop";
+
+/** What the operator sees when a host command runs past its timeout. */
+export function hostCommandTimeout(
+  phase: HostPhase,
   command: string,
   timeoutSeconds: number,
   output: string,
   maxLines: number = OUTPUT_TAIL_LINES,
 ): string {
-  const head = `hostPreStart command did not finish in ${timeoutSeconds} s and was killed with everything it started: ${command}`;
+  const head = `${phase} command did not finish in ${timeoutSeconds} s and was killed with everything it started: ${command}`;
   return withOutputTail(
     head,
     output,
@@ -315,16 +346,17 @@ export function hostPreStartTimeout(
 }
 
 /**
- * What the operator sees when a hostPreStart command fails. The command's
- * output is captured, so without this the cause would be invisible.
+ * What the operator sees when a host command fails. The command's output is
+ * captured, so without this the cause would be invisible.
  */
-export function hostPreStartFailure(
+export function hostCommandFailure(
+  phase: HostPhase,
   command: string,
   status: number | null,
   output: string,
   maxLines: number = OUTPUT_TAIL_LINES,
 ): string {
-  const head = `hostPreStart command failed (${status === null ? "killed by a signal" : `exit ${status}`}): ${command}`;
+  const head = `${phase} command failed (${status === null ? "killed by a signal" : `exit ${status}`}): ${command}`;
   return withOutputTail(
     head,
     output,
@@ -333,34 +365,226 @@ export function hostPreStartFailure(
   );
 }
 
-export interface HostPreStartOptions {
+export function hostPreStartTimeout(
+  command: string,
+  timeoutSeconds: number,
+  output: string,
+  maxLines: number = OUTPUT_TAIL_LINES,
+): string {
+  return hostCommandTimeout("hostPreStart", command, timeoutSeconds, output, maxLines);
+}
+
+export function hostPreStartFailure(
+  command: string,
+  status: number | null,
+  output: string,
+  maxLines: number = OUTPUT_TAIL_LINES,
+): string {
+  return hostCommandFailure("hostPreStart", command, status, output, maxLines);
+}
+
+export interface HostCommandOptions {
   env?: NodeJS.ProcessEnv;
   timeoutSeconds: number;
   /** Test seam; the launcher uses the defaults. */
   killGraceMs?: number;
   log?: (line: string) => void;
+  /** See CaptureOptions.stopOnSignal; the launcher's default is true. */
+  stopOnSignal?: boolean;
 }
 
+export type HostPreStartOptions = HostCommandOptions;
+
 /**
- * Runs the hostPreStart commands in order and stops at the first one that
+ * Runs the commands of a phase in order and stops at the first one that
  * does not succeed. Returns what the operator should see about that one, or
  * null when all of them succeeded.
  */
-export async function runHostPreStartCommands(
+export async function runHostCommands(
+  phase: HostPhase,
   commands: string[],
-  { env, timeoutSeconds, killGraceMs, log = console.log }: HostPreStartOptions,
+  { env, timeoutSeconds, killGraceMs, log = console.log, stopOnSignal }: HostCommandOptions,
 ): Promise<string | null> {
   for (const command of commands) {
-    log(`hostPreStart: ${command}`);
+    log(`${phase}: ${command}`);
     const result = await captureCommand(command, {
       env,
       timeoutMs: timeoutSeconds * 1000,
       killGraceMs,
+      stopOnSignal,
     });
-    if (result.timedOut) return hostPreStartTimeout(command, timeoutSeconds, result.output);
+    if (result.timedOut) return hostCommandTimeout(phase, command, timeoutSeconds, result.output);
     if (result.error)
-      return `hostPreStart command could not start: ${command} (${result.error.message})`;
-    if (result.status !== 0) return hostPreStartFailure(command, result.status, result.output);
+      return `${phase} command could not start: ${command} (${result.error.message})`;
+    if (result.status !== 0)
+      return hostCommandFailure(phase, command, result.status, result.output);
   }
   return null;
+}
+
+export function runHostPreStartCommands(
+  commands: string[],
+  options: HostPreStartOptions,
+): Promise<string | null> {
+  return runHostCommands("hostPreStart", commands, options);
+}
+
+/** Environment of every host command: the throwaway Docker config of the image build. */
+export function hostCommandEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return dockerBuildEnv(env, createAnonymousDockerConfig(), currentDockerHost());
+}
+
+/**
+ * Claim of the one hostPostStop run a loop gets. Two parties can reach the
+ * end of a loop at the same time: the supervisor (its own end, or the signal
+ * `stop` sends) and the `stop` command after it killed the session. The
+ * first to create the file runs the commands; the file holds `running <pid>`
+ * while they run and `done` after. Whoever finds it running waits for it, so
+ * neither `stop` nor the next `start` returns while a cleanup is still taking
+ * the stack down. `start` and the supervisor forget a finished claim.
+ */
+export const HOST_POST_STOP_CLAIM_PATH = ".sandcastle/logs/host-post-stop.claim";
+
+export function resetHostPostStopClaim(repoRoot: string = process.cwd()): void {
+  rmSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), { force: true });
+}
+
+/** True for the first caller since the claim was reset; it then owns the run. */
+export function claimHostPostStop(repoRoot: string = process.cwd()): boolean {
+  const file = join(repoRoot, HOST_POST_STOP_CLAIM_PATH);
+  mkdirSync(dirname(file), { recursive: true });
+  try {
+    // O_EXCL: the create and the check are one step, so two parties cannot both win.
+    const fd = openSync(file, "wx");
+    try {
+      writeFileSync(fd, `running ${process.pid}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw e;
+  }
+}
+
+function markHostPostStopDone(repoRoot: string): void {
+  writeFileSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), "done\n");
+}
+
+/**
+ * Where the claim stands: `none` (no claim), `done`, `running` (its owner is
+ * alive) or `abandoned` (its owner died before it finished, or the claim was
+ * caught between its create and its write).
+ */
+export type HostPostStopState = "none" | "running" | "done" | "abandoned";
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: the process exists, it is just not ours to signal.
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export function hostPostStopState(repoRoot: string = process.cwd()): HostPostStopState {
+  let content: string;
+  try {
+    content = readFileSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), "utf8").trim();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return "none";
+    throw e;
+  }
+  if (content === "done") return "done";
+  const pid = Number(/^running (\d+)$/.exec(content)?.[1]);
+  // An empty file is a claim between its create and its write: running.
+  if (content === "") return "running";
+  return pid > 0 && processAlive(pid) ? "running" : "abandoned";
+}
+
+export interface WaitForHostPostStopOptions {
+  repoRoot?: string;
+  timeoutMs: number;
+  pollMs?: number;
+}
+
+/** Waits while a hostPostStop run is under way; returns the state it ended in. */
+export async function waitForHostPostStop({
+  repoRoot = process.cwd(),
+  timeoutMs,
+  pollMs = 500,
+}: WaitForHostPostStopOptions): Promise<HostPostStopState> {
+  const deadline = Date.now() + timeoutMs;
+  let state = hostPostStopState(repoRoot);
+  while (state === "running" && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    state = hostPostStopState(repoRoot);
+  }
+  return state;
+}
+
+/** Longest a whole hostPostStop run may take: every command at its limit, plus slack. */
+export function hostPostStopBudgetMs(commandCount: number, timeoutSeconds: number): number {
+  return commandCount * (timeoutSeconds * 1000 + KILL_GRACE_MS) + 10_000;
+}
+
+export interface HostPostStopOptions extends HostCommandOptions {
+  repoRoot?: string;
+  /** Gets the failure message; the loop's result does not depend on it. */
+  notify?: (event: "host-post-stop-failed", message: string) => Promise<void>;
+  /** How often a caller that finds the run under way checks whether it ended. */
+  pollMs?: number;
+}
+
+export interface HostPostStopResult {
+  /** False when there was nothing to run or another party ran it (this caller waited for it). */
+  ran: boolean;
+  failure: string | null;
+}
+
+/**
+ * The hostPostStop run of a loop end: the commands run once per loop (see
+ * the claim), a failure is logged and notified and nothing else, since the
+ * loop's outcome is decided by then.
+ */
+export async function runHostPostStop(
+  commands: string[],
+  { repoRoot, notify, pollMs, ...options }: HostPostStopOptions,
+): Promise<HostPostStopResult> {
+  const log = options.log ?? console.log;
+  if (commands.length === 0) return { ran: false, failure: null };
+  const root = repoRoot ?? process.cwd();
+  if (!claimHostPostStop(root)) {
+    log("hostPostStop: already started for this loop, waiting for it to finish.");
+    const state = await waitForHostPostStop({
+      repoRoot: root,
+      timeoutMs: hostPostStopBudgetMs(commands.length, options.timeoutSeconds),
+      pollMs: pollMs,
+    });
+    if (state === "running") {
+      const failure =
+        "hostPostStop of this loop is still running after its time limit; not waiting longer.";
+      log(failure);
+      await notify?.("host-post-stop-failed", failure);
+      return { ran: false, failure };
+    }
+    if (state !== "abandoned") return { ran: false, failure: null };
+    // Its owner died mid-cleanup: finish the job in its place.
+    log("hostPostStop: the previous run was cut off, running it again.");
+    resetHostPostStopClaim(root);
+    if (!claimHostPostStop(root)) return { ran: false, failure: null };
+  }
+  let failure: string | null;
+  try {
+    failure = await runHostCommands("hostPostStop", commands, { ...options, log });
+  } finally {
+    markHostPostStopDone(root);
+  }
+  if (failure) {
+    log(failure);
+    await notify?.("host-post-stop-failed", failure);
+  }
+  return { ran: true, failure };
 }

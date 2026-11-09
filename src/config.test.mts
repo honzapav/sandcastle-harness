@@ -44,6 +44,8 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.harnessUpdates, "latest");
   assert.deepEqual(c.sandboxSetup, []);
   assert.equal(c.hostPreStartTimeoutSeconds, 600);
+  assert.deepEqual(c.hostPostStop, []);
+  assert.equal(c.hostPostStopTimeoutSeconds, 600);
 });
 
 test("keeps explicit values", () => {
@@ -54,6 +56,7 @@ test("keeps explicit values", () => {
     sandboxSetup: ["pnpm install --frozen-lockfile"],
     sandboxEnv: { TEST_DATABASE_URL: "postgresql://x" },
     hostPreStart: ["npx supabase db reset --local"],
+    hostPostStop: ["supabase stop"],
     labels: { ready: "agent-ready" },
     instructionsFile: "AGENTS.md",
     requireMain: false,
@@ -65,6 +68,11 @@ test("keeps explicit values", () => {
   assert.deepEqual(c.sandboxSetup, ["pnpm install --frozen-lockfile"]);
   assert.deepEqual(c.sandboxEnv, { TEST_DATABASE_URL: "postgresql://x" });
   assert.deepEqual(c.hostPreStart, ["npx supabase db reset --local"]);
+  assert.deepEqual(c.hostPostStop, ["supabase stop"]);
+  assert.equal(
+    normalizeConfig({ ...minimal, hostPostStopTimeoutSeconds: 120 }).hostPostStopTimeoutSeconds,
+    120,
+  );
   assert.equal(
     normalizeConfig({ ...minimal, hostPreStartTimeoutSeconds: 1200 }).hostPreStartTimeoutSeconds,
     1200,
@@ -89,6 +97,15 @@ test("rejects missing or malformed fields", () => {
   assert.throws(
     () => normalizeConfig({ ...minimal, hostPreStartTimeoutSeconds: 0 }),
     /hostPreStartTimeoutSeconds/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, hostPostStop: "supabase stop" }),
+    /hostPostStop/,
+  );
+  assert.throws(() => normalizeConfig({ ...minimal, hostPostStop: [""] }), /hostPostStop/);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, hostPostStopTimeoutSeconds: 1.5 }),
+    /hostPostStopTimeoutSeconds/,
   );
 });
 

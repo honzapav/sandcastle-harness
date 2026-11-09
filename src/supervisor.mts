@@ -67,6 +67,7 @@ import {
   effectiveAllowlist,
   egressProxyEnv,
 } from "./egress.mts";
+import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.mts";
 import { installedHarnessVersion } from "./install.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
@@ -127,6 +128,42 @@ const FAILURE_BACKOFFS_MIN = [5, 10, 20, 40, 80, 160];
 
 function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${message}`);
+}
+
+/**
+ * The loop writes to a pipe into `tee` (loopCommand in cli.mts), and the
+ * signal that stops the loop (Ctrl-C in the pane, the SIGHUP of `stop`)
+ * reaches `tee` too. Without this, the next log line after `tee` is gone
+ * ends the supervisor on an unhandled EPIPE in the middle of its loop end,
+ * hostPostStop included. Lines written after that are lost; the loop goes on.
+ */
+export function surviveClosedOutput(stream: NodeJS.WritableStream): void {
+  stream.on("error", (e: NodeJS.ErrnoException) => {
+    if (e.code === "EPIPE" || e.code === "ERR_STREAM_DESTROYED") return;
+    throw e;
+  });
+}
+
+/**
+ * The supervisor's own stop signals. Every delivery reaches the handler, not
+ * only the first: a second Ctrl-C (or a runner's second SIGTERM) during the
+ * loop end would otherwise get the default action and kill the supervisor in
+ * the middle of hostPostStop; the handler waits for the end already under way
+ * instead. hostPostStopTimeoutSeconds bounds that wait. The closed-output
+ * guard comes with the first signal, the one that takes `tee` down; before
+ * it a dead `tee` still ends the loop visibly.
+ */
+export function installStopSignals(handler: (signal: string) => Promise<void>): void {
+  let guarded = false;
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const)
+    process.on(signal, () => {
+      if (!guarded) {
+        guarded = true;
+        surviveClosedOutput(process.stdout);
+        surviveClosedOutput(process.stderr);
+      }
+      void handler(signal);
+    });
 }
 
 function git(args: string[], cwd?: string): string {
@@ -388,6 +425,26 @@ export async function runSupervisor(
   const now = deps.now ?? Date.now;
   const loopStartedAt = new Date(now());
   const config = applyEnvOverrides(baseConfig);
+  // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
+  resetHostPostStopClaim(repoRoot);
+  // The loop end in progress: every way out waits for it instead of starting
+  // a second one (a signal during the normal end's hostPostStop, say).
+  let ending: Promise<void> | undefined;
+  // Set once everything the batch summary reads exists; a loop that ends
+  // before that sends no summary, as it never did, but runs hostPostStop.
+  let summaryReady = false;
+  // Set once the notifier exists. The trusted-author check runs before it,
+  // so a loop that ends there logs a hostPostStop failure without notifying.
+  let notifierReady = false;
+  // The stack hostPreStart brought up is already running, so a signal ends
+  // the loop through its one end (stopBySignal) from here on: setup, a
+  // --review-only start and the runs alike. Node holds a signal that has a
+  // listener until the next await. The first await comes after the notifier
+  // and lastRunId the handler reads are set, except the end of a start with
+  // no trusted author, which starts the loop end first: the handler then
+  // waits for that end and reads neither.
+  const onStopSignal = deps.onStopSignal ?? installStopSignals;
+  onStopSignal((signal) => stopBySignal(signal));
   // Docker mode: the agent works in a clone of its own (agentrepo.mts), never
   // in the host repo's .git. Its git dir is writable from the container, so
   // every git call of this process and of sandcastle's on the host (they
@@ -417,6 +474,9 @@ export async function runSupervisor(
     log(
       "No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
     );
+    // Before the notifier and lastRunId exist (the theme, and so the branch
+    // events name, needs the trusted authors): the end logs only.
+    await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
     exit(1);
   }
   log(trusted.description);
@@ -545,6 +605,7 @@ export async function runSupervisor(
     createNotifier(config.notify, notifyContext, { warn: log, env: takeNotifySecrets(config) }),
     webhookOn ? postEvent : async () => {},
   );
+  notifierReady = true;
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
   // stretched by limit waits and backoffs cannot run for days unnoticed.
   const deadline = config.maxHours === undefined ? Infinity : now() + config.maxHours * 3_600_000;
@@ -559,7 +620,7 @@ export async function runSupervisor(
         : `maxHours=${config.maxHours} reached; stopping. The remaining backlog needs manual review.`;
     log(message);
     await notifier.send("stopped", message, lastRunId);
-    await sendBatchSummary("stopped at maxHours", lastRunId);
+    await finishLoop("stopped at maxHours", lastRunId);
     return true;
   };
   const price = resolveModelPrice(config.model, config.pricing);
@@ -578,6 +639,7 @@ export async function runSupervisor(
     log(
       `The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`,
     );
+    await finishLoop("stopped before the first run", lastRunId);
     exit(1);
   }
 
@@ -858,7 +920,7 @@ export async function runSupervisor(
     const message = "No Claude account left: every token was rejected; stopping.";
     log(message);
     await notify("stopped", message);
-    await sendBatchSummary("stopped, no Claude account left", lastRunId);
+    await finishLoop("stopped, no Claude account left", lastRunId);
     return exit(1);
   }
 
@@ -870,7 +932,7 @@ export async function runSupervisor(
         "Seventh consecutive limit wait without an agent call finishing: false limit detection or a stuck state; stopping.";
       log(message);
       await notify("stopped", message);
-      await sendBatchSummary("stopped after seven limit waits in a row", lastRunId);
+      await finishLoop("stopped after seven limit waits in a row", lastRunId);
       exit(1);
     }
     const waitMs = Math.max(pick.until - now(), 0);
@@ -1067,6 +1129,7 @@ export async function runSupervisor(
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
   ): Promise<void> {
     if (!config.review || !reviewPromptFile) return;
+    await haltIfEnding();
     await reviewPhase(runNumber, notify, config.review);
     reviewBaseline = listOpenPullRequests(ghOutput) ?? reviewBaseline;
   }
@@ -1407,6 +1470,75 @@ export async function runSupervisor(
     }
   }
 
+  // The one end of the loop, whatever stopped it: the batch summary goes out
+  // first, so the phone sees where the batch stands before the host cleanup
+  // (which may take a while) starts. A second caller gets the end already in
+  // progress, so one loop sends one summary and waits for its hostPostStop.
+  function finishLoop(outcome: string, runId: string, ok = false): Promise<void> {
+    ending ??= endLoop(outcome, runId, ok);
+    return ending;
+  }
+
+  async function endLoop(outcome: string, runId: string, ok: boolean): Promise<void> {
+    if (summaryReady) await sendBatchSummary(outcome, runId, ok);
+    if (config.hostPostStop.length === 0) return;
+    const notifyEnd = (event: "host-post-stop-failed", message: string): Promise<void> =>
+      notifierReady ? notifier.send(event, message, runId) : Promise.resolve();
+    // Every way out awaits this promise and exits after it, so it never
+    // rejects: a hostPostStop that cannot even start (no claim file, no
+    // docker config) is a failure like any other, logged and notified.
+    try {
+      await runHostPostStop(config.hostPostStop, {
+        repoRoot,
+        env: hostCommandEnv(),
+        timeoutSeconds: config.hostPostStopTimeoutSeconds,
+        log,
+        notify: notifyEnd,
+        // A SIGINT or SIGTERM during the cleanup is stopBySignal's: it waits
+        // for this end, so the command must not die with the signal.
+        stopOnSignal: false,
+      });
+    } catch (e) {
+      const message = `hostPostStop could not run: ${(e as Error).message}`;
+      log(message);
+      await notifyEnd("host-post-stop-failed", message);
+    }
+  }
+
+  // A loop end already under way (a signal during a run or a review) is the
+  // end: no next run or theme starts on a stack hostPostStop takes down, and
+  // no second summary goes out. The end's own caller exits once it is over;
+  // this exit is reached only if that caller did not.
+  async function haltIfEnding(): Promise<void> {
+    if (!ending) return;
+    await ending;
+    exit(1);
+  }
+
+  // A stop by signal (sandcastle-loop stop kills the tmux session) still
+  // tells the phone where the batch stands and takes the stack down. A
+  // signal during an end already under way waits for that end: exiting
+  // would cut its hostPostStop short.
+  async function stopBySignal(signal: string): Promise<void> {
+    const code = signal === "SIGINT" ? 130 : 143;
+    if (ending) {
+      log(`${signal} while the loop was ending; waiting for that end.`);
+      await ending;
+      exit(code);
+    }
+    // The end starts now, before the first await, so the loop's own code
+    // sees it (haltIfEnding) while the stopped event is still going out.
+    const runId = lastRunId;
+    ending = (async () => {
+      const message = `Stopped by ${signal}.`;
+      log(message);
+      await notifier.send("stopped", message, runId);
+      await endLoop(`stopped by ${signal}`, runId, false);
+    })();
+    await ending;
+    exit(code);
+  }
+
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
     runLog.append({ type: "loop-end", outcome });
@@ -1521,32 +1653,19 @@ export async function runSupervisor(
       every: deps.every,
     });
 
+  if (reviewOnly && !config.review) {
+    log("--review-only was given but the config has no 'review' block.");
+    await finishLoop("stopped before the review", "review");
+    exit(1);
+  }
+  summaryReady = true;
+
   if (reviewOnly) {
-    if (!config.review) {
-      log("--review-only was given but the config has no 'review' block.");
-      exit(1);
-    }
     if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
     await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
-    await sendBatchSummary("review-only start finished", "review", true);
+    await finishLoop("review-only start finished", "review", true);
     exit(0);
   }
-
-  // A stop by signal (sandcastle-loop stop kills the tmux session) still
-  // tells the phone where the batch stands.
-  const onStopSignal =
-    deps.onStopSignal ??
-    ((handler: (signal: string) => Promise<void>) => {
-      for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const)
-        process.once(signal, () => void handler(signal));
-    });
-  onStopSignal(async (signal) => {
-    const message = `Stopped by ${signal}.`;
-    log(message);
-    await notifier.send("stopped", message, lastRunId);
-    await sendBatchSummary(`stopped by ${signal}`, lastRunId);
-    exit(signal === "SIGINT" ? 130 : 143);
-  });
 
   // With the webhook on and work on the branch, the harness keeps the batch
   // PR: a draft opens now, so the webhook reports it from the first event
@@ -1577,13 +1696,13 @@ export async function runSupervisor(
         "Could not read the issues and PRs from GitHub, so no theme can be chosen; stopping rather than mixing issues on one branch.";
       log(message);
       await notifier.send("stopped", message, lastRunId);
-      await sendBatchSummary("stopped, backlog unreadable", lastRunId);
+      await finishLoop("stopped, backlog unreadable", lastRunId);
       exit(1);
     }
     const message = "No workable issue, backlog empty.";
     log(message);
     await notifier.send("complete", message, lastRunId);
-    await sendBatchSummary("complete, backlog empty", lastRunId, true);
+    await finishLoop("complete, backlog empty", lastRunId, true);
     exit(0);
   }
 
@@ -1632,6 +1751,7 @@ export async function runSupervisor(
   let stuck: StuckState | undefined;
 
   for (let runNumber = 1; runNumber <= lastRun; runNumber++) {
+    await haltIfEnding();
     const runId = `${runNumber}/${lastRun}`;
     lastRunId = runId;
     if (await deadlineReached()) exit(1);
@@ -1710,6 +1830,8 @@ export async function runSupervisor(
         // The account is checked before every call: a window at
         // switchAccountAt moves the run to the next account mid-run.
         const account = await ensureAccount(notify);
+        // From here to the agent call nothing awaits: a signal so far stops it.
+        await haltIfEnding();
         const guard = new LimitGuard(account, now);
         callGuard = guard;
         const limitWatch = guard.watch(controller, (reason) =>
@@ -1866,24 +1988,29 @@ export async function runSupervisor(
     }
 
     if (completed) {
+      await haltIfEnding();
       const next = nextTheme();
       const done = theme ? `Theme ${branch} done` : "Agent reported COMPLETE";
       if (next === "unreadable") {
         const message = `${done}, but the issues and PRs could not be read from GitHub, so the next theme is unknown; stopping, the next start goes on. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
         log(message);
         await notify("stopped", message);
-        await sendBatchSummary("theme done, backlog unreadable", runId, true);
+        await finishLoop("theme done, backlog unreadable", runId, true);
         exit(1);
       }
       const completeMessage = `${done}, ${next ? `next ${next.branch}` : "backlog empty"}. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
       log(completeMessage);
       await notify("complete", completeMessage);
-      await sendBatchSummary(
-        next ? "complete, theme done" : "complete, backlog empty",
-        runId,
-        true,
-      );
-      if (!next) exit(0);
+      if (!next) {
+        await finishLoop("complete, backlog empty", runId, true);
+        exit(0);
+      }
+      // A theme end is no loop end: its summary goes out, the stack stays up
+      // for the next theme and hostPostStop waits for the real end. A signal
+      // during the awaits before stops here, the next theme not entered.
+      await haltIfEnding();
+      await sendBatchSummary("complete, theme done", runId, true);
+      await haltIfEnding();
       enterTheme(next);
       otherFailures = 0;
       lastRun = runNumber + config.maxRuns;
@@ -1917,7 +2044,7 @@ export async function runSupervisor(
       const message = `Authentication failed, stopping: ${failed.message.slice(0, 300)}`;
       log(message);
       await notify("stopped", message);
-      await sendBatchSummary("stopped, authentication failed", runId);
+      await finishLoop("stopped, authentication failed", runId);
       exit(1);
     }
 
@@ -1928,7 +2055,7 @@ export async function runSupervisor(
           "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
         log(message);
         await notify("stopped", message);
-        await sendBatchSummary("stopped after six failures without branch movement", runId);
+        await finishLoop("stopped after six failures without branch movement", runId);
         exit(1);
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
@@ -1947,6 +2074,6 @@ export async function runSupervisor(
   const exhaustedMessage = `${config.maxRuns} runs exhausted, stopping. The remaining backlog needs manual review.`;
   log(exhaustedMessage);
   await notifier.send("stopped", exhaustedMessage, `${lastRun}/${lastRun}`);
-  await sendBatchSummary(`stopped, ${config.maxRuns} runs exhausted`, `${lastRun}/${lastRun}`);
+  await finishLoop(`stopped, ${config.maxRuns} runs exhausted`, `${lastRun}/${lastRun}`);
   exit(1);
 }

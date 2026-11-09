@@ -24,7 +24,8 @@ export type NotifyEvent =
   | "limit-wait"
   | "account-switch"
   | "stopped"
-  | "batch-summary";
+  | "batch-summary"
+  | "host-post-stop-failed";
 
 export interface NotifyContext {
   project: string;

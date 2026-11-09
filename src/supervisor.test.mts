@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import type { Backlog } from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
 import {
@@ -17,8 +20,10 @@ import { RUNS_LOG_PATH } from "./runlog.mts";
 import {
   type AgentRunResult,
   agentLogPath,
+  installStopSignals,
   runSupervisor,
   type SupervisorDeps,
+  surviveClosedOutput,
 } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
@@ -2287,6 +2292,606 @@ test("a stop by signal sends stopped and the batch summary", async () => {
     "stopped 1/2 testproj",
     "batch-summary 1/2 testproj",
   ]);
+});
+
+test("hostPostStop runs once after the batch summary, whichever way the loop ends", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: [`echo "$SANDCASTLE_EVENT" >> ${mark}; echo down >> ${mark}`],
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  // COMPLETE ends the loop.
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => okResult() }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(readFileSync(mark, "utf8"), "\ndown\n");
+  assert.deepEqual(eventLines(events).slice(-2), ["complete 1/1", "batch-summary 1/1"]);
+
+  // maxRuns exhausted ends it with stopped; the new loop gets its own run.
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => incompleteResult() }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.equal(readFileSync(mark, "utf8"), "\ndown\n\ndown\n");
+  assert.deepEqual(eventLines(events).slice(-2), ["stopped 1/1", "batch-summary 1/1"]);
+});
+
+test("a failing hostPostStop is notified after the batch summary and changes nothing else", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: ["echo no such stack >&2; exit 7"],
+    notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_MESSAGE" | head -1 >> ${events}`,
+  });
+  await assert.rejects(
+    runSupervisor(config, root, { ...baseDeps, runAgent: async () => okResult() }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const lines = eventLines(events);
+  assert.match(lines.at(-2) ?? "", /^batch-summary 1\/1 /);
+  assert.equal(
+    lines.at(-1),
+    "host-post-stop-failed 1/1 hostPostStop command failed (exit 7): echo no such stack >&2; exit 7",
+  );
+  // The loop end stays a good one: the runs ledger says complete.
+  assert.equal(runRecords(root).at(-1)?.outcome, "complete, backlog empty");
+});
+
+test("a stop by signal runs hostPostStop too, once", async () => {
+  const root = makeRepoRoot();
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 2,
+    hostPostStop: [`echo down >> ${mark}`],
+  });
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      onStopSignal: (handler) => {
+        onStop = handler;
+      },
+      runAgent: async () => {
+        await onStop?.("SIGTERM").catch(() => {});
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  // The signal handler ran it; the complete that followed in this test found the claim taken.
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+});
+
+// A theme end is no loop end: the stack hostPreStart brought up serves the
+// next theme too, so hostPostStop runs once, after the last summary of the
+// start, whichever way the start ends. #3 and #4 are two themes.
+const THEME_3 = "backlog/issue-3";
+const THEME_4 = "backlog/issue-4";
+const ISSUE_OF_THEME: Record<string, number> = { [THEME_3]: 3, [THEME_4]: 4 };
+type ThemeEndRow = {
+  name: string;
+  /** The theme whose run gets SIGTERM. */
+  signalOn?: string;
+  /** False: the issues cannot be read after the first theme. */
+  readable: boolean;
+  result: () => AgentRunResult;
+  code: number;
+  signalExit?: number;
+  branches: string[];
+  /** The event that ends the start. */
+  endEvent: string;
+  /** What follows the first theme's summary. */
+  afterFirstSummary: string;
+  summaries: number;
+};
+const THEME_END_ROWS: ThemeEndRow[] = [
+  {
+    name: "last theme complete",
+    readable: true,
+    result: issueDoneResult,
+    code: 0,
+    branches: [THEME_3, THEME_4],
+    endEvent: `complete 2/4 ${THEME_4}`,
+    afterFirstSummary: `run-started 2/4 ${THEME_4}`,
+    summaries: 2,
+  },
+  {
+    name: "signal during the last theme",
+    signalOn: THEME_4,
+    readable: true,
+    result: issueDoneResult,
+    // Production exits 143 in the handler (signalExit); the test's exit
+    // throws there, so the loop's own code reaches haltIfEnding's exit.
+    code: 1,
+    signalExit: 143,
+    branches: [THEME_3, THEME_4],
+    endEvent: `stopped 2/4 ${THEME_4}`,
+    afterFirstSummary: `run-started 2/4 ${THEME_4}`,
+    summaries: 2,
+  },
+  // The theme's last issue is done while the end runs: no next theme, no second summary.
+  {
+    name: "signal during a theme with a next one",
+    signalOn: THEME_3,
+    readable: true,
+    result: issueDoneResult,
+    code: 1,
+    signalExit: 143,
+    branches: [THEME_3],
+    endEvent: `stopped 1/3 ${THEME_3}`,
+    afterFirstSummary: "host-post-stop",
+    summaries: 1,
+  },
+  // An unreadable backlog cannot tell a theme finished; COMPLETE does.
+  {
+    name: "backlog unreadable after a theme",
+    readable: false,
+    result: okResult,
+    code: 1,
+    branches: [THEME_3],
+    endEvent: `stopped 1/3 ${THEME_3}`,
+    afterFirstSummary: "host-post-stop",
+    summaries: 1,
+  },
+];
+
+function twoThemeBacklog(open: Set<number>, readable: boolean, started: string[]) {
+  return (): Backlog | undefined =>
+    readable || started.length === 0
+      ? { ready: [...open].map((number) => ({ number })), tracking: [] }
+      : undefined;
+}
+
+type SignalProbe = { handler?: (signal: string) => Promise<void>; exit?: number };
+
+// The test's exit throws; production exits inside the handler.
+async function sendSigterm(probe: SignalProbe): Promise<void> {
+  await probe.handler?.("SIGTERM").catch((e: unknown) => {
+    probe.exit = (e as ExitError).code;
+  });
+}
+
+function twoThemeAgent(row: ThemeEndRow, started: string[], open: Set<number>, probe: SignalProbe) {
+  return async (options: { branchStrategy?: unknown }): Promise<AgentRunResult> => {
+    const branch = (options.branchStrategy as { branch: string }).branch;
+    started.push(branch);
+    if (row.signalOn === branch) await sendSigterm(probe);
+    open.delete(ISSUE_OF_THEME[branch]);
+    return row.result();
+  };
+}
+
+// A signal ends the loop while the agent call it interrupted runs on: the
+// call returns into a loop whose end is under way, and no further agent call
+// (next iteration, next run) starts on the stack hostPostStop takes down.
+const AFTER_SIGNAL_ROWS = [
+  { name: "the run ends without COMPLETE", result: incompleteResult },
+  { name: "the issue is done with iterations left", result: issueDoneResult },
+];
+for (const row of AFTER_SIGNAL_ROWS) {
+  test(`no agent call starts after a signal: ${row.name}`, async () => {
+    const root = makeRepoRoot();
+    const { config, events } = makeConfig(root, 3);
+    const probe: SignalProbe = {};
+    let calls = 0;
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: (handler) => {
+          probe.handler = handler;
+        },
+        runAgent: async () => {
+          calls++;
+          await sendSigterm(probe);
+          return row.result();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    );
+    assert.equal(calls, 1);
+    assert.equal(probe.exit, 143);
+    const lines = eventLines(events);
+    assert.equal(lines.filter((l) => l.startsWith("batch-summary ")).length, 1, lines.join("\n"));
+  });
+}
+
+for (const row of THEME_END_ROWS) {
+  test(`hostPostStop waits for the loop end, not a theme end: ${row.name}`, async () => {
+    const root = makeRepoRoot();
+    const out = join(root, "events.txt");
+    const config = normalizeConfig({
+      review: false,
+      project: "testproj",
+      keychain: { githubToken: "test.github" },
+      maxRuns: 3,
+      hostPostStop: [`echo host-post-stop >> ${out}`],
+      notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_BRANCH" >> ${out}`,
+    });
+    const open = new Set([3, 4]);
+    const started: string[] = [];
+    const probe: SignalProbe = {};
+    await unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          onStopSignal: (handler) => {
+            probe.handler = handler;
+          },
+          ghOutput: ghWithPrs([]),
+          backlog: twoThemeBacklog(open, row.readable, started),
+          runAgent: twoThemeAgent(row, started, open, probe),
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === row.code,
+      ),
+    );
+    assert.deepEqual(started, row.branches);
+    assert.equal(probe.exit, row.signalExit);
+    const lines = eventLines(out);
+    const all = lines.join("\n");
+    assert.ok(lines.includes(row.endEvent), all);
+    const first = lines.indexOf(`batch-summary 1/3 ${THEME_3}`);
+    assert.ok(first >= 0, all);
+    assert.equal(lines[first + 1], row.afterFirstSummary, all);
+    assert.equal(lines.filter((l) => l.startsWith("batch-summary ")).length, row.summaries, all);
+    // Once, right after the last summary.
+    assert.equal(lines.filter((l) => l === "host-post-stop").length, 1, all);
+    const cleanup = lines.indexOf("host-post-stop");
+    assert.match(String(lines[cleanup - 1]), /^batch-summary /, all);
+    assert.ok(!lines.slice(cleanup).some((l) => l.startsWith("batch-summary ")), all);
+  });
+}
+
+// Every way out of the loop runs hostPostStop: the stack hostPreStart
+// brought up is running before the supervisor's first line. One row per way
+// out that does not go through the runs: a signal during a --review-only
+// start, a stop before the first run, a --review-only start without a review.
+type EarlyEndRow = {
+  name: string;
+  env: Record<string, string>;
+  review: boolean;
+  signal?: string;
+  deps?: Partial<SupervisorDeps>;
+  /** The exit code of the signal's own end. */
+  signalExit?: number;
+  events: string[];
+  /** After the signal's own end the test's runAgent returns and logs on; only what came first counts. */
+  keep?: number;
+};
+const REVIEW_ONLY = { SANDCASTLE_REVIEW_ONLY: "1" };
+const EARLY_END_ROWS: EarlyEndRow[] = [
+  {
+    name: "signal during the review of a --review-only start",
+    env: REVIEW_ONLY,
+    review: true,
+    signal: "SIGTERM",
+    signalExit: 143,
+    events: ["review-started", "stopped", "batch-summary"],
+    keep: 3,
+  },
+  {
+    name: "SIGINT during the review of a --review-only start",
+    env: REVIEW_ONLY,
+    review: true,
+    signal: "SIGINT",
+    signalExit: 130,
+    events: ["review-started", "stopped", "batch-summary"],
+    keep: 3,
+  },
+  {
+    name: "--review-only without a review block",
+    env: REVIEW_ONLY,
+    review: false,
+    events: [],
+  },
+  {
+    name: "no trusted issue author",
+    env: {},
+    review: false,
+    deps: {
+      ghOutput: () => {
+        throw new Error("gh: not logged in");
+      },
+    },
+    events: [],
+  },
+];
+
+function earlyEndConfig(row: EarlyEndRow, root: string, events: string) {
+  return row.review
+    ? reviewConfig(root, "run", events)
+    : normalizeConfig({
+        review: false,
+        project: "testproj",
+        keychain: { githubToken: "test.github" },
+        maxRuns: 1,
+        notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
+      });
+}
+
+function reviewAgent(
+  signal: string | undefined,
+  probe: { handler?: (signal: string) => Promise<void>; exit?: unknown },
+) {
+  return async (): Promise<AgentRunResult> => {
+    if (signal)
+      await probe.handler?.(signal).catch((e: unknown) => {
+        probe.exit = e;
+      });
+    return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+  };
+}
+
+for (const row of EARLY_END_ROWS) {
+  test(`hostPostStop runs on a loop end before the runs: ${row.name}`, async () => {
+    const root = makeRepoRoot();
+    const events = join(root, "events.txt");
+    const mark = join(root, "post-stop.txt");
+    const config = { ...earlyEndConfig(row, root, events), hostPostStop: [`echo down >> ${mark}`] };
+    const probe: { handler?: (signal: string) => Promise<void>; exit?: unknown } = {};
+    Object.assign(process.env, row.env);
+    try {
+      await assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...row.deps,
+          onStopSignal: (handler) => {
+            probe.handler = handler;
+          },
+          runAgent: reviewAgent(row.signal, probe),
+        }),
+        (e: unknown) => e instanceof ExitError,
+      );
+    } finally {
+      delete process.env.SANDCASTLE_REVIEW_ONLY;
+    }
+    assert.ok(row.signal === undefined || probe.exit instanceof ExitError, row.name);
+    assert.equal((probe.exit as ExitError | undefined)?.code, row.signalExit);
+    assert.equal(readFileSync(mark, "utf8"), "down\n");
+    assert.deepEqual(
+      eventLines(events)
+        .filter((l) => l.includes("|"))
+        .map((l) => l.split("|")[0])
+        .slice(0, row.keep),
+      row.events,
+    );
+  });
+}
+
+test("the signal handler is in place before the supervisor's first setup step", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const order: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      openPullRequestHeads: () => {
+        order.push("setup");
+        return [];
+      },
+      ghOutput: (args) => {
+        order.push("setup");
+        return baseDeps.ghOutput(args);
+      },
+      onStopSignal: () => {
+        order.push("signal handler");
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.equal(order[0], "signal handler");
+});
+
+test("a signal during the loop's own end waits for its hostPostStop and sends no second summary", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: [`echo up >> ${mark}`, `sleep 2; echo down >> ${mark}`],
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+  });
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  let signalled: Promise<unknown> | undefined;
+  const sendSighup = (): Promise<unknown> =>
+    (onStop?.("SIGHUP") ?? Promise.resolve()).then(
+      () => undefined,
+      (e: unknown) => ({ exit: e, mark: readFileSync(mark, "utf8") }),
+    );
+  // The signal arrives while the first hostPostStop command has run and the second is running.
+  const poll = setInterval(() => {
+    if (!signalled && existsSync(mark)) signalled = sendSighup();
+  }, 10);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: (handler) => {
+          onStop = handler;
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    clearInterval(poll);
+  }
+  const stopped = (await signalled) as { exit: unknown; mark: string } | undefined;
+  assert.ok(stopped, "the signal arrived during hostPostStop");
+  assert.ok(stopped.exit instanceof ExitError && stopped.exit.code === 143);
+  // The handler exited only after the second command had finished.
+  assert.equal(stopped.mark, "up\ndown\n");
+  assert.equal(readFileSync(mark, "utf8"), "up\ndown\n");
+  assert.deepEqual(
+    eventLines(events).filter((l) => l.startsWith("batch-summary") || l.startsWith("stopped")),
+    ["batch-summary 1/1"],
+  );
+});
+
+// The supervisor's stop signals in a process of their own: the loop end
+// writes five log lines and marks the end. "installed" is the supervisor's
+// installStopSignals; "once" the former wiring (process.once, no guard), the
+// reason for it. The reader of the output can be closed first, as `tee`
+// is by the same Ctrl-C or SIGHUP.
+const STOP_SIGNALS_SCRIPT = `
+import { installStopSignals } from ${JSON.stringify(pathToFileURL(resolve("src/supervisor.mts")).href)};
+import { writeFileSync } from "node:fs";
+let ending;
+const handler = async () => {
+  ending ??= (async () => {
+    for (let i = 0; i < 5; i++) {
+      console.log("line", i);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    writeFileSync(process.argv[3], "end reached");
+  })();
+  await ending;
+  process.exit(0);
+};
+if (process.argv[2] === "installed") installStopSignals(handler);
+else for (const s of ["SIGHUP", "SIGINT", "SIGTERM"]) process.once(s, handler);
+console.log("ready");
+setInterval(() => {}, 1000);
+`;
+
+type StopRow = {
+  wiring: "installed" | "once";
+  signals: NodeJS.Signals[];
+  closeReader: boolean;
+  endReached: boolean;
+};
+
+function stopWithSignals(row: StopRow): Promise<boolean> {
+  const dir = mkdtempSync(join(tmpdir(), "sandcastle-stop-signals-"));
+  const script = join(dir, "loop.mts");
+  const mark = join(dir, "end");
+  writeFileSync(script, STOP_SIGNALS_SCRIPT);
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [script, row.wiring, mark], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const guard = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    child.stdout.once("data", () => {
+      if (row.closeReader) child.stdout.destroy();
+      // The second signal lands while the end is still writing.
+      for (const [i, signal] of row.signals.entries())
+        setTimeout(() => child.kill(signal), 150 * i);
+    });
+    child.once("exit", () => {
+      clearTimeout(guard);
+      resolveRun(existsSync(mark));
+    });
+  });
+}
+
+// A real SIGTERM to this process during the loop end's hostPostStop: the
+// test's listener stands in for the supervisor's, which owns the signal and
+// waits. The command must run on; with the launcher's signal policy it would
+// be killed with its group.
+test("a real SIGTERM during the loop end's hostPostStop lets the command finish", async () => {
+  const root = makeRepoRoot();
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: [`echo up >> ${mark}`, `sleep 1; echo down >> ${mark}`],
+  });
+  // Other tests' supervisors left their real listeners in this process;
+  // only the stand-in may hear this signal.
+  const others = process.listeners("SIGTERM");
+  process.removeAllListeners("SIGTERM");
+  const owner = (): void => {};
+  process.on("SIGTERM", owner);
+  let sent = false;
+  const poll = setInterval(() => {
+    if (sent || !existsSync(mark)) return;
+    sent = true;
+    process.kill(process.pid, "SIGTERM");
+  }, 10);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: () => {},
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    clearInterval(poll);
+    process.off("SIGTERM", owner);
+    for (const listener of others) process.on("SIGTERM", listener);
+  }
+  assert.ok(sent, "the signal went out during hostPostStop");
+  assert.equal(readFileSync(mark, "utf8"), "up\ndown\n");
+});
+
+test("installStopSignals listens to SIGHUP, SIGINT and SIGTERM", () => {
+  const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+  const before = signals.map((signal) => process.listeners(signal));
+  installStopSignals(async () => {});
+  const added = signals.map((signal, i) =>
+    process.listeners(signal).filter((listener) => !before[i].includes(listener)),
+  );
+  for (const [i, signal] of signals.entries())
+    for (const listener of added[i]) process.off(signal, listener);
+  assert.deepEqual(
+    added.map((listeners) => listeners.length),
+    [1, 1, 1],
+  );
+});
+
+test("the loop end outlives a closed output and a repeated signal", async () => {
+  const rows: StopRow[] = [
+    { wiring: "installed", signals: ["SIGHUP"], closeReader: true, endReached: true },
+    { wiring: "installed", signals: ["SIGINT", "SIGINT"], closeReader: true, endReached: true },
+    { wiring: "installed", signals: ["SIGTERM", "SIGTERM"], closeReader: false, endReached: true },
+    { wiring: "installed", signals: ["SIGHUP", "SIGHUP"], closeReader: false, endReached: true },
+    // The former wiring: Node's own behaviour, the reasons for the change.
+    { wiring: "once", signals: ["SIGHUP"], closeReader: true, endReached: false },
+    { wiring: "once", signals: ["SIGINT", "SIGINT"], closeReader: false, endReached: false },
+  ];
+  for (const row of rows)
+    assert.equal(
+      await stopWithSignals(row),
+      row.endReached,
+      `${row.wiring} ${row.signals.join("+")}${row.closeReader ? " reader closed" : ""}`,
+    );
+});
+
+test("a closed output is survived; any other write error still ends the loop", () => {
+  const rows: { code: string; survives: boolean }[] = [
+    { code: "EPIPE", survives: true },
+    { code: "ERR_STREAM_DESTROYED", survives: true },
+    { code: "ENOSPC", survives: false },
+  ];
+  for (const row of rows) {
+    const stream = new PassThrough();
+    surviveClosedOutput(stream);
+    const raise = () =>
+      stream.emit("error", Object.assign(new Error(row.code), { code: row.code }));
+    if (row.survives) assert.doesNotThrow(raise, row.code);
+    else assert.throws(raise, { code: row.code });
+  }
 });
 
 test("docker mode starts the egress proxy before every agent run and logs what it refused", async () => {

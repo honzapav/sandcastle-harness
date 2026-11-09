@@ -1,20 +1,38 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   captureCommand,
+  claimHostPostStop,
   createAnonymousDockerConfig,
   dockerBuildArgs,
   dockerBuildEnv,
+  HOST_POST_STOP_CLAIM_PATH,
+  hostCommandFailure,
+  hostCommandTimeout,
+  hostPostStopState,
   hostPreStartFailure,
   hostPreStartTimeout,
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
+  resetHostPostStopClaim,
+  runHostCommands,
+  runHostPostStop,
   runHostPreStartCommands,
   tailLines,
+  waitForHostPostStop,
 } from "./host.mts";
 
 test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
@@ -161,6 +179,86 @@ test("a timed-out command is killed together with everything it started", async 
   assert.equal(alive(pid), false);
 });
 
+// "finish" owns its signals like the supervisor at its loop end: on the
+// signal it waits for the running command and prints what it returned.
+// "launcher" is `start`: no handlers, the command's take the signal.
+const SIGNAL_OWNER_SCRIPT = `
+import { captureCommand } from ${JSON.stringify(pathToFileURL(resolve("src/host.mts")).href)};
+const stopOnSignal = process.argv[2] === "launcher" ? undefined : false;
+const running = captureCommand("sleep 2; echo FINISHED", { timeoutMs: 10000, stopOnSignal });
+const waitForIt = async () => {
+  const result = await running;
+  console.log("awaited", result.status, result.output.trim());
+  process.exit(0);
+};
+// The launcher has no handlers of its own; the command's decide.
+if (stopOnSignal === false) {
+  process.once("SIGINT", waitForIt);
+  process.once("SIGTERM", waitForIt);
+} else running.then(waitForIt);
+console.log("ready");
+`;
+
+function signalDuringCommand(
+  mode: "finish" | "launcher",
+  signal: NodeJS.Signals,
+): Promise<{ code: number | null; signal: string | null; stdout: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "sandcastle-signal-owner-"));
+  const script = join(dir, "owner.mts");
+  writeFileSync(script, SIGNAL_OWNER_SCRIPT);
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [script, mode], { stdio: ["ignore", "pipe", "inherit"] });
+    let stdout = "";
+    const guard = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    // The command is running a moment after the owner says so, and runs
+    // two seconds: the signal lands well inside it.
+    child.stdout.once("data", () => setTimeout(() => child.kill(signal), 150));
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.once("exit", (code, exitSignal) => {
+      clearTimeout(guard);
+      resolveRun({ code, signal: exitSignal, stdout });
+    });
+  });
+}
+
+test("a signal during a command the caller waits for lets it finish; the launcher's kills it", async () => {
+  const rows: {
+    mode: "finish" | "launcher";
+    signal: NodeJS.Signals;
+    expected: { code: number | null; signal: string | null; stdout: string };
+  }[] = [
+    {
+      mode: "finish",
+      signal: "SIGTERM",
+      expected: { code: 0, signal: null, stdout: "ready\nawaited 0 FINISHED\n" },
+    },
+    {
+      mode: "finish",
+      signal: "SIGINT",
+      expected: { code: 0, signal: null, stdout: "ready\nawaited 0 FINISHED\n" },
+    },
+    // The launcher's default: group killed, the process dies of the signal.
+    {
+      mode: "launcher",
+      signal: "SIGTERM",
+      expected: { code: null, signal: "SIGTERM", stdout: "ready\n" },
+    },
+    {
+      mode: "launcher",
+      signal: "SIGINT",
+      expected: { code: null, signal: "SIGINT", stdout: "ready\n" },
+    },
+  ];
+  for (const row of rows)
+    assert.deepEqual(
+      await signalDuringCommand(row.mode, row.signal),
+      row.expected,
+      `${row.mode} ${row.signal}`,
+    );
+});
+
 test("a timed-out hostPreStart command names the timeout and the tail of its output", () => {
   const message = hostPreStartTimeout("npx supabase start", 600, "Pulling postgres...\n");
   assert.match(
@@ -283,4 +381,147 @@ test("hostPreStart reports a timeout and nothing when every command succeeds", a
   });
   assert.match(timedOut ?? "", /did not finish in 0.2 s/);
   assert.equal(await runHostPreStartCommands(["true"], { timeoutSeconds: 5, log }), null);
+});
+
+test("hostPostStop messages name their phase, with the tail of the output", () => {
+  const failed = hostCommandFailure("hostPostStop", "supabase stop", 1, "a\nb\nc\n", 2);
+  assert.match(failed, /^hostPostStop command failed \(exit 1\): supabase stop/);
+  assert.ok(failed.endsWith("last 2 line(s) of output:\n  | b\n  | c"));
+  const timedOut = hostCommandTimeout("hostPostStop", "docker compose down", 600, "");
+  assert.match(timedOut, /^hostPostStop command did not finish in 600 s/);
+  assert.match(timedOut, /no output/);
+});
+
+test("hostPostStop commands run in order, the first failure stops the rest and is reported", async () => {
+  const seen: string[] = [];
+  const failure = await runHostCommands(
+    "hostPostStop",
+    ["true", "echo gone; exit 3", "touch /never"],
+    {
+      timeoutSeconds: 5,
+      log: (line) => seen.push(line),
+    },
+  );
+  assert.deepEqual(seen, ["hostPostStop: true", "hostPostStop: echo gone; exit 3"]);
+  assert.match(failure ?? "", /^hostPostStop command failed \(exit 3\): echo gone; exit 3/);
+  assert.match(failure ?? "", /\| gone/);
+});
+
+test("a hostPostStop command past its timeout is reported as killed; all good is null", async () => {
+  const log = () => {};
+  const timedOut = await runHostCommands("hostPostStop", ["sleep 5"], {
+    timeoutSeconds: 0.2,
+    killGraceMs: 100,
+    log,
+  });
+  assert.match(timedOut ?? "", /^hostPostStop command did not finish in 0.2 s/);
+  assert.equal(await runHostCommands("hostPostStop", ["true"], { timeoutSeconds: 5, log }), null);
+});
+
+test("the hostPostStop claim goes to the first caller only, until it is reset", () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-claim-"));
+  assert.equal(claimHostPostStop(root), true);
+  assert.ok(existsSync(join(root, HOST_POST_STOP_CLAIM_PATH)));
+  assert.equal(claimHostPostStop(root), false);
+  resetHostPostStopClaim(root);
+  assert.equal(claimHostPostStop(root), true);
+  // Resetting a claim that was never made is fine.
+  resetHostPostStopClaim(mkdtempSync(join(tmpdir(), "sandcastle-claim-")));
+});
+
+test("hostPostStop runs once per loop end, logs its commands and notifies a failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-"));
+  const mark = join(root, "ran");
+  const seen: string[] = [];
+  const notified: string[] = [];
+  const options = {
+    repoRoot: root,
+    timeoutSeconds: 5,
+    log: (line: string) => seen.push(line),
+    notify: async (event: string, message: string) => {
+      notified.push(`${event}: ${message.split("\n")[0]}`);
+    },
+  };
+  // Nothing configured: no claim, nothing run.
+  assert.deepEqual(await runHostPostStop([], options), { ran: false, failure: null });
+  assert.equal(existsSync(join(root, HOST_POST_STOP_CLAIM_PATH)), false);
+
+  const first = await runHostPostStop([`echo one >> ${mark}`, "echo oops >&2; exit 2"], options);
+  assert.equal(first.ran, true);
+  assert.match(first.failure ?? "", /^hostPostStop command failed \(exit 2\)/);
+  assert.equal(readFileSync(mark, "utf8"), "one\n");
+  assert.deepEqual(seen.slice(0, 2), [
+    `hostPostStop: echo one >> ${mark}`,
+    "hostPostStop: echo oops >&2; exit 2",
+  ]);
+  assert.match(seen[2], /^hostPostStop command failed \(exit 2\)/);
+  assert.ok(seen.some((line) => line.includes("| oops")));
+  assert.deepEqual(notified, [
+    "host-post-stop-failed: hostPostStop command failed (exit 2): echo oops >&2; exit 2",
+  ]);
+
+  // The other party of the same loop end finds the claim taken.
+  const second = await runHostPostStop([`echo two >> ${mark}`], options);
+  assert.deepEqual(second, { ran: false, failure: null });
+  assert.equal(readFileSync(mark, "utf8"), "one\n");
+  assert.equal(
+    seen.at(-1),
+    "hostPostStop: already started for this loop, waiting for it to finish.",
+  );
+  assert.equal(notified.length, 1);
+
+  // A success notifies nothing.
+  resetHostPostStopClaim(root);
+  notified.length = 0;
+  assert.deepEqual(await runHostPostStop([`echo two >> ${mark}`], options), {
+    ran: true,
+    failure: null,
+  });
+  assert.equal(readFileSync(mark, "utf8"), "one\ntwo\n");
+  assert.deepEqual(notified, []);
+});
+
+test("a second hostPostStop caller returns only after the first caller's cleanup is over", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-wait-"));
+  const mark = join(root, "ran");
+  const options = { repoRoot: root, timeoutSeconds: 5, log: () => {}, pollMs: 20 };
+  // The supervisor's cleanup, still taking the stack down...
+  const first = runHostPostStop([`sleep 0.5; echo down >> ${mark}`], options);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(hostPostStopState(root), "running");
+  // ...and `stop`, which must not return before it ends (or a `start` after
+  // it would bring up a stack the cleanup then takes down).
+  const second = await runHostPostStop([`echo again >> ${mark}`], options);
+  assert.deepEqual(second, { ran: false, failure: null });
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+  assert.equal(hostPostStopState(root), "done");
+  assert.deepEqual(await first, { ran: true, failure: null });
+});
+
+test("a hostPostStop whose owner died is run again by the next caller", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-dead-"));
+  const mark = join(root, "ran");
+  const claim = join(root, HOST_POST_STOP_CLAIM_PATH);
+  mkdirSync(dirname(claim), { recursive: true });
+  // A pid no process has: the owner is gone and its cleanup never finished.
+  writeFileSync(claim, "running 2147483646\n");
+  assert.equal(hostPostStopState(root), "abandoned");
+  const result = await runHostPostStop([`echo down >> ${mark}`], {
+    repoRoot: root,
+    timeoutSeconds: 5,
+    log: () => {},
+    pollMs: 20,
+  });
+  assert.deepEqual(result, { ran: true, failure: null });
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+  assert.equal(hostPostStopState(root), "done");
+});
+
+test("waiting for hostPostStop gives up at its time limit and reports it still running", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-limit-"));
+  assert.equal(hostPostStopState(root), "none");
+  assert.equal(await waitForHostPostStop({ repoRoot: root, timeoutMs: 50 }), "none");
+  // This process owns the claim, so it stays running for the whole wait.
+  assert.equal(claimHostPostStop(root), true);
+  assert.equal(await waitForHostPostStop({ repoRoot: root, timeoutMs: 60, pollMs: 20 }), "running");
 });
