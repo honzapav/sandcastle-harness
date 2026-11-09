@@ -1443,29 +1443,41 @@ export async function runSupervisor(
   // (which may take a while) starts. A second caller gets the end already in
   // progress, so one loop sends one summary and waits for its hostPostStop.
   function finishLoop(outcome: string, runId: string, ok = false): Promise<void> {
-    ending ??= (async () => {
-      if (summaryReady) await sendBatchSummary(outcome, runId, ok);
-      if (config.hostPostStop.length === 0) return;
-      // Every way out awaits this promise and exits after it, so it never
-      // rejects: a hostPostStop that cannot even start (no claim file, no
-      // docker config) is a failure like any other, logged and notified.
-      try {
-        await runHostPostStop(config.hostPostStop, {
-          repoRoot,
-          env: hostCommandEnv(),
-          timeoutSeconds: config.hostPostStopTimeoutSeconds,
-          log,
-          notify: notifierReady
-            ? (event, message) => notifier.send(event, message, runId)
-            : undefined,
-        });
-      } catch (e) {
-        const message = `hostPostStop could not run: ${(e as Error).message}`;
-        log(message);
-        if (notifierReady) await notifier.send("host-post-stop-failed", message, runId);
-      }
-    })();
+    ending ??= endLoop(outcome, runId, ok);
     return ending;
+  }
+
+  async function endLoop(outcome: string, runId: string, ok: boolean): Promise<void> {
+    if (summaryReady) await sendBatchSummary(outcome, runId, ok);
+    if (config.hostPostStop.length === 0) return;
+    const notifyEnd = (event: "host-post-stop-failed", message: string): Promise<void> =>
+      notifierReady ? notifier.send(event, message, runId) : Promise.resolve();
+    // Every way out awaits this promise and exits after it, so it never
+    // rejects: a hostPostStop that cannot even start (no claim file, no
+    // docker config) is a failure like any other, logged and notified.
+    try {
+      await runHostPostStop(config.hostPostStop, {
+        repoRoot,
+        env: hostCommandEnv(),
+        timeoutSeconds: config.hostPostStopTimeoutSeconds,
+        log,
+        notify: notifyEnd,
+      });
+    } catch (e) {
+      const message = `hostPostStop could not run: ${(e as Error).message}`;
+      log(message);
+      await notifyEnd("host-post-stop-failed", message);
+    }
+  }
+
+  // A loop end already under way (a signal during a run or a review) is the
+  // end: no next run or theme starts on a stack hostPostStop takes down, and
+  // no second summary goes out. The end's own caller exits once it is over;
+  // this exit is reached only if that caller did not.
+  async function haltIfEnding(): Promise<void> {
+    if (!ending) return;
+    await ending;
+    exit(1);
   }
 
   // A stop by signal (sandcastle-loop stop kills the tmux session) still
@@ -1698,6 +1710,7 @@ export async function runSupervisor(
   let stuck: StuckState | undefined;
 
   for (let runNumber = 1; runNumber <= lastRun; runNumber++) {
+    await haltIfEnding();
     const runId = `${runNumber}/${lastRun}`;
     lastRunId = runId;
     if (await deadlineReached()) exit(1);
@@ -1932,6 +1945,7 @@ export async function runSupervisor(
     }
 
     if (completed) {
+      await haltIfEnding();
       const next = nextTheme();
       const done = theme ? `Theme ${branch} done` : "Agent reported COMPLETE";
       if (next === "unreadable") {

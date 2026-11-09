@@ -2373,9 +2373,103 @@ test("a stop by signal runs hostPostStop too, once", async () => {
 
 // A theme end is no loop end: the stack hostPreStart brought up serves the
 // next theme too, so hostPostStop runs once, after the last summary of the
-// start, whichever way the last theme ends. #3 and #4 are two themes.
-for (const end of ["complete", "signal", "unreadable"] as const) {
-  test(`hostPostStop waits for the loop end, not a theme end: last theme ${end}`, async () => {
+// start, whichever way the start ends. #3 and #4 are two themes.
+const THEME_3 = "backlog/issue-3";
+const THEME_4 = "backlog/issue-4";
+const ISSUE_OF_THEME: Record<string, number> = { [THEME_3]: 3, [THEME_4]: 4 };
+type ThemeEndRow = {
+  name: string;
+  /** The theme whose run gets SIGTERM. */
+  signalOn?: string;
+  /** False: the issues cannot be read after the first theme. */
+  readable: boolean;
+  result: () => AgentRunResult;
+  code: number;
+  signalExit?: number;
+  branches: string[];
+  /** The event that ends the start. */
+  endEvent: string;
+  /** What follows the first theme's summary. */
+  afterFirstSummary: string;
+  summaries: number;
+};
+const THEME_END_ROWS: ThemeEndRow[] = [
+  {
+    name: "last theme complete",
+    readable: true,
+    result: issueDoneResult,
+    code: 0,
+    branches: [THEME_3, THEME_4],
+    endEvent: `complete 2/4 ${THEME_4}`,
+    afterFirstSummary: `run-started 2/4 ${THEME_4}`,
+    summaries: 2,
+  },
+  {
+    name: "signal during the last theme",
+    signalOn: THEME_4,
+    readable: true,
+    result: issueDoneResult,
+    code: 1,
+    signalExit: 143,
+    branches: [THEME_3, THEME_4],
+    endEvent: `stopped 2/4 ${THEME_4}`,
+    afterFirstSummary: `run-started 2/4 ${THEME_4}`,
+    summaries: 2,
+  },
+  // The theme's last issue is done while the end runs: no next theme, no second summary.
+  {
+    name: "signal during a theme with a next one",
+    signalOn: THEME_3,
+    readable: true,
+    result: issueDoneResult,
+    code: 1,
+    signalExit: 143,
+    branches: [THEME_3],
+    endEvent: `stopped 1/3 ${THEME_3}`,
+    afterFirstSummary: "host-post-stop",
+    summaries: 1,
+  },
+  // An unreadable backlog cannot tell a theme finished; COMPLETE does.
+  {
+    name: "backlog unreadable after a theme",
+    readable: false,
+    result: okResult,
+    code: 1,
+    branches: [THEME_3],
+    endEvent: `stopped 1/3 ${THEME_3}`,
+    afterFirstSummary: "host-post-stop",
+    summaries: 1,
+  },
+];
+
+function twoThemeBacklog(open: Set<number>, readable: boolean, started: string[]) {
+  return (): Backlog | undefined =>
+    readable || started.length === 0
+      ? { ready: [...open].map((number) => ({ number })), tracking: [] }
+      : undefined;
+}
+
+type SignalProbe = { handler?: (signal: string) => Promise<void>; exit?: number };
+
+// The test's exit throws; production exits inside the handler.
+async function sendSigterm(probe: SignalProbe): Promise<void> {
+  await probe.handler?.("SIGTERM").catch((e: unknown) => {
+    probe.exit = (e as ExitError).code;
+  });
+}
+
+function twoThemeAgent(row: ThemeEndRow, started: string[], open: Set<number>, probe: SignalProbe) {
+  return async (options: { branchStrategy?: unknown }): Promise<AgentRunResult> => {
+    const branch = (options.branchStrategy as { branch: string }).branch;
+    started.push(branch);
+    if (row.signalOn === branch) await sendSigterm(probe);
+    open.delete(ISSUE_OF_THEME[branch]);
+    return row.result();
+  };
+}
+
+for (const row of THEME_END_ROWS) {
+  test(`hostPostStop waits for the loop end, not a theme end: ${row.name}`, async () => {
     const root = makeRepoRoot();
     const out = join(root, "events.txt");
     const config = normalizeConfig({
@@ -2387,59 +2481,38 @@ for (const end of ["complete", "signal", "unreadable"] as const) {
       notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_BRANCH" >> ${out}`,
     });
     const open = new Set([3, 4]);
-    const branches: string[] = [];
-    let onStop: ((signal: string) => Promise<void>) | undefined;
-    let signalExit: number | undefined;
+    const started: string[] = [];
+    const probe: SignalProbe = {};
     await unpinned(() =>
       assert.rejects(
         runSupervisor(config, root, {
           ...baseDeps,
           onStopSignal: (handler) => {
-            onStop = handler;
+            probe.handler = handler;
           },
           ghOutput: ghWithPrs([]),
-          // After the first theme: gone for "unreadable", one issue fewer otherwise.
-          backlog: () =>
-            end === "unreadable" && branches.length > 0
-              ? undefined
-              : { ready: [...open].map((number) => ({ number })), tracking: [] },
-          runAgent: async (options) => {
-            const branch = (options.branchStrategy as { branch: string }).branch;
-            branches.push(branch);
-            // The test's exit throws; production exits inside the handler.
-            if (end === "signal" && branch === "backlog/issue-4")
-              await onStop?.("SIGTERM").catch((e: unknown) => {
-                signalExit = (e as ExitError).code;
-              });
-            open.delete(branch.endsWith("issue-3") ? 3 : 4);
-            // An unreadable backlog cannot tell a theme finished; COMPLETE does.
-            return end === "unreadable" ? okResult() : issueDoneResult();
-          },
+          backlog: twoThemeBacklog(open, row.readable, started),
+          runAgent: twoThemeAgent(row, started, open, probe),
         }),
-        (e: unknown) =>
-          e instanceof ExitError && e.code === { complete: 0, signal: 0, unreadable: 1 }[end],
+        (e: unknown) => e instanceof ExitError && e.code === row.code,
       ),
     );
-    assert.deepEqual(
-      branches,
-      end === "unreadable" ? ["backlog/issue-3"] : ["backlog/issue-3", "backlog/issue-4"],
-    );
+    assert.deepEqual(started, row.branches);
+    assert.equal(probe.exit, row.signalExit);
     const lines = eventLines(out);
-    // The first theme's summary is followed by the second theme, not by the cleanup.
-    const first = lines.indexOf("batch-summary 1/3 backlog/issue-3");
-    if (end !== "unreadable") {
-      assert.ok(first >= 0, lines.join("\n"));
-      assert.equal(lines[first + 1], "run-started 2/4 backlog/issue-4", lines.join("\n"));
-    }
-    if (end === "signal") {
-      assert.equal(signalExit, 143);
-      assert.ok(lines.includes("stopped 2/4 backlog/issue-4"), lines.join("\n"));
-    }
-    // Once, right after the last summary; nothing summarizes after it.
-    assert.equal(lines.filter((l) => l === "host-post-stop").length, 1, lines.join("\n"));
+    const all = lines.join("\n");
+    assert.ok(lines.includes(row.endEvent), all);
+    assert.equal(
+      lines[lines.indexOf(`batch-summary 1/3 ${THEME_3}`) + 1],
+      row.afterFirstSummary,
+      all,
+    );
+    assert.equal(lines.filter((l) => l.startsWith("batch-summary ")).length, row.summaries, all);
+    // Once, right after the last summary.
+    assert.equal(lines.filter((l) => l === "host-post-stop").length, 1, all);
     const cleanup = lines.indexOf("host-post-stop");
-    assert.match(lines[cleanup - 1] ?? "", /^batch-summary /, lines.join("\n"));
-    assert.ok(!lines.slice(cleanup).some((l) => l.startsWith("batch-summary ")), lines.join("\n"));
+    assert.match(String(lines[cleanup - 1]), /^batch-summary /, all);
+    assert.ok(!lines.slice(cleanup).some((l) => l.startsWith("batch-summary ")), all);
   });
 }
 
@@ -2447,113 +2520,116 @@ for (const end of ["complete", "signal", "unreadable"] as const) {
 // brought up is running before the supervisor's first line. One row per way
 // out that does not go through the runs: a signal during a --review-only
 // start, a stop before the first run, a --review-only start without a review.
-test("hostPostStop runs on every loop end before the runs, a signal during --review-only included", async () => {
-  type Row = {
-    name: string;
-    reviewOnly: boolean;
-    review: boolean;
-    signal?: string;
-    ghFails?: boolean;
-    code: number;
-    events: string[];
+type EarlyEndRow = {
+  name: string;
+  env: Record<string, string>;
+  review: boolean;
+  signal?: string;
+  deps?: Partial<SupervisorDeps>;
+  /** The exit code of the signal's own end. */
+  signalExit?: number;
+  events: string[];
+  /** After the signal's own end the test's runAgent returns and logs on; only what came first counts. */
+  keep?: number;
+};
+const REVIEW_ONLY = { SANDCASTLE_REVIEW_ONLY: "1" };
+const EARLY_END_ROWS: EarlyEndRow[] = [
+  {
+    name: "signal during the review of a --review-only start",
+    env: REVIEW_ONLY,
+    review: true,
+    signal: "SIGTERM",
+    signalExit: 143,
+    events: ["review-started", "stopped", "batch-summary"],
+    keep: 3,
+  },
+  {
+    name: "SIGINT during the review of a --review-only start",
+    env: REVIEW_ONLY,
+    review: true,
+    signal: "SIGINT",
+    signalExit: 130,
+    events: ["review-started", "stopped", "batch-summary"],
+    keep: 3,
+  },
+  {
+    name: "--review-only without a review block",
+    env: REVIEW_ONLY,
+    review: false,
+    events: [],
+  },
+  {
+    name: "no trusted issue author",
+    env: {},
+    review: false,
+    deps: {
+      ghOutput: () => {
+        throw new Error("gh: not logged in");
+      },
+    },
+    events: [],
+  },
+];
+
+function earlyEndConfig(row: EarlyEndRow, root: string, events: string) {
+  return row.review
+    ? reviewConfig(root, "run", events)
+    : normalizeConfig({
+        review: false,
+        project: "testproj",
+        keychain: { githubToken: "test.github" },
+        maxRuns: 1,
+        notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
+      });
+}
+
+function reviewAgent(
+  signal: string | undefined,
+  probe: { handler?: (signal: string) => Promise<void>; exit?: unknown },
+) {
+  return async (): Promise<AgentRunResult> => {
+    if (signal)
+      await probe.handler?.(signal).catch((e: unknown) => {
+        probe.exit = e;
+      });
+    return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
   };
-  const rows: Row[] = [
-    {
-      name: "signal during the review of a --review-only start",
-      reviewOnly: true,
-      review: true,
-      signal: "SIGTERM",
-      code: 143,
-      events: ["review-started", "stopped", "batch-summary"],
-    },
-    {
-      name: "SIGINT during the review of a --review-only start",
-      reviewOnly: true,
-      review: true,
-      signal: "SIGINT",
-      code: 130,
-      events: ["review-started", "stopped", "batch-summary"],
-    },
-    {
-      name: "--review-only without a review block",
-      reviewOnly: true,
-      review: false,
-      code: 1,
-      events: [],
-    },
-    {
-      name: "no trusted issue author",
-      reviewOnly: false,
-      review: false,
-      ghFails: true,
-      code: 1,
-      events: [],
-    },
-  ];
-  for (const row of rows) {
+}
+
+for (const row of EARLY_END_ROWS) {
+  test(`hostPostStop runs on a loop end before the runs: ${row.name}`, async () => {
     const root = makeRepoRoot();
     const events = join(root, "events.txt");
     const mark = join(root, "post-stop.txt");
-    const base = row.review
-      ? reviewConfig(root, "run", events)
-      : normalizeConfig({
-          review: false,
-          project: "testproj",
-          keychain: { githubToken: "test.github" },
-          maxRuns: 1,
-          notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
-        });
-    const config = { ...base, hostPostStop: [`echo down >> ${mark}`] };
-    let onStop: ((signal: string) => Promise<void>) | undefined;
-    let stopExit: unknown;
-    if (row.reviewOnly) process.env.SANDCASTLE_REVIEW_ONLY = "1";
+    const config = { ...earlyEndConfig(row, root, events), hostPostStop: [`echo down >> ${mark}`] };
+    const probe: { handler?: (signal: string) => Promise<void>; exit?: unknown } = {};
+    Object.assign(process.env, row.env);
     try {
       await assert.rejects(
         runSupervisor(config, root, {
           ...baseDeps,
-          ...(row.ghFails
-            ? {
-                ghOutput: () => {
-                  throw new Error("gh: not logged in");
-                },
-              }
-            : {}),
+          ...row.deps,
           onStopSignal: (handler) => {
-            onStop = handler;
+            probe.handler = handler;
           },
-          runAgent: async () => {
-            if (row.signal)
-              await onStop?.(row.signal).catch((e: unknown) => {
-                stopExit = e;
-              });
-            return {
-              stdout: "",
-              completionSignal: REVIEW_DONE_SIGNAL,
-              iterations: [{}],
-              commits: [],
-            };
-          },
+          runAgent: reviewAgent(row.signal, probe),
         }),
         (e: unknown) => e instanceof ExitError,
-        row.name,
       );
     } finally {
       delete process.env.SANDCASTLE_REVIEW_ONLY;
     }
-    if (row.signal)
-      assert.ok(stopExit instanceof ExitError && stopExit.code === row.code, row.name);
-    assert.equal(readFileSync(mark, "utf8"), "down\n", row.name);
+    assert.equal((probe.exit as ExitError | undefined)?.code, row.signalExit);
+    assert.equal(readFileSync(mark, "utf8"), "down\n");
     assert.deepEqual(
       eventLines(events)
         .filter((l) => l.includes("|"))
         .map((l) => l.split("|")[0])
-        // After the signal's own end the test's runAgent returns and logs on; only what came first counts.
-        .slice(0, row.signal ? row.events.length : undefined),
+        .slice(0, row.keep),
       row.events,
-      row.name,
     );
-  }
-});
+  });
+}
 
 test("the signal handler is in place before the supervisor's first setup step", async () => {
   const root = makeRepoRoot();
@@ -2594,13 +2670,14 @@ test("a signal during the loop's own end waits for its hostPostStop and sends no
   });
   let onStop: ((signal: string) => Promise<void>) | undefined;
   let signalled: Promise<unknown> | undefined;
-  // The signal arrives while the first hostPostStop command has run and the second is running.
-  const poll = setInterval(() => {
-    if (signalled || !existsSync(mark)) return;
-    signalled = (onStop?.("SIGHUP") ?? Promise.resolve()).then(
+  const sendSighup = (): Promise<unknown> =>
+    (onStop?.("SIGHUP") ?? Promise.resolve()).then(
       () => undefined,
       (e: unknown) => ({ exit: e, mark: readFileSync(mark, "utf8") }),
     );
+  // The signal arrives while the first hostPostStop command has run and the second is running.
+  const poll = setInterval(() => {
+    if (!signalled && existsSync(mark)) signalled = sendSighup();
   }, 10);
   try {
     await assert.rejects(
