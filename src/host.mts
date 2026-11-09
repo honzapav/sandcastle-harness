@@ -176,6 +176,14 @@ export interface CaptureOptions {
   /** Time between SIGTERM and SIGKILL of a timed-out process group. */
   killGraceMs?: number;
   tailBytes?: number;
+  /**
+   * What SIGINT or SIGTERM to this process does to the command. True (the
+   * launcher, default): the group is killed and this process dies of the
+   * same signal. False: the caller owns its signals and waits for the
+   * command, which runs on to its end or its timeout (the supervisor's loop
+   * end, whose hostPostStop must finish however the loop was stopped).
+   */
+  stopOnSignal?: boolean;
 }
 
 /** Bytes of a captured command's output kept for the failure message. */
@@ -207,12 +215,25 @@ export async function captureCommand(
   command: string,
   options: CaptureOptions = {},
 ): Promise<CapturedCommand> {
-  const { env, timeoutMs, killGraceMs = KILL_GRACE_MS, tailBytes = TAIL_BYTES } = options;
+  const {
+    env,
+    timeoutMs,
+    killGraceMs = KILL_GRACE_MS,
+    tailBytes = TAIL_BYTES,
+    stopOnSignal = true,
+  } = options;
   const dir = mkdtempSync(join(tmpdir(), "sandcastle-prestart-"));
   const file = join(dir, "output.log");
   const fd = openSync(file, "w+");
   try {
-    const { status, error, timedOut } = await runInGroup(command, fd, env, timeoutMs, killGraceMs);
+    const { status, error, timedOut } = await runInGroup(
+      command,
+      fd,
+      env,
+      timeoutMs,
+      killGraceMs,
+      stopOnSignal,
+    );
     const size = fstatSync(fd).size;
     const length = Math.min(size, tailBytes);
     const buffer = Buffer.alloc(length);
@@ -230,6 +251,7 @@ function runInGroup(
   env: NodeJS.ProcessEnv | undefined,
   timeoutMs: number | undefined,
   killGraceMs: number,
+  stopOnSignal: boolean,
 ): Promise<{ status: number | null; error?: Error; timedOut: boolean }> {
   return new Promise((resolveRun) => {
     const child = spawn("sh", ["-c", command], { stdio: ["ignore", fd, fd], env, detached: true });
@@ -263,8 +285,10 @@ function runInGroup(
       killGroup(child.pid, "SIGKILL");
       process.kill(process.pid, signal);
     }
-    process.once("SIGINT", onSignal);
-    process.once("SIGTERM", onSignal);
+    if (stopOnSignal) {
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+    }
     child.once("error", (error) => {
       exited = { status: null, error };
       settle();
@@ -364,6 +388,8 @@ export interface HostCommandOptions {
   /** Test seam; the launcher uses the defaults. */
   killGraceMs?: number;
   log?: (line: string) => void;
+  /** See CaptureOptions.stopOnSignal; the launcher's default is true. */
+  stopOnSignal?: boolean;
 }
 
 export type HostPreStartOptions = HostCommandOptions;
@@ -376,7 +402,7 @@ export type HostPreStartOptions = HostCommandOptions;
 export async function runHostCommands(
   phase: HostPhase,
   commands: string[],
-  { env, timeoutSeconds, killGraceMs, log = console.log }: HostCommandOptions,
+  { env, timeoutSeconds, killGraceMs, log = console.log, stopOnSignal }: HostCommandOptions,
 ): Promise<string | null> {
   for (const command of commands) {
     log(`${phase}: ${command}`);
@@ -384,6 +410,7 @@ export async function runHostCommands(
       env,
       timeoutMs: timeoutSeconds * 1000,
       killGraceMs,
+      stopOnSignal,
     });
     if (result.timedOut) return hostCommandTimeout(phase, command, timeoutSeconds, result.output);
     if (result.error)

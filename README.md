@@ -630,9 +630,13 @@ commands (the supervisor runs them itself when the loop ends on its own, after
 the last theme, not between themes; a claim file in `.sandcastle/logs/` makes
 sure one loop end runs them once, whichever side gets there first, so the
 `stop` terminal says `already run for this loop` when the supervisor was
-faster). A supervisor process that dies without reaching its end (a crash,
-`kill -9`) leaves the stack up, and `stop` with no session running does not
-touch it: stop the stack by hand. The worktree and the batch branch stay. The
+faster). Once the loop end runs `hostPostStop`, a further Ctrl-C, SIGTERM
+or SIGHUP waits for it (up to `hostPostStopTimeoutSeconds` per command)
+instead of cutting it short. A supervisor process that dies without reaching
+its end (a crash, `kill -9`, or a Ctrl-C or SIGTERM during an agent call, which
+the sandcastle library answers with an immediate exit; the SIGHUP of `stop`
+is not affected) leaves the stack up, and
+`stop` with no session running does not touch it: stop the stack by hand. The worktree and the batch branch stay. The
 next `start` chooses the theme again (see Themes): a theme with an open PR
 comes first, so an interrupted theme goes on on its branch. `start` and
 `status` name the newest open batch PR; the supervisor's choice is in

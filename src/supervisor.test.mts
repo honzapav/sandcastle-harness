@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import type { Backlog } from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
 import {
@@ -17,8 +20,10 @@ import { RUNS_LOG_PATH } from "./runlog.mts";
 import {
   type AgentRunResult,
   agentLogPath,
+  installStopSignals,
   runSupervisor,
   type SupervisorDeps,
+  surviveClosedOutput,
 } from "./supervisor.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
@@ -2738,6 +2743,155 @@ test("a signal during the loop's own end waits for its hostPostStop and sends no
     eventLines(events).filter((l) => l.startsWith("batch-summary") || l.startsWith("stopped")),
     ["batch-summary 1/1"],
   );
+});
+
+// The supervisor's stop signals in a process of their own: the loop end
+// writes five log lines and marks the end. "installed" is the supervisor's
+// installStopSignals; "once" the former wiring (process.once, no guard), the
+// reason for it. The reader of the output can be closed first, as `tee`
+// is by the same Ctrl-C or SIGHUP.
+const STOP_SIGNALS_SCRIPT = `
+import { installStopSignals } from ${JSON.stringify(pathToFileURL(resolve("src/supervisor.mts")).href)};
+import { writeFileSync } from "node:fs";
+let ending;
+const handler = async () => {
+  ending ??= (async () => {
+    for (let i = 0; i < 5; i++) {
+      console.log("line", i);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    writeFileSync(process.argv[3], "end reached");
+  })();
+  await ending;
+  process.exit(0);
+};
+if (process.argv[2] === "installed") installStopSignals(handler);
+else for (const s of ["SIGHUP", "SIGINT", "SIGTERM"]) process.once(s, handler);
+console.log("ready");
+setInterval(() => {}, 1000);
+`;
+
+type StopRow = {
+  wiring: "installed" | "once";
+  signals: NodeJS.Signals[];
+  closeReader: boolean;
+  endReached: boolean;
+};
+
+function stopWithSignals(row: StopRow): Promise<boolean> {
+  const dir = mkdtempSync(join(tmpdir(), "sandcastle-stop-signals-"));
+  const script = join(dir, "loop.mts");
+  const mark = join(dir, "end");
+  writeFileSync(script, STOP_SIGNALS_SCRIPT);
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [script, row.wiring, mark], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const guard = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    child.stdout.once("data", () => {
+      if (row.closeReader) child.stdout.destroy();
+      // The second signal lands while the end is still writing.
+      for (const [i, signal] of row.signals.entries())
+        setTimeout(() => child.kill(signal), 150 * i);
+    });
+    child.once("exit", () => {
+      clearTimeout(guard);
+      resolveRun(existsSync(mark));
+    });
+  });
+}
+
+// A real SIGTERM to this process during the loop end's hostPostStop: the
+// test's listener stands in for the supervisor's, which owns the signal and
+// waits. The command must run on; with the launcher's signal policy it would
+// be killed with its group.
+test("a real SIGTERM during the loop end's hostPostStop lets the command finish", async () => {
+  const root = makeRepoRoot();
+  const mark = join(root, "post-stop.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    hostPostStop: [`echo up >> ${mark}`, `sleep 1; echo down >> ${mark}`],
+  });
+  // Other tests' supervisors left their real listeners in this process;
+  // only the stand-in may hear this signal.
+  const others = process.listeners("SIGTERM");
+  process.removeAllListeners("SIGTERM");
+  const owner = (): void => {};
+  process.on("SIGTERM", owner);
+  let sent = false;
+  const poll = setInterval(() => {
+    if (sent || !existsSync(mark)) return;
+    sent = true;
+    process.kill(process.pid, "SIGTERM");
+  }, 10);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: () => {},
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    clearInterval(poll);
+    process.off("SIGTERM", owner);
+    for (const listener of others) process.on("SIGTERM", listener);
+  }
+  assert.ok(sent, "the signal went out during hostPostStop");
+  assert.equal(readFileSync(mark, "utf8"), "up\ndown\n");
+});
+
+test("installStopSignals listens to SIGHUP, SIGINT and SIGTERM", () => {
+  const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+  const before = signals.map((signal) => process.listeners(signal));
+  installStopSignals(async () => {});
+  const added = signals.map((signal, i) =>
+    process.listeners(signal).filter((listener) => !before[i].includes(listener)),
+  );
+  for (const [i, signal] of signals.entries())
+    for (const listener of added[i]) process.off(signal, listener);
+  assert.deepEqual(
+    added.map((listeners) => listeners.length),
+    [1, 1, 1],
+  );
+});
+
+test("the loop end outlives a closed output and a repeated signal", async () => {
+  const rows: StopRow[] = [
+    { wiring: "installed", signals: ["SIGHUP"], closeReader: true, endReached: true },
+    { wiring: "installed", signals: ["SIGINT", "SIGINT"], closeReader: true, endReached: true },
+    { wiring: "installed", signals: ["SIGTERM", "SIGTERM"], closeReader: false, endReached: true },
+    { wiring: "installed", signals: ["SIGHUP", "SIGHUP"], closeReader: false, endReached: true },
+    // The former wiring: Node's own behaviour, the reasons for the change.
+    { wiring: "once", signals: ["SIGHUP"], closeReader: true, endReached: false },
+    { wiring: "once", signals: ["SIGINT", "SIGINT"], closeReader: false, endReached: false },
+  ];
+  for (const row of rows)
+    assert.equal(
+      await stopWithSignals(row),
+      row.endReached,
+      `${row.wiring} ${row.signals.join("+")}${row.closeReader ? " reader closed" : ""}`,
+    );
+});
+
+test("a closed output is survived; any other write error still ends the loop", () => {
+  const rows: { code: string; survives: boolean }[] = [
+    { code: "EPIPE", survives: true },
+    { code: "ERR_STREAM_DESTROYED", survives: true },
+    { code: "ENOSPC", survives: false },
+  ];
+  for (const row of rows) {
+    const stream = new PassThrough();
+    surviveClosedOutput(stream);
+    const raise = () =>
+      stream.emit("error", Object.assign(new Error(row.code), { code: row.code }));
+    if (row.survives) assert.doesNotThrow(raise, row.code);
+    else assert.throws(raise, { code: row.code });
+  }
 });
 
 test("docker mode starts the egress proxy before every agent run and logs what it refused", async () => {

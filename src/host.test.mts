@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   captureCommand,
   claimHostPostStop,
@@ -166,6 +175,86 @@ test("a timed-out command is killed together with everything it started", async 
   assert.ok(pid > 0);
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(alive(pid), false);
+});
+
+// "finish" owns its signals like the supervisor at its loop end: on the
+// signal it waits for the running command and prints what it returned.
+// "launcher" is `start`: no handlers, the command's take the signal.
+const SIGNAL_OWNER_SCRIPT = `
+import { captureCommand } from ${JSON.stringify(pathToFileURL(resolve("src/host.mts")).href)};
+const stopOnSignal = process.argv[2] === "launcher" ? undefined : false;
+const running = captureCommand("sleep 2; echo FINISHED", { timeoutMs: 10000, stopOnSignal });
+const waitForIt = async () => {
+  const result = await running;
+  console.log("awaited", result.status, result.output.trim());
+  process.exit(0);
+};
+// The launcher has no handlers of its own; the command's decide.
+if (stopOnSignal === false) {
+  process.once("SIGINT", waitForIt);
+  process.once("SIGTERM", waitForIt);
+} else running.then(waitForIt);
+console.log("ready");
+`;
+
+function signalDuringCommand(
+  mode: "finish" | "launcher",
+  signal: NodeJS.Signals,
+): Promise<{ code: number | null; signal: string | null; stdout: string }> {
+  const dir = mkdtempSync(join(tmpdir(), "sandcastle-signal-owner-"));
+  const script = join(dir, "owner.mts");
+  writeFileSync(script, SIGNAL_OWNER_SCRIPT);
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [script, mode], { stdio: ["ignore", "pipe", "inherit"] });
+    let stdout = "";
+    const guard = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    // The command is running a moment after the owner says so, and runs
+    // two seconds: the signal lands well inside it.
+    child.stdout.once("data", () => setTimeout(() => child.kill(signal), 150));
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.once("exit", (code, exitSignal) => {
+      clearTimeout(guard);
+      resolveRun({ code, signal: exitSignal, stdout });
+    });
+  });
+}
+
+test("a signal during a command the caller waits for lets it finish; the launcher's kills it", async () => {
+  const rows: {
+    mode: "finish" | "launcher";
+    signal: NodeJS.Signals;
+    expected: { code: number | null; signal: string | null; stdout: string };
+  }[] = [
+    {
+      mode: "finish",
+      signal: "SIGTERM",
+      expected: { code: 0, signal: null, stdout: "ready\nawaited 0 FINISHED\n" },
+    },
+    {
+      mode: "finish",
+      signal: "SIGINT",
+      expected: { code: 0, signal: null, stdout: "ready\nawaited 0 FINISHED\n" },
+    },
+    // The launcher's default: group killed, the process dies of the signal.
+    {
+      mode: "launcher",
+      signal: "SIGTERM",
+      expected: { code: null, signal: "SIGTERM", stdout: "ready\n" },
+    },
+    {
+      mode: "launcher",
+      signal: "SIGINT",
+      expected: { code: null, signal: "SIGINT", stdout: "ready\n" },
+    },
+  ];
+  for (const row of rows)
+    assert.deepEqual(
+      await signalDuringCommand(row.mode, row.signal),
+      row.expected,
+      `${row.mode} ${row.signal}`,
+    );
 });
 
 test("a timed-out hostPreStart command names the timeout and the tail of its output", () => {

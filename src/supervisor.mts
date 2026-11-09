@@ -130,6 +130,42 @@ function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${message}`);
 }
 
+/**
+ * The loop writes to a pipe into `tee` (loopCommand in cli.mts), and the
+ * signal that stops the loop (Ctrl-C in the pane, the SIGHUP of `stop`)
+ * reaches `tee` too. Without this, the next log line after `tee` is gone
+ * ends the supervisor on an unhandled EPIPE in the middle of its loop end,
+ * hostPostStop included. Lines written after that are lost; the loop goes on.
+ */
+export function surviveClosedOutput(stream: NodeJS.WritableStream): void {
+  stream.on("error", (e: NodeJS.ErrnoException) => {
+    if (e.code === "EPIPE" || e.code === "ERR_STREAM_DESTROYED") return;
+    throw e;
+  });
+}
+
+/**
+ * The supervisor's own stop signals. Every delivery reaches the handler, not
+ * only the first: a second Ctrl-C (or a runner's second SIGTERM) during the
+ * loop end would otherwise get the default action and kill the supervisor in
+ * the middle of hostPostStop; the handler waits for the end already under way
+ * instead. hostPostStopTimeoutSeconds bounds that wait. The closed-output
+ * guard comes with the first signal, the one that takes `tee` down; before
+ * it a dead `tee` still ends the loop visibly.
+ */
+export function installStopSignals(handler: (signal: string) => Promise<void>): void {
+  let guarded = false;
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const)
+    process.on(signal, () => {
+      if (!guarded) {
+        guarded = true;
+        surviveClosedOutput(process.stdout);
+        surviveClosedOutput(process.stderr);
+      }
+      void handler(signal);
+    });
+}
+
 function git(args: string[], cwd?: string): string {
   return execFileSync("git", args, { encoding: "utf8", cwd }).trim();
 }
@@ -407,12 +443,7 @@ export async function runSupervisor(
   // and lastRunId the handler reads are set, except the end of a start with
   // no trusted author, which starts the loop end first: the handler then
   // waits for that end and reads neither.
-  const onStopSignal =
-    deps.onStopSignal ??
-    ((handler: (signal: string) => Promise<void>) => {
-      for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const)
-        process.once(signal, () => void handler(signal));
-    });
+  const onStopSignal = deps.onStopSignal ?? installStopSignals;
   onStopSignal((signal) => stopBySignal(signal));
   // Docker mode: the agent works in a clone of its own (agentrepo.mts), never
   // in the host repo's .git. Its git dir is writable from the container, so
@@ -1463,6 +1494,9 @@ export async function runSupervisor(
         timeoutSeconds: config.hostPostStopTimeoutSeconds,
         log,
         notify: notifyEnd,
+        // A SIGINT or SIGTERM during the cleanup is stopBySignal's: it waits
+        // for this end, so the command must not die with the signal.
+        stopOnSignal: false,
       });
     } catch (e) {
       const message = `hostPostStop could not run: ${(e as Error).message}`;
