@@ -24,13 +24,17 @@ import {
   DOCKERFILE_PATH,
   dockerBuildArgs,
   dockerBuildEnv,
+  HOST_POST_STOP_CLAIM_PATH,
   hostCommandEnv,
+  hostPostStopBudgetMs,
+  hostPostStopState,
   imageBuildReason,
   parseClaudeCodeVersion,
   parseImageCreated,
   resetHostPostStopClaim,
   runHostPostStop,
   runHostPreStartCommands,
+  waitForHostPostStop,
 } from "./host.mts";
 import {
   compareVersions,
@@ -484,6 +488,23 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
   if (sessionAlive(config)) {
     throw new StartError(`Session ${socket(config)} is already running: sandcastle-loop watch`);
   }
+  // The last loop's hostPostStop may still be taking its stack down (the
+  // supervisor outlives its killed session until the cleanup ends): a stack
+  // started now would go down with it.
+  if (hostPostStopState() === "running") {
+    console.log("Waiting for the last loop's hostPostStop to finish...");
+    const state = await waitForHostPostStop({
+      timeoutMs: hostPostStopBudgetMs(
+        config.hostPostStop.length,
+        config.hostPostStopTimeoutSeconds,
+      ),
+    });
+    if (state === "running") {
+      throw new StartError(
+        `The last loop's hostPostStop is still running (${HOST_POST_STOP_CLAIM_PATH}); start again once it ends.`,
+      );
+    }
+  }
   // A new loop's claim is free before its stack comes up: a `stop` that
   // kills the session before the supervisor reaches its own reset (still
   // importing, no signal listener yet) must not find the last loop's claim.
@@ -525,7 +546,8 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
 
 // The supervisor gets a SIGHUP from the kill and runs hostPostStop itself
 // when it lives long enough; the claim (host.mts) keeps the two from both
-// running it, so this side runs the commands whenever the supervisor did not.
+// running it, so this side runs the commands whenever the supervisor did not
+// and otherwise waits until the supervisor's run is over.
 async function stop(config: HarnessConfig): Promise<void> {
   if (!sessionAlive(config)) {
     console.log(`No session ${socket(config)} running.`);

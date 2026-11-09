@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
@@ -21,6 +21,7 @@ import {
   HOST_POST_STOP_CLAIM_PATH,
   hostCommandFailure,
   hostCommandTimeout,
+  hostPostStopState,
   hostPreStartFailure,
   hostPreStartTimeout,
   imageBuildReason,
@@ -31,6 +32,7 @@ import {
   runHostPostStop,
   runHostPreStartCommands,
   tailLines,
+  waitForHostPostStop,
 } from "./host.mts";
 
 test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
@@ -462,7 +464,10 @@ test("hostPostStop runs once per loop end, logs its commands and notifies a fail
   const second = await runHostPostStop([`echo two >> ${mark}`], options);
   assert.deepEqual(second, { ran: false, failure: null });
   assert.equal(readFileSync(mark, "utf8"), "one\n");
-  assert.equal(seen.at(-1), "hostPostStop: already run for this loop, skipping.");
+  assert.equal(
+    seen.at(-1),
+    "hostPostStop: already started for this loop, waiting for it to finish.",
+  );
   assert.equal(notified.length, 1);
 
   // A success notifies nothing.
@@ -474,4 +479,49 @@ test("hostPostStop runs once per loop end, logs its commands and notifies a fail
   });
   assert.equal(readFileSync(mark, "utf8"), "one\ntwo\n");
   assert.deepEqual(notified, []);
+});
+
+test("a second hostPostStop caller returns only after the first caller's cleanup is over", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-wait-"));
+  const mark = join(root, "ran");
+  const options = { repoRoot: root, timeoutSeconds: 5, log: () => {}, pollMs: 20 };
+  // The supervisor's cleanup, still taking the stack down...
+  const first = runHostPostStop([`sleep 0.5; echo down >> ${mark}`], options);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(hostPostStopState(root), "running");
+  // ...and `stop`, which must not return before it ends (or a `start` after
+  // it would bring up a stack the cleanup then takes down).
+  const second = await runHostPostStop([`echo again >> ${mark}`], options);
+  assert.deepEqual(second, { ran: false, failure: null });
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+  assert.equal(hostPostStopState(root), "done");
+  assert.deepEqual(await first, { ran: true, failure: null });
+});
+
+test("a hostPostStop whose owner died is run again by the next caller", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-dead-"));
+  const mark = join(root, "ran");
+  const claim = join(root, HOST_POST_STOP_CLAIM_PATH);
+  mkdirSync(dirname(claim), { recursive: true });
+  // A pid no process has: the owner is gone and its cleanup never finished.
+  writeFileSync(claim, "running 2147483646\n");
+  assert.equal(hostPostStopState(root), "abandoned");
+  const result = await runHostPostStop([`echo down >> ${mark}`], {
+    repoRoot: root,
+    timeoutSeconds: 5,
+    log: () => {},
+    pollMs: 20,
+  });
+  assert.deepEqual(result, { ran: true, failure: null });
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+  assert.equal(hostPostStopState(root), "done");
+});
+
+test("waiting for hostPostStop gives up at its time limit and reports it still running", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-limit-"));
+  assert.equal(hostPostStopState(root), "none");
+  assert.equal(await waitForHostPostStop({ repoRoot: root, timeoutMs: 50 }), "none");
+  // This process owns the claim, so it stays running for the whole wait.
+  assert.equal(claimHostPostStop(root), true);
+  assert.equal(await waitForHostPostStop({ repoRoot: root, timeoutMs: 60, pollMs: 20 }), "running");
 });

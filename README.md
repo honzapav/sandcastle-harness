@@ -628,9 +628,11 @@ start (UTC) is in the name because run numbers restart at every `start`, so a
 restart on the same branch writes new files instead of appending to the old ones. `stop` kills the session and then runs the `hostPostStop`
 commands (the supervisor runs them itself when the loop ends on its own, after
 the last theme, not between themes; a claim file in `.sandcastle/logs/` makes
-sure one loop end runs them once, whichever side gets there first, so the
-`stop` terminal says `already run for this loop` when the supervisor was
-faster). Once the loop end runs `hostPostStop`, a further Ctrl-C, SIGTERM
+sure one loop end runs them once, whichever side gets there first; when the
+supervisor was faster, `stop` says `already started for this loop` and returns
+only after that run is over, and a `start` during it waits for it too, so a new
+stack never comes up under a cleanup that is still taking the old one down. A
+run whose process died midway is run again by the next caller). Once the loop end runs `hostPostStop`, a further Ctrl-C, SIGTERM
 or SIGHUP waits for it (up to `hostPostStopTimeoutSeconds` per command)
 instead of cutting it short. A supervisor process that dies without reaching
 its end (a crash, `kill -9`, or a Ctrl-C or SIGTERM during an agent call, which

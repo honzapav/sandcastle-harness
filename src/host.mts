@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   rmSync,
   symlinkSync,
@@ -437,8 +438,10 @@ export function hostCommandEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
  * Claim of the one hostPostStop run a loop gets. Two parties can reach the
  * end of a loop at the same time: the supervisor (its own end, or the signal
  * `stop` sends) and the `stop` command after it killed the session. The
- * first to create the file runs the commands; the supervisor forgets the
- * previous loop's claim when it starts.
+ * first to create the file runs the commands; the file holds `running <pid>`
+ * while they run and `done` after. Whoever finds it running waits for it, so
+ * neither `stop` nor the next `start` returns while a cleanup is still taking
+ * the stack down. `start` and the supervisor forget a finished claim.
  */
 export const HOST_POST_STOP_CLAIM_PATH = ".sandcastle/logs/host-post-stop.claim";
 
@@ -446,13 +449,18 @@ export function resetHostPostStopClaim(repoRoot: string = process.cwd()): void {
   rmSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), { force: true });
 }
 
-/** True for the first caller since the claim was reset. */
+/** True for the first caller since the claim was reset; it then owns the run. */
 export function claimHostPostStop(repoRoot: string = process.cwd()): boolean {
   const file = join(repoRoot, HOST_POST_STOP_CLAIM_PATH);
   mkdirSync(dirname(file), { recursive: true });
   try {
     // O_EXCL: the create and the check are one step, so two parties cannot both win.
-    closeSync(openSync(file, "wx"));
+    const fd = openSync(file, "wx");
+    try {
+      writeFileSync(fd, `running ${process.pid}\n`);
+    } finally {
+      closeSync(fd);
+    }
     return true;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
@@ -460,14 +468,78 @@ export function claimHostPostStop(repoRoot: string = process.cwd()): boolean {
   }
 }
 
+function markHostPostStopDone(repoRoot: string): void {
+  writeFileSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), "done\n");
+}
+
+/**
+ * Where the claim stands: `none` (no claim), `done`, `running` (its owner is
+ * alive) or `abandoned` (its owner died before it finished, or the claim was
+ * caught between its create and its write).
+ */
+export type HostPostStopState = "none" | "running" | "done" | "abandoned";
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: the process exists, it is just not ours to signal.
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export function hostPostStopState(repoRoot: string = process.cwd()): HostPostStopState {
+  let content: string;
+  try {
+    content = readFileSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), "utf8").trim();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return "none";
+    throw e;
+  }
+  if (content === "done") return "done";
+  const pid = Number(/^running (\d+)$/.exec(content)?.[1]);
+  // An empty file is a claim between its create and its write: running.
+  if (content === "") return "running";
+  return pid > 0 && processAlive(pid) ? "running" : "abandoned";
+}
+
+export interface WaitForHostPostStopOptions {
+  repoRoot?: string;
+  timeoutMs: number;
+  pollMs?: number;
+}
+
+/** Waits while a hostPostStop run is under way; returns the state it ended in. */
+export async function waitForHostPostStop({
+  repoRoot = process.cwd(),
+  timeoutMs,
+  pollMs = 500,
+}: WaitForHostPostStopOptions): Promise<HostPostStopState> {
+  const deadline = Date.now() + timeoutMs;
+  let state = hostPostStopState(repoRoot);
+  while (state === "running" && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    state = hostPostStopState(repoRoot);
+  }
+  return state;
+}
+
+/** Longest a whole hostPostStop run may take: every command at its limit, plus slack. */
+export function hostPostStopBudgetMs(commandCount: number, timeoutSeconds: number): number {
+  return commandCount * (timeoutSeconds * 1000 + KILL_GRACE_MS) + 10_000;
+}
+
 export interface HostPostStopOptions extends HostCommandOptions {
   repoRoot?: string;
   /** Gets the failure message; the loop's result does not depend on it. */
   notify?: (event: "host-post-stop-failed", message: string) => Promise<void>;
+  /** How often a caller that finds the run under way checks whether it ended. */
+  pollMs?: number;
 }
 
 export interface HostPostStopResult {
-  /** False when there was nothing to run or another party ran it already. */
+  /** False when there was nothing to run or another party ran it (this caller waited for it). */
   ran: boolean;
   failure: string | null;
 }
@@ -479,15 +551,37 @@ export interface HostPostStopResult {
  */
 export async function runHostPostStop(
   commands: string[],
-  { repoRoot, notify, ...options }: HostPostStopOptions,
+  { repoRoot, notify, pollMs, ...options }: HostPostStopOptions,
 ): Promise<HostPostStopResult> {
   const log = options.log ?? console.log;
   if (commands.length === 0) return { ran: false, failure: null };
-  if (!claimHostPostStop(repoRoot)) {
-    log("hostPostStop: already run for this loop, skipping.");
-    return { ran: false, failure: null };
+  const root = repoRoot ?? process.cwd();
+  if (!claimHostPostStop(root)) {
+    log("hostPostStop: already started for this loop, waiting for it to finish.");
+    const state = await waitForHostPostStop({
+      repoRoot: root,
+      timeoutMs: hostPostStopBudgetMs(commands.length, options.timeoutSeconds),
+      pollMs: pollMs,
+    });
+    if (state === "running") {
+      const failure =
+        "hostPostStop of this loop is still running after its time limit; not waiting longer.";
+      log(failure);
+      await notify?.("host-post-stop-failed", failure);
+      return { ran: false, failure };
+    }
+    if (state !== "abandoned") return { ran: false, failure: null };
+    // Its owner died mid-cleanup: finish the job in its place.
+    log("hostPostStop: the previous run was cut off, running it again.");
+    resetHostPostStopClaim(root);
+    if (!claimHostPostStop(root)) return { ran: false, failure: null };
   }
-  const failure = await runHostCommands("hostPostStop", commands, { ...options, log });
+  let failure: string | null;
+  try {
+    failure = await runHostCommands("hostPostStop", commands, { ...options, log });
+  } finally {
+    markHostPostStopDone(root);
+  }
   if (failure) {
     log(failure);
     await notify?.("host-post-stop-failed", failure);
