@@ -2409,6 +2409,8 @@ const THEME_END_ROWS: ThemeEndRow[] = [
     signalOn: THEME_4,
     readable: true,
     result: issueDoneResult,
+    // Production exits 143 in the handler (signalExit); the test's exit
+    // throws there, so the loop's own code reaches haltIfEnding's exit.
     code: 1,
     signalExit: 143,
     branches: [THEME_3, THEME_4],
@@ -2468,6 +2470,40 @@ function twoThemeAgent(row: ThemeEndRow, started: string[], open: Set<number>, p
   };
 }
 
+// A signal ends the loop while the agent call it interrupted runs on: the
+// call returns into a loop whose end is under way, and no further agent call
+// (next iteration, next run) starts on the stack hostPostStop takes down.
+const AFTER_SIGNAL_ROWS = [
+  { name: "the run ends without COMPLETE", result: incompleteResult },
+  { name: "the issue is done with iterations left", result: issueDoneResult },
+];
+for (const row of AFTER_SIGNAL_ROWS) {
+  test(`no agent call starts after a signal: ${row.name}`, async () => {
+    const root = makeRepoRoot();
+    const { config, events } = makeConfig(root, 3);
+    const probe: SignalProbe = {};
+    let calls = 0;
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: (handler) => {
+          probe.handler = handler;
+        },
+        runAgent: async () => {
+          calls++;
+          await sendSigterm(probe);
+          return row.result();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    );
+    assert.equal(calls, 1);
+    assert.equal(probe.exit, 143);
+    const lines = eventLines(events);
+    assert.equal(lines.filter((l) => l.startsWith("batch-summary ")).length, 1, lines.join("\n"));
+  });
+}
+
 for (const row of THEME_END_ROWS) {
   test(`hostPostStop waits for the loop end, not a theme end: ${row.name}`, async () => {
     const root = makeRepoRoot();
@@ -2502,11 +2538,9 @@ for (const row of THEME_END_ROWS) {
     const lines = eventLines(out);
     const all = lines.join("\n");
     assert.ok(lines.includes(row.endEvent), all);
-    assert.equal(
-      lines[lines.indexOf(`batch-summary 1/3 ${THEME_3}`) + 1],
-      row.afterFirstSummary,
-      all,
-    );
+    const first = lines.indexOf(`batch-summary 1/3 ${THEME_3}`);
+    assert.ok(first >= 0, all);
+    assert.equal(lines[first + 1], row.afterFirstSummary, all);
     assert.equal(lines.filter((l) => l.startsWith("batch-summary ")).length, row.summaries, all);
     // Once, right after the last summary.
     assert.equal(lines.filter((l) => l === "host-post-stop").length, 1, all);
@@ -2619,6 +2653,7 @@ for (const row of EARLY_END_ROWS) {
     } finally {
       delete process.env.SANDCASTLE_REVIEW_ONLY;
     }
+    assert.ok(row.signal === undefined || probe.exit instanceof ExitError, row.name);
     assert.equal((probe.exit as ExitError | undefined)?.code, row.signalExit);
     assert.equal(readFileSync(mark, "utf8"), "down\n");
     assert.deepEqual(

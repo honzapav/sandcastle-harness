@@ -1098,6 +1098,7 @@ export async function runSupervisor(
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
   ): Promise<void> {
     if (!config.review || !reviewPromptFile) return;
+    await haltIfEnding();
     await reviewPhase(runNumber, notify, config.review);
     reviewBaseline = listOpenPullRequests(ghOutput) ?? reviewBaseline;
   }
@@ -1491,10 +1492,16 @@ export async function runSupervisor(
       await ending;
       exit(code);
     }
-    const message = `Stopped by ${signal}.`;
-    log(message);
-    await notifier.send("stopped", message, lastRunId);
-    await finishLoop(`stopped by ${signal}`, lastRunId);
+    // The end starts now, before the first await, so the loop's own code
+    // sees it (haltIfEnding) while the stopped event is still going out.
+    const runId = lastRunId;
+    ending = (async () => {
+      const message = `Stopped by ${signal}.`;
+      log(message);
+      await notifier.send("stopped", message, runId);
+      await endLoop(`stopped by ${signal}`, runId, false);
+    })();
+    await ending;
     exit(code);
   }
 
@@ -1789,6 +1796,8 @@ export async function runSupervisor(
         // The account is checked before every call: a window at
         // switchAccountAt moves the run to the next account mid-run.
         const account = await ensureAccount(notify);
+        // From here to the agent call nothing awaits: a signal so far stops it.
+        await haltIfEnding();
         const guard = new LimitGuard(account, now);
         callGuard = guard;
         const limitWatch = guard.watch(controller, (reason) =>
@@ -1963,8 +1972,11 @@ export async function runSupervisor(
         exit(0);
       }
       // A theme end is no loop end: its summary goes out, the stack stays up
-      // for the next theme and hostPostStop waits for the real end.
+      // for the next theme and hostPostStop waits for the real end. A signal
+      // during the awaits before stops here, the next theme not entered.
+      await haltIfEnding();
       await sendBatchSummary("complete, theme done", runId, true);
+      await haltIfEnding();
       enterTheme(next);
       otherFailures = 0;
       lastRun = runNumber + config.maxRuns;
