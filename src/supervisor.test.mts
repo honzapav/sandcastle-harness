@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { Backlog } from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
 import {
   COMPLETE_SIGNAL,
@@ -90,7 +91,12 @@ const baseDeps = {
   },
   sleep: async () => {},
   openPullRequestHeads: () => [] as string[],
-  ghOutput: (args: string[]) => (args[0] === "api" ? "sandcastle-bot" : "honzapav"),
+  ghOutput: (args: string[]) =>
+    args[0] === "api"
+      ? "sandcastle-bot"
+      : args.includes("body,labels,headRefName")
+        ? '{"body":"","labels":[]}'
+        : "honzapav",
   // Docker mode clones the repo; agentrepo.test.mts covers the clone itself.
   prepareAgentRepo: (root: string) => root,
   // Docker mode fences the container behind a proxy; egress.test.mts covers it.
@@ -293,38 +299,407 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
   assert.deepEqual(sleeps, [], "the 30-minute fallback wait would end past the 1-hour deadline");
 });
 
-test("resumes the batch branch whose PR is still open", async () => {
-  const root = makeRepoRoot();
-  const out = join(root, "branch.txt");
+// The file-level pin (see the top) skips the theme choice; these tests are about it.
+async function unpinned<T>(body: () => Promise<T>): Promise<T> {
+  const pinned = process.env.SANDCASTLE_BRANCH;
+  delete process.env.SANDCASTLE_BRANCH;
+  try {
+    return await body();
+  } finally {
+    process.env.SANDCASTLE_BRANCH = pinned;
+  }
+}
+
+function themeConfig(root: string, maxRuns = 3) {
+  const out = join(root, "events.txt");
   const config = normalizeConfig({
     review: false,
     project: "testproj",
     keychain: { githubToken: "test.github" },
-    maxRuns: 1,
-    notify: `[ "$SANDCASTLE_EVENT" = run-started ] && printf '%s\\n' "$SANDCASTLE_BRANCH" >> ${out}; true`,
+    maxRuns,
+    notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_BRANCH" >> ${out}`,
   });
-  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
-  // The file-level pin (see the top) would skip the lookup; this test is
-  // about the lookup, and the resumed branch is one no worktree holds.
-  const pinned = process.env.SANDCASTLE_BRANCH;
-  delete process.env.SANDCASTLE_BRANCH;
+  return { config, out };
+}
+
+const DRAFT_VIEW = JSON.stringify({
+  isDraft: true,
+  body: "Closes #1",
+  labels: [{ name: "agent" }],
+});
+
+/** gh with the given open PRs, each a draft of the loop; everything else answers like baseDeps. */
+const ghWithPrs =
+  (prs: unknown[], calls: string[][] = []) =>
+  (args: string[]): string => {
+    calls.push(args);
+    const answers: Record<string, string> = {
+      "pr list": JSON.stringify(prs),
+      "pr view": DRAFT_VIEW,
+    };
+    return answers[args.slice(0, 2).join(" ")] ?? baseDeps.ghOutput(args);
+  };
+
+test("one theme after the other: own branch, own scope, own prompt, own summary", async () => {
+  const root = makeRepoRoot();
+  const { config, out } = themeConfig(root);
+  // #3 and #5 are one theme, #4 stands alone. Closing an issue takes it off the backlog.
+  const open = new Set([3, 4, 5]);
+  const tracking = [{ number: 20, body: "#3 then #5" }];
+  const seen: { branch: string; scope: string; prompt: string }[] = [];
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [...open].map((number) => ({ number })), tracking }),
+        runAgent: async (options) => {
+          const strategy = options.branchStrategy as { branch: string };
+          seen.push({
+            branch: strategy.branch,
+            scope: String(options.promptArgs?.SCOPE),
+            prompt: readFileSync(String(options.promptFile), "utf8"),
+          });
+          const issue = strategy.branch.endsWith("issue-4") ? 4 : open.has(3) ? 3 : 5;
+          open.delete(issue);
+          return issueDoneResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.deepEqual(
+    seen.map((s) => s.branch),
+    ["backlog/tracking-20", "backlog/tracking-20", "backlog/issue-4"],
+  );
+  assert.match(seen[0].scope, /#3, #5\. It is defined by tracking issue #20/);
+  assert.match(seen[2].scope, /carry one theme: #4\./);
+  assert.match(seen[0].prompt, /any\(\[3,5\]\[\]; \. == \$n\)/);
+  assert.match(seen[2].prompt, /any\(\[4\]\[\]; \. == \$n\)/);
+  const lines = eventLines(out);
+  assert.ok(lines.includes("batch-summary 1/3 backlog/tracking-20"), lines.join("\n"));
+  assert.ok(lines.includes("run-started 2/4 backlog/issue-4"), lines.join("\n"));
+  assert.equal(lines.at(-1), "batch-summary 2/4 backlog/issue-4");
+  const records = runRecords(root);
+  assert.deepEqual(
+    records.filter((r) => r.type === "loop-start").map((r) => r.branch),
+    ["backlog/tracking-20", "backlog/issue-4"],
+  );
+  assert.deepEqual(
+    records.filter((r) => r.type === "loop-end").map((r) => r.outcome),
+    ["complete, theme done", "complete, backlog empty"],
+  );
+  assert.deepEqual(
+    records.filter((r) => r.type === "session").map((r) => r.branch),
+    ["backlog/tracking-20", "backlog/tracking-20", "backlog/issue-4"],
+  );
+});
+
+test("a theme the agent leaves with blocked issues is not taken again in this start", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root);
+  const branches: string[] = [];
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [{ number: 3 }, { number: 4 }], tracking: [] }),
+        runAgent: async (options) => {
+          branches.push((options.branchStrategy as { branch: string }).branch);
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.deepEqual(branches, ["backlog/issue-3", "backlog/issue-4"]);
+});
+
+// After a theme, gh failing on the issues or on the PRs is no empty backlog:
+// themes may be left, so the start stops (exit 1) instead of reporting done.
+for (const failing of ["issues", "prs"] as const) {
+  test(`after a theme, unreadable ${failing} stop the start instead of an empty backlog`, async () => {
+    const root = makeRepoRoot();
+    const { config, out } = themeConfig(root);
+    const branches: string[] = [];
+    const prs = ghWithPrs([]);
+    await unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ghOutput: (args) => {
+            if (
+              failing === "prs" &&
+              branches.length > 0 &&
+              args.slice(0, 2).join(" ") === "pr list"
+            )
+              throw new Error("gh: offline");
+            return prs(args);
+          },
+          backlog: () =>
+            failing === "issues" && branches.length > 0
+              ? undefined
+              : { ready: [{ number: 3 }, { number: 4 }], tracking: [] },
+          runAgent: async (options) => {
+            branches.push((options.branchStrategy as { branch: string }).branch);
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 1,
+      ),
+    );
+    assert.deepEqual(branches, ["backlog/issue-3"]);
+    const lines = eventLines(out);
+    assert.ok(lines.includes("stopped 1/3 backlog/issue-3"), lines.join("\n"));
+    assert.ok(!lines.some((line) => line.startsWith("complete ")), lines.join("\n"));
+    assert.deepEqual(
+      runRecords(root)
+        .filter((r) => r.type === "loop-end")
+        .map((r) => r.outcome),
+      ["theme done, backlog unreadable"],
+    );
+  });
+}
+
+test("a theme that gained an issue during the start is taken again", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root);
+  const branches: string[] = [];
+  let ready: Backlog["ready"] = [{ number: 3 }];
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([{ number: 40, headRefName: "backlog/issue-3", headRefOid: "a" }]),
+        backlog: () => ({ ready, tracking: [] }),
+        runAgent: async (options) => {
+          branches.push((options.branchStrategy as { branch: string }).branch);
+          ready = branches.length === 1 ? [{ number: 6, followsPr: 40 }] : [];
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.deepEqual(branches, ["backlog/issue-3", "backlog/issue-3"]);
+});
+
+test("each theme gets maxRuns of its own", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root, 1);
+  const open = new Set([3, 4, 5]);
+  let calls = 0;
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [...open].map((number) => ({ number })), tracking: [] }),
+        runAgent: async () => {
+          calls++;
+          open.delete([...open][0]);
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.equal(calls, 3);
+});
+
+test("a stop leaves the theme: no next theme, a restart resumes it", async () => {
+  const root = makeRepoRoot();
+  const { config, out } = themeConfig(root, 1);
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([{ number: 40, headRefName: "backlog/issue-4", headRefOid: "a" }]),
+        backlog: () => ({ ready: [{ number: 3 }, { number: 4 }], tracking: [] }),
+        runAgent: async () => incompleteResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    ),
+  );
+  assert.equal(eventLines(out)[0], "run-started 1/1 backlog/issue-4");
+  assert.equal(eventLines(out).at(-1), "batch-summary 1/1 backlog/issue-4");
+});
+
+test("an open dated PR gets no new work and its draft stays a draft", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root);
+  const calls: string[][] = [];
+  const branches: string[] = [];
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs(
+          [
+            { number: 40, headRefName: "backlog/2000-01-01", headRefOid: "a" },
+            { number: 41, headRefName: "feature/x", headRefOid: "b" },
+          ],
+          calls,
+        ),
+        backlog: () => ({
+          ready: branches.length === 0 ? [{ number: 3 }] : [],
+          tracking: [],
+        }),
+        runAgent: async (options) => {
+          branches.push((options.branchStrategy as { branch: string }).branch);
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.deepEqual(branches, ["backlog/issue-3"]);
+  assert.deepEqual(
+    calls.filter((c) => c[0] === "pr" && c[1] === "ready" && c[2] === "40"),
+    [],
+  );
+});
+
+test("an empty backlog runs no agent and ends well", async () => {
+  const root = makeRepoRoot();
+  const { config, out } = themeConfig(root);
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [], tracking: [] }),
+        runAgent: async () => assert.fail("no agent without a theme"),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.deepEqual(
+    eventLines(out).map((line) => line.split(" ")[0]),
+    ["complete", "batch-summary"],
+  );
+});
+
+test("an unreadable backlog stops the start instead of mixing issues on one branch", async () => {
+  const root = makeRepoRoot();
+  const { config, out } = themeConfig(root);
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => undefined,
+        runAgent: async () => assert.fail("no agent without a theme"),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    ),
+  );
+  assert.deepEqual(
+    eventLines(out).map((line) => line.split(" ")[0]),
+    ["stopped", "batch-summary"],
+  );
+});
+
+test("SANDCASTLE_SCOPE naming an issue keeps the start on that issue", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root);
+  const seen: string[] = [];
+  process.env.SANDCASTLE_SCOPE = "only issue #5";
+  try {
+    await unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ghOutput: ghWithPrs([]),
+          backlog: () => ({
+            ready: [{ number: 3 }, { number: 4 }, { number: 5 }],
+            tracking: [{ number: 20, body: "#4 #5" }],
+          }),
+          runAgent: async (options) => {
+            seen.push(String(options.promptArgs?.SCOPE));
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    );
+  } finally {
+    delete process.env.SANDCASTLE_SCOPE;
+  }
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /carry one theme: #5\./);
+  assert.match(seen[0], /only issue #5$/);
+});
+
+test("a pin to a theme's branch works on that theme and stops there", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root);
+  const pin = process.env.SANDCASTLE_BRANCH;
+  process.env.SANDCASTLE_BRANCH = "backlog/issue-4";
+  const branches: string[] = [];
   try {
     await assert.rejects(
       runSupervisor(config, root, {
         ...baseDeps,
-        openPullRequestHeads: () => ["backlog/2000-01-01", "feature/x"],
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [{ number: 3 }, { number: 4 }], tracking: [] }),
         runAgent: async (options) => {
-          seen = options;
+          branches.push((options.branchStrategy as { branch: string }).branch);
           return okResult();
         },
       }),
       (e: unknown) => e instanceof ExitError && e.code === 0,
     );
   } finally {
-    process.env.SANDCASTLE_BRANCH = pinned;
+    process.env.SANDCASTLE_BRANCH = pin;
   }
-  assert.deepEqual(eventLines(out), ["backlog/2000-01-01"]);
-  assert.deepEqual(seen?.branchStrategy, { type: "branch", branch: "backlog/2000-01-01" });
+  assert.deepEqual(branches, ["backlog/issue-4"]);
+});
+
+test("with the webhook each theme opens its own draft PR and marks it ready", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  process.env.SANDCASTLE_WEBHOOK_SECRET = "hook-secret";
+  const calls: string[][] = [];
+  const posted: Posted[] = [];
+  const base = batchGh(calls);
+  const open = new Set([3, 4]);
+  try {
+    await unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          gh: () => {},
+          every: () => () => {},
+          fetch: captureFetch(posted),
+          ghOutput: (args) =>
+            args[0] === "pr" && args[1] === "list" && !args.includes("--head") ? "[]" : base(args),
+          backlog: () => ({ ready: [...open].map((number) => ({ number })), tracking: [] }),
+          commitMessage: () => "",
+          runAgent: async () => {
+            open.delete([...open][0]);
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    );
+  } finally {
+    delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+  }
+  const heads = calls
+    .filter((c) => c[0] === "pr" && c[1] === "create")
+    .map((c) => c[c.indexOf("--head") + 1]);
+  assert.deepEqual(heads, ["backlog/issue-3", "backlog/issue-4"]);
+  assert.equal(calls.filter((c) => c[0] === "pr" && c[1] === "ready").length, 2);
+  const summaries = posted
+    .filter((p) => p.body.udalost === "batch-summary")
+    .map((p) => [p.body.vetev, p.body.ok]);
+  assert.deepEqual(summaries, [
+    ["backlog/issue-3", true],
+    ["backlog/issue-4", true],
+  ]);
 });
 
 test("without notify in config the supervisor behaves as before", async () => {
@@ -1376,7 +1751,7 @@ test("findings left after the last fix round hand the PR to the merge pass, read
       ...baseDeps,
       gh: (args) => void ghCalls.push(args),
       ghOutput: (args) =>
-        args[0] === "pr" && args[1] === "view"
+        args[0] === "pr" && args[1] === "view" && args.includes("reviews")
           ? "blocking: src/a.ts:3 still wrong\nminor: naming"
           : baseDeps.ghOutput(args),
       runAgent: async (options) => {
@@ -1418,6 +1793,50 @@ test("findings left after the last fix round hand the PR to the merge pass, read
     lines.some(
       (l) => l.startsWith("needs-human|") && l.includes("PRs #9 #12 left to the merge pass."),
     ),
+  );
+});
+
+test("the hand-over drops a false close from the batch's PR and leaves a human's PR as it is", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, undefined, 1);
+  const ghCalls: string[][] = [];
+  const edits: string[][] = [];
+  // #9: the agent's PR naming an issue it left open; #12: a human's PR that
+  // closes issue #59 on merge, open until then.
+  const views: Record<string, unknown> = {
+    "9": { body: "nemá řádek `Closes #60`", labels: [{ name: "agent" }] },
+    "12": { body: "Fixes #59", labels: [] },
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      ghOutput: (args) => {
+        const answers: [string[], () => string][] = [
+          [["view", "body,labels,headRefName"], () => JSON.stringify(views[args[2]])],
+          [["issue", "view"], () => "OPEN"],
+          [["pr", "edit"], () => String(edits.push(args) && "")],
+        ];
+        const hit = answers.find(([words]) => words.every((w) => args.includes(w)));
+        return hit ? hit[1]() : baseDeps.ghOutput(args);
+      },
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("12 9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(edits, [["pr", "edit", "9", "--body", "nemá řádek `issue #60`"]]);
+  // Both are handed over; the human's PR keeps its keyword for the merge.
+  assert.deepEqual(
+    ghCalls.filter((c) => c[1] === "ready"),
+    [
+      ["pr", "ready", "9"],
+      ["pr", "ready", "12"],
+    ],
   );
 });
 
@@ -1951,6 +2370,78 @@ test("a stop by signal runs hostPostStop too, once", async () => {
   // The signal handler ran it; the complete that followed in this test found the claim taken.
   assert.equal(readFileSync(mark, "utf8"), "down\n");
 });
+
+// A theme end is no loop end: the stack hostPreStart brought up serves the
+// next theme too, so hostPostStop runs once, after the last summary of the
+// start, whichever way the last theme ends. #3 and #4 are two themes.
+for (const end of ["complete", "signal", "unreadable"] as const) {
+  test(`hostPostStop waits for the loop end, not a theme end: last theme ${end}`, async () => {
+    const root = makeRepoRoot();
+    const out = join(root, "events.txt");
+    const config = normalizeConfig({
+      review: false,
+      project: "testproj",
+      keychain: { githubToken: "test.github" },
+      maxRuns: 3,
+      hostPostStop: [`echo host-post-stop >> ${out}`],
+      notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_BRANCH" >> ${out}`,
+    });
+    const open = new Set([3, 4]);
+    const branches: string[] = [];
+    let onStop: ((signal: string) => Promise<void>) | undefined;
+    let signalExit: number | undefined;
+    await unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          onStopSignal: (handler) => {
+            onStop = handler;
+          },
+          ghOutput: ghWithPrs([]),
+          // After the first theme: gone for "unreadable", one issue fewer otherwise.
+          backlog: () =>
+            end === "unreadable" && branches.length > 0
+              ? undefined
+              : { ready: [...open].map((number) => ({ number })), tracking: [] },
+          runAgent: async (options) => {
+            const branch = (options.branchStrategy as { branch: string }).branch;
+            branches.push(branch);
+            // The test's exit throws; production exits inside the handler.
+            if (end === "signal" && branch === "backlog/issue-4")
+              await onStop?.("SIGTERM").catch((e: unknown) => {
+                signalExit = (e as ExitError).code;
+              });
+            open.delete(branch.endsWith("issue-3") ? 3 : 4);
+            // An unreadable backlog cannot tell a theme finished; COMPLETE does.
+            return end === "unreadable" ? okResult() : issueDoneResult();
+          },
+        }),
+        (e: unknown) =>
+          e instanceof ExitError && e.code === { complete: 0, signal: 0, unreadable: 1 }[end],
+      ),
+    );
+    assert.deepEqual(
+      branches,
+      end === "unreadable" ? ["backlog/issue-3"] : ["backlog/issue-3", "backlog/issue-4"],
+    );
+    const lines = eventLines(out);
+    // The first theme's summary is followed by the second theme, not by the cleanup.
+    const first = lines.indexOf("batch-summary 1/3 backlog/issue-3");
+    if (end !== "unreadable") {
+      assert.ok(first >= 0, lines.join("\n"));
+      assert.equal(lines[first + 1], "run-started 2/4 backlog/issue-4", lines.join("\n"));
+    }
+    if (end === "signal") {
+      assert.equal(signalExit, 143);
+      assert.ok(lines.includes("stopped 2/4 backlog/issue-4"), lines.join("\n"));
+    }
+    // Once, right after the last summary; nothing summarizes after it.
+    assert.equal(lines.filter((l) => l === "host-post-stop").length, 1, lines.join("\n"));
+    const cleanup = lines.indexOf("host-post-stop");
+    assert.match(lines[cleanup - 1] ?? "", /^batch-summary /, lines.join("\n"));
+    assert.ok(!lines.slice(cleanup).some((l) => l.startsWith("batch-summary ")), lines.join("\n"));
+  });
+}
 
 // Every way out of the loop runs hostPostStop: the stack hostPreStart
 // brought up is running before the supervisor's first line. One row per way

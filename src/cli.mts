@@ -21,7 +21,6 @@ import {
 import {
   createAnonymousDockerConfig,
   currentDockerHost,
-  DOCKER_CONTEXT_PATH,
   DOCKERFILE_PATH,
   dockerBuildArgs,
   dockerBuildEnv,
@@ -70,13 +69,18 @@ function socket(config: HarnessConfig): string {
   return `sandcastle-${config.project}`;
 }
 
-// Same choice the supervisor makes: the newest batch branch with an open PR,
-// otherwise today's. The host gh login is enough to list PRs.
+// Which theme a start takes is the supervisor's choice (it reads the issues);
+// this names the newest batch branch with an open PR, otherwise today's. The
+// host gh login is enough to list PRs.
 function describeBatchBranch(config: HarnessConfig): { branch: string; label: string } {
   const batch = resolveBatchBranch(config, () => openPullRequestHeads(config));
   return {
     branch: batch.branch,
-    label: batch.resumed ? `${batch.branch} (resumed, its PR is open)` : batch.branch,
+    label: batch.resumed
+      ? `${batch.branch} (newest open batch PR; the loop chooses the theme)`
+      : process.env.SANDCASTLE_BRANCH
+        ? batch.branch
+        : `${batch.branch} (no open batch PR; the loop chooses the theme)`,
   };
 }
 
@@ -368,7 +372,7 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
   const args = dockerBuildArgs({
     image: config.image,
     dockerfile: DOCKERFILE_PATH,
-    context: DOCKER_CONTEXT_PATH,
+    context: config.dockerContext,
     uid: process.getuid?.(),
     gid: process.getgid?.(),
     noCache,

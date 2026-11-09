@@ -21,6 +21,8 @@ export interface HarnessConfig {
   sandbox: "docker" | "host";
   /** Docker image the agent runs in (`sandbox: docker`). Default `sandcastle:<project>`. */
   image: string;
+  /** Build context of the image, relative to the repo root. Default `.sandcastle`. */
+  dockerContext: string;
   /** macOS Keychain service names the loop reads its tokens from. */
   keychain: {
     /** Claude token used when `start` is given no profile. */
@@ -47,7 +49,7 @@ export interface HarnessConfig {
   };
   /** Claude model id. `SANDCASTLE_MODEL` overrides at start. */
   model: string;
-  /** Batch branch is `<branchPrefix>/YYYY-MM-DD`. `SANDCASTLE_BRANCH` overrides. */
+  /** Theme branches are `<branchPrefix>/tracking-<n>` and `<branchPrefix>/issue-<n>`. `SANDCASTLE_BRANCH` overrides. */
   branchPrefix: string;
   /** Iterations per run. `SANDCASTLE_MAX_ITERATIONS` overrides. */
   maxIterations: number;
@@ -215,6 +217,7 @@ export class ConfigError extends Error {}
 
 const DEFAULTS = {
   sandbox: "docker" as const,
+  dockerContext: ".sandcastle",
   model: "claude-opus-5-5",
   branchPrefix: "backlog",
   maxIterations: 10,
@@ -268,6 +271,7 @@ export const KNOWN_KEYS = {
     "project",
     "sandbox",
     "image",
+    "dockerContext",
     "keychain",
     "model",
     "branchPrefix",
@@ -711,6 +715,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     project,
     sandbox,
     image: nonEmptyString(raw.image, "image", `sandcastle:${project}`),
+    dockerContext: nonEmptyString(raw.dockerContext, "dockerContext", DEFAULTS.dockerContext),
     keychain,
     model: nonEmptyString(raw.model, "model", DEFAULTS.model),
     branchPrefix: nonEmptyString(raw.branchPrefix, "branchPrefix", DEFAULTS.branchPrefix),

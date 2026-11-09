@@ -233,10 +233,70 @@ export function syncCloses(gh: Gh, pr: number, issues: number[]): number[] {
   return issues.filter((issue) => !hasCloses(body, issue));
 }
 
+// Every keyword GitHub reads as closing an issue, in a PR body or, after a
+// squash merge, in the commit message. Backticks do not stop it there.
+const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+#(\d+)/gi;
+
+/** `body` with the closing keywords of open issues turned into a plain mention; undefined when none. */
+export function withoutFalseCloses(
+  body: string,
+  isOpen: (issue: number) => boolean,
+): string | undefined {
+  const next = body.replace(CLOSING_KEYWORD, (match, issue: string) =>
+    isOpen(Number(issue)) ? `issue #${issue}` : match,
+  );
+  return next === body ? undefined : next;
+}
+
+/** Edits the PR body when it names an open issue with a closing keyword; returns the body it left. */
+function dropFalseCloses(gh: Gh, pr: number, body: string): string {
+  const open = new Map<number, boolean>();
+  const next = withoutFalseCloses(body, (issue) => {
+    const known = open.get(issue);
+    if (known !== undefined) return known;
+    const state = gh(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]);
+    open.set(issue, state.trim() === "OPEN");
+    return state.trim() === "OPEN";
+  });
+  if (next === undefined) return body;
+  gh(["pr", "edit", String(pr), "--body", next]);
+  return next;
+}
+
+/**
+ * dropFalseCloses for a PR the merge pass gets from the review phase. The
+ * review also covers PRs a human pushed to during the run; their closing
+ * keywords are theirs and stay. The body changes only in a PR of the batch,
+ * by the batch summary's rule: one carrying `label` or whose head is the
+ * batch `branch`, or `own` (the draft this start opened). Throws when gh
+ * fails, so the caller can keep a PR it could not check.
+ */
+export function dropFalseClosesOfBatchPr(
+  gh: Gh,
+  pr: number,
+  batch: { label: string; branch: string; own: boolean },
+): void {
+  const view = JSON.parse(gh(["pr", "view", String(pr), "--json", "body,labels,headRefName"])) as {
+    body?: string;
+    labels?: { name?: string }[];
+    headRefName?: string;
+  };
+  const ofBatch =
+    batch.own ||
+    view.headRefName === batch.branch ||
+    (view.labels ?? []).some((l) => l.name === batch.label);
+  if (!ofBatch) return;
+  dropFalseCloses(gh, pr, view.body ?? "");
+}
+
 /**
  * Marks a draft that closes at least one issue ready for review; true when
  * it did. With `label`, only a draft that carries it: a resumed PR is the
- * batch's own only when it has the agent label.
+ * batch's own only when it has the agent label. An agent explaining that it
+ * left an issue open writes `Closes #<n>` in that very sentence, which made an
+ * empty PR ready and closed the unfinished issue on merge, so the closing
+ * keywords of open issues go first, in a PR of the batch only. A finished
+ * issue is closed by now, so its line stays.
  */
 export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
   const view = JSON.parse(gh(["pr", "view", String(pr), "--json", "isDraft,body,labels"])) as {
@@ -244,8 +304,9 @@ export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
     body?: string;
     labels?: { name?: string }[];
   };
-  if (!view.isDraft || !/\bcloses\s+#\d+/i.test(view.body ?? "")) return false;
   if (label !== undefined && !(view.labels ?? []).some((l) => l.name === label)) return false;
+  const body = dropFalseCloses(gh, pr, view.body ?? "");
+  if (!view.isDraft || !/\bcloses\s+#\d+/i.test(body)) return false;
   gh(["pr", "ready", String(pr)]);
   return true;
 }

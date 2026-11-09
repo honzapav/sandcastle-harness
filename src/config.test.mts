@@ -176,6 +176,12 @@ test("maxHours is optional and must be a positive number", () => {
   );
 });
 
+test("the image builds from .sandcastle unless dockerContext says otherwise", () => {
+  assert.equal(normalizeConfig(minimal).dockerContext, ".sandcastle");
+  assert.equal(normalizeConfig({ ...minimal, dockerContext: "." }).dockerContext, ".");
+  assert.throws(() => normalizeConfig({ ...minimal, dockerContext: 1 }), ConfigError);
+});
+
 test("batch branch is dated unless pinned", () => {
   const c = normalizeConfig(minimal);
   const now = new Date(2026, 7, 30, 12);

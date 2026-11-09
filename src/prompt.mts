@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { trustedJqDef } from "./authors.mts";
+import { READY_ISSUE_LIMIT, readyIssueSearch, TRACKING_ISSUE_LIMIT } from "./batch.mts";
 import {
   GENERATED_FIX_PROMPT_PATH,
   GENERATED_PROMPT_PATH,
@@ -108,15 +109,33 @@ function batchPrNote(note: BatchPrNote | undefined): string {
   return `${who} After each issue it adds \`Closes #<N>\` lines at the end of the body: keep them. `;
 }
 
+/** jq stage that keeps the theme's issues; empty without a theme (a pinned branch). */
+function themeJq(issues: number[] | undefined): string {
+  if (!issues) return "";
+  return `| select(.number as $n | any([${issues.join(",")}][]; . == $n)) `;
+}
+
+/**
+ * The gh arguments of the ready issue lists: the harness's own query
+ * (readBacklog), so the agent sees every issue of the theme it is given.
+ */
+function readyIssues(config: HarnessConfig): string {
+  return `--search '${readyIssueSearch(config.labels)}' --label ${config.labels.ready} --limit ${READY_ISSUE_LIMIT}`;
+}
+
 function placeholderValues(
   config: HarnessConfig,
   project: string,
   optional: Record<string, string | undefined>,
   trusted: string[],
   note?: BatchPrNote,
+  themeIssues?: number[],
 ): Record<string, string> {
   return {
     BATCH_PR_NOTE: batchPrNote(note),
+    THEME_JQ: themeJq(themeIssues),
+    READY_ISSUES: readyIssues(config),
+    TRACKING_LIMIT: String(TRACKING_ISSUE_LIMIT),
     TRUSTED_JQ: trustedJqDef(trusted),
     INSTRUCTIONS_FILE: config.instructionsFile,
     INSTRUCTIONS_NOTE: instructionsNote(config.instructionsFile),
@@ -155,12 +174,14 @@ function render(core: string, values: Record<string, string>, signals: string[])
  * shell expressions in the core stay verbatim for sandcastle to expand.
  * `trusted` are the logins whose issue text the expressions let through
  * (resolveTrustedAuthors); an empty list shows no issue text at all.
+ * `themeIssues` limits the issue texts to the theme of the branch.
  */
 export function assemblePrompt(
   config: HarnessConfig,
   repoRoot: string,
   trusted: string[],
   note?: BatchPrNote,
+  themeIssues?: number[],
 ): string {
   const optional = optionalValues(config);
   const core = dropUnsetLines(readFileSync(CORE_PATH, "utf8"), optional);
@@ -170,6 +191,7 @@ export function assemblePrompt(
     optional,
     trusted,
     note,
+    themeIssues,
   );
   return render(core, values, [COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL]);
 }
@@ -295,10 +317,11 @@ export function writePrompt(
   repoRoot: string,
   trusted: string[],
   note?: BatchPrNote,
+  themeIssues?: number[],
 ): string {
   const path = resolve(repoRoot, GENERATED_PROMPT_PATH);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, assemblePrompt(config, repoRoot, trusted, note));
+  writeFileSync(path, assemblePrompt(config, repoRoot, trusted, note, themeIssues));
   return path;
 }
 
