@@ -13,7 +13,12 @@ const usage = (u: Partial<TokenUsage>): TokenUsage => ({
 test("cost adds the four token kinds at their prices", () => {
   const price = { input: 2, output: 10 };
   const cost = estimateCostUsd(
-    usage({ inputTokens: 1_000_000, cacheCreationInputTokens: 1_000_000, cacheReadInputTokens: 1_000_000, outputTokens: 1_000_000 }),
+    usage({
+      inputTokens: 1_000_000,
+      cacheCreationInputTokens: 1_000_000,
+      cacheReadInputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+    }),
     price,
   );
   // 2 + 2*1.25 + 2*0.1 + 10
@@ -21,7 +26,11 @@ test("cost adds the four token kinds at their prices", () => {
 });
 
 test("explicit cache prices override the multipliers", () => {
-  const cost = estimateCostUsd(usage({ cacheReadInputTokens: 1_000_000 }), { input: 10, output: 50, cacheRead: 0.25 });
+  const cost = estimateCostUsd(usage({ cacheReadInputTokens: 1_000_000 }), {
+    input: 10,
+    output: 50,
+    cacheRead: 0.25,
+  });
   assert.equal(cost, 0.25);
 });
 
@@ -34,7 +43,10 @@ test("a known model resolves to its list price", () => {
 });
 
 test("a dated model id falls back to the longest id it extends", () => {
-  assert.deepEqual(resolveModelPrice("claude-haiku-4-5-20251001"), DEFAULT_PRICES["claude-haiku-4-5"]);
+  assert.deepEqual(
+    resolveModelPrice("claude-haiku-4-5-20251001"),
+    DEFAULT_PRICES["claude-haiku-4-5"],
+  );
   assert.deepEqual(resolveModelPrice("claude-fable-5-1"), DEFAULT_PRICES["claude-fable-5-1"]);
 });
 
@@ -44,7 +56,9 @@ test("a Claude Code alias resolves to its family's price", () => {
 });
 
 test("config overrides win over the built-in table", () => {
-  const price = resolveModelPrice("claude-sonnet-5", { "claude-sonnet-5": { input: 1, output: 2 } });
+  const price = resolveModelPrice("claude-sonnet-5", {
+    "claude-sonnet-5": { input: 1, output: 2 },
+  });
   assert.deepEqual(price, { input: 1, output: 2 });
 });
 

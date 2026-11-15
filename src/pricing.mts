@@ -49,7 +49,10 @@ export const DEFAULT_PRICES: Record<string, ModelPrice> = {
  * extends. An unknown model has no price, and the loop then logs the tokens
  * without a cost rather than guessing one.
  */
-export function resolveModelPrice(model: string, overrides: Record<string, ModelPrice> = {}): ModelPrice | undefined {
+export function resolveModelPrice(
+  model: string,
+  overrides: Record<string, ModelPrice> = {},
+): ModelPrice | undefined {
   for (const table of [overrides, DEFAULT_PRICES]) {
     if (table[model]) return table[model];
   }
