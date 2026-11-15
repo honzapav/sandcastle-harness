@@ -38,6 +38,11 @@ test("a dated model id falls back to the longest id it extends", () => {
   assert.deepEqual(resolveModelPrice("claude-fable-5-1"), DEFAULT_PRICES["claude-fable-5-1"]);
 });
 
+test("a Claude Code alias resolves to its family's price", () => {
+  assert.deepEqual(resolveModelPrice("fable"), DEFAULT_PRICES["claude-fable-5"]);
+  assert.deepEqual(resolveModelPrice("opus"), DEFAULT_PRICES["claude-opus-5"]);
+});
+
 test("config overrides win over the built-in table", () => {
   const price = resolveModelPrice("claude-sonnet-5", { "claude-sonnet-5": { input: 1, output: 2 } });
   assert.deepEqual(price, { input: 1, output: 2 });

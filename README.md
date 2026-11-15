@@ -127,7 +127,7 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `harnessUpdates` | `"latest"` | `"latest"`: `start` and `check` install the newest harness release when it is newer than the running one, without changing the repo's files. `"pin"`: the loop runs exactly the version pinned in `.sandcastle/package.json` (to hold a repo still or roll back) |
-| `review` | `{ "model": "claude-fable-5-1", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the account the loop is on: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
+| `review` | `{ "model": "fable", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the account the loop is on: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
 | `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
@@ -340,12 +340,12 @@ price; `check` prints which price is in use.
 The loop runs in two phases, both on the account the loop is on: the
 implementation on `model` (Opus 5.5 by default), then the review as its own
 session with none of the implementation's context. A config without a
-`review` key reviews on Fable 5.1, falling back to Opus on a usage limit,
+`review` key reviews on the newest Fable (the `fable` alias), falling back to Opus on a usage limit,
 after every run:
 
 ```json
 "review": {
-  "model": "claude-fable-5-1",
+  "model": "fable",
   "fallbackModel": "opus",
   "when": "run"
 }
