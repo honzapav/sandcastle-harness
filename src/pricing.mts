@@ -36,6 +36,11 @@ export const DEFAULT_PRICES: Record<string, ModelPrice> = {
   "claude-sonnet-5": { input: 2, output: 10 },
   "claude-sonnet-4-6": { input: 3, output: 15 },
   "claude-haiku-4-5": { input: 1, output: 5 },
+  // Claude Code model aliases follow the newest model of each family.
+  fable: { input: 10, output: 50 },
+  opus: { input: 5, output: 25 },
+  sonnet: { input: 2, output: 10 },
+  haiku: { input: 1, output: 5 },
 };
 
 /**
@@ -44,7 +49,10 @@ export const DEFAULT_PRICES: Record<string, ModelPrice> = {
  * extends. An unknown model has no price, and the loop then logs the tokens
  * without a cost rather than guessing one.
  */
-export function resolveModelPrice(model: string, overrides: Record<string, ModelPrice> = {}): ModelPrice | undefined {
+export function resolveModelPrice(
+  model: string,
+  overrides: Record<string, ModelPrice> = {},
+): ModelPrice | undefined {
   for (const table of [overrides, DEFAULT_PRICES]) {
     if (table[model]) return table[model];
   }

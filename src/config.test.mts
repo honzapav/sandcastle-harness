@@ -21,7 +21,7 @@ test("fills defaults from a minimal config", () => {
   assert.equal(c.keychain.claudeToken, "sandcastle.claude-code.oauth-token");
   assert.equal(c.model, "claude-opus-5-5");
   assert.deepEqual(c.review, {
-    model: "claude-fable-5-1",
+    model: "fable",
     fallbackModel: "opus",
     when: "run",
     fixRounds: 2,
