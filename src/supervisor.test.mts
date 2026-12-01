@@ -3381,6 +3381,186 @@ test("a resumed batch PR with the agent label is marked ready after a good end",
   assert.deepEqual(ghCalls.filter(isPrCall("ready")), [["pr", "ready", "9"]]);
 });
 
+type GhAnswer = string | (() => string);
+
+/** batchGh with answers of its own first, by argv prefix; their calls are recorded too. */
+function batchGhWith(calls: string[][], answers: [string, GhAnswer][]) {
+  const base = batchGh(calls);
+  const table = answers.map(([prefix, answer]) => ({
+    prefix,
+    answer: typeof answer === "string" ? () => answer : answer,
+  }));
+  const ownCall = (args: string[]) => {
+    calls.push(args);
+    return table.find((row) => args.join(" ").startsWith(row.prefix))?.answer();
+  };
+  const owns = (args: string[]) => table.some((row) => args.join(" ").startsWith(row.prefix));
+  return (args: string[]): string => (owns(args) ? String(ownCall(args)) : base(args));
+}
+
+// #414 waits for #413, which is closed while its PR #419 (from another
+// branch) waits for the merge: the agent would refuse #414.
+const UNMERGED_PREDECESSOR: [string, string][] = [
+  [
+    "pr list --state open",
+    JSON.stringify([
+      {
+        number: 419,
+        headRefName: "backlog/issue-413",
+        headRefOid: "a",
+        closingIssuesReferences: [{ number: 413 }],
+      },
+    ]),
+  ],
+  ["issue view 413", "CLOSED"],
+];
+
+/** A themed webhook start over `ready`; what the agent got, the gh calls and the posted events. */
+async function themedHookStart(ready: Backlog["ready"], answers: [string, GhAnswer][]) {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  const posted: Posted[] = [];
+  const branches: string[] = [];
+  await withHookSecret(() =>
+    unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...hookDeps,
+          fetch: captureFetch(posted),
+          gh: () => {},
+          ghOutput: batchGhWith(ghCalls, answers),
+          backlog: () => ({ ready, tracking: [] }),
+          commitMessage: () => "",
+          runAgent: async (options) => {
+            branches.push((options.branchStrategy as { branch: string }).branch);
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    ),
+  );
+  return { ghCalls, posted, branches };
+}
+
+const createdHeads = (calls: string[][]) =>
+  calls.filter(isPrCall("create")).map((c) => c[c.indexOf("--head") + 1]);
+const summaryOf = (posted: Posted[]): Record<string, unknown> =>
+  posted.find((p) => p.body.typ === "batch-summary")?.body ?? {};
+const zpravaOf = (posted: Posted[], typ: string) =>
+  String(posted.find((p) => p.body.typ === typ)?.body.zprava);
+
+test("a theme whose only ready issue waits for a closed predecessor with an unmerged PR gets no branch, draft or agent", async () => {
+  const { ghCalls, posted, branches } = await themedHookStart(
+    [{ number: 414, predecessors: [413] }],
+    UNMERGED_PREDECESSOR,
+  );
+  assert.deepEqual(branches, []);
+  assert.deepEqual(createdHeads(ghCalls), []);
+  assert.ok(!ghCalls.some((c) => c.includes("-X")), "no branch is pushed");
+  assert.match(
+    zpravaOf(posted, "complete"),
+    /^No workable issue, no workable theme, the rest waits for predecessors \(backlog\/issue-414: #414 waits for #413 \(closed, its PR #419 is not merged\)\)\.$/,
+  );
+});
+
+test("theme selection passes a waiting theme by and opens the draft of the next one", async () => {
+  const { ghCalls, posted, branches } = await themedHookStart(
+    [{ number: 414, predecessors: [413] }, { number: 500 }],
+    UNMERGED_PREDECESSOR,
+  );
+  assert.deepEqual(branches, ["backlog/issue-500"]);
+  assert.deepEqual(createdHeads(ghCalls), ["backlog/issue-500"]);
+  assert.match(zpravaOf(posted, "complete"), /#414 waits for #413/);
+});
+
+test("a predecessor whose PR merged no longer holds its theme back", async () => {
+  const { branches } = await themedHookStart(
+    [{ number: 414, predecessors: [413] }],
+    [
+      ["pr list --state open", "[]"],
+      ["issue view 413", "CLOSED"],
+    ],
+  );
+  assert.deepEqual(branches, ["backlog/issue-414"]);
+});
+
+const COMPARE_ISSUE_3 = "api repos/{owner}/{repo}/compare/main...backlog/issue-3";
+
+test("a batch that ends empty closes the draft it opened, keeps the branch and says why", async () => {
+  const { ghCalls, posted } = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+  );
+  const closes = ghCalls.filter(isPrCall("close"));
+  assert.equal(closes.length, 1);
+  assert.deepEqual(closes[0].slice(0, 4), ["pr", "close", "9", "--comment"]);
+  assert.match(
+    closes[0][4],
+    /^Closed by the harness\. Empty batch: backlog\/issue-3 has no change against main\./,
+  );
+  assert.match(closes[0][4], /The branch stays/);
+  assert.ok(!ghCalls.flat().includes("--delete-branch"), "the branch stays");
+  assert.ok(!ghCalls.some((c) => c.includes("DELETE")), "no ref is deleted");
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), []);
+  const summary = summaryOf(posted);
+  assert.equal(summary.ok, true);
+  assert.match(
+    String(summary.duvod),
+    /^Empty batch: backlog\/issue-3 has no change against main\. The agent left the theme without a commit/,
+  );
+  assert.ok(String(summary.zprava).endsWith(String(summary.duvod)));
+});
+
+test("an empty batch names what its issues wait for", async () => {
+  // #2 is closed when the theme starts and reopened while the agent works.
+  const states = ["CLOSED", "OPEN"];
+  const { ghCalls, posted } = await themedHookStart(
+    [{ number: 3, predecessors: [2] }],
+    [
+      ["pr list --state open", "[]"],
+      ["issue view 2", () => states.shift() ?? "OPEN"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+  );
+  assert.equal(ghCalls.filter(isPrCall("close")).length, 1);
+  assert.equal(
+    summaryOf(posted).duvod,
+    "Empty batch: backlog/issue-3 has no change against main. #3 waits for #2 (open).",
+  );
+});
+
+test("a batch with changes keeps its draft and is marked ready", async () => {
+  const { ghCalls, posted } = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_ISSUE_3, "4"],
+    ],
+  );
+  assert.deepEqual(ghCalls.filter(isPrCall("close")), []);
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), [["pr", "ready", "9"]]);
+  assert.equal(summaryOf(posted).duvod, undefined);
+});
+
+test("an empty resumed batch PR, not opened by this start, is left alone", async () => {
+  const { ghCalls } = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      ["pr list --head", '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]'],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+  );
+  assert.deepEqual(ghCalls.filter(isPrCall("close")), []);
+  assert.ok(!ghCalls.some((c) => c.join(" ").startsWith(COMPARE_ISSUE_3)));
+});
+
 function hostWebhookConfig() {
   return normalizeConfig({
     review: false,

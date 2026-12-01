@@ -205,8 +205,27 @@ ends, the harness closes it like a loop end (review, ready for review, `complete
 `batch-summary`) and goes on with the next theme on its own branch, in the same
 start. A theme the agent left with issues open (an open predecessor) is taken
 again in that start only if it gained an issue; the next start tries it again.
-A closed predecessor whose code is on neither the branch nor `mainBranch`
-counts as open, because its PR still waits for the merge.
+
+Before a theme starts, the harness checks its issues against the predecessor
+rule (`src/predecessors.mts`; the prompt states the same rule). A
+predecessor is an issue of the repo that a dependency statement names with
+`depends on`, `blocked by`, `waits for`, `závisí na` or `čeká na`, any case:
+
+- a line of the issue's own body by a trusted author (`**Závisí na:** #413.`);
+- a line of a tracking issue that starts with the dependent issue
+  (`- #48 závisí na #44 a #47`);
+- the dependency column of a tracking issue's table (`| # | Issue | Blocked by |`),
+  with `#N` or the row labels of the same table (`F1`).
+
+`PR #N` and `owner/repo#N` are no predecessors. A predecessor counts as open
+when the issue is open, or when it is closed and an open PR of another branch
+still closes it (GitHub's `closingIssuesReferences`): its code is on neither
+the theme's branch nor `mainBranch` until the merge. A theme none of whose
+issues is workable is skipped without a branch, a draft or an agent call, and
+the log names what each issue waits for (`Skipping theme backlog/issue-414:
+#414 waits for #413 (closed, its PR #419 is not merged)`). Its issues stay
+ready for a later start. A predecessor gh cannot read counts as closed: the
+agent decides, and the empty-batch safety net (Batch PR) catches a refusal.
 
 With nothing workable the start ends without an agent call. When gh cannot
 read the issues or PRs, the start stops (`stopped`, exit 1) rather than mix
@@ -247,6 +266,12 @@ Without `webhook`, the agent opens the batch PR with its first issue. With
   marks the batch PR ready for review, if the body closes at least one
   issue: the draft it opened in this start, or a reused PR that carries
   `labels.agent`. A stop, a failure or a signal leaves the draft a draft.
+- A batch that ends with no change against `mainBranch` (0 files in
+  GitHub's compare, so nothing beyond the `open batch` commit) closes the
+  draft it opened in this start, with a comment that says why; the branch
+  stays. The reason (what the theme's issues wait for, or that the agent
+  left them without a commit) goes into the `batch-summary` message and its
+  `duvod` field. A resumed PR, one this start did not open, is left alone.
 
 Every step is bookkeeping: a `gh` or `git` failure (60 s timeout each) is
 logged with gh's error text and the agent opens the PR as it would without
@@ -685,6 +710,7 @@ application/json`. The body:
 | `postup` | issues this start closed, `done/total` with the open `labels.ready` issues at start as the total |
 | `cena_usd` | estimated cost of this start so far, all phases; left out without a price for the model |
 | `ok` | `batch-summary` only: `true` when the theme is done (or a `--review-only` start finished), else `false` |
+| `duvod` | `batch-summary` only: why the batch ended empty and its draft PR was closed; left out otherwise |
 | `cas` | ISO time of the event |
 
 Posts go out one at a time in the order of the events, so a heartbeat never

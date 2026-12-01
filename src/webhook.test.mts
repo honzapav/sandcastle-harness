@@ -215,7 +215,8 @@ test("unknown parts stay out of the body, ok goes on batch-summary, the run tag 
   const at = new Date("2026-09-27T10:00:00.000Z");
   const plain = loopEventBody({ event: "heartbeat", message: "", run: "2/24" }, ctx, {}, at);
   assert.equal(plain.znacka_behu, "");
-  for (const key of ["pr_url", "postup", "cena_usd", "ok"]) assert.ok(!(key in plain), key);
+  for (const key of ["pr_url", "postup", "cena_usd", "ok", "duvod"])
+    assert.ok(!(key in plain), key);
   const summary = loopEventBody(
     { event: "batch-summary", message: "Batch b: complete", run: "2/24", ok: true },
     ctx,
@@ -223,6 +224,20 @@ test("unknown parts stay out of the body, ok goes on batch-summary, the run tag 
     at,
   );
   assert.equal(summary.ok, true);
+  assert.ok(!("duvod" in summary));
+  const empty = loopEventBody(
+    {
+      event: "batch-summary",
+      message: "Batch b: complete",
+      run: "2/24",
+      ok: true,
+      reason: "Empty batch: b has no change against main. #4 waits for #3 (open).",
+    },
+    ctx,
+    {},
+    at,
+  );
+  assert.equal(empty.duvod, "Empty batch: b has no change against main. #4 waits for #3 (open).");
 });
 
 test("event types follow the receiver: stopped is stop, the rest keep their names", () => {

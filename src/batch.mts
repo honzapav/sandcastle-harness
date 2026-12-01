@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { batchBranch, type HarnessConfig } from "./config.mts";
+import { dependencyStatements } from "./predecessors.mts";
 
 // Which batch branch a start works on. One PR carries one theme: a tracking
 // issue and the issues it lists share a branch and a PR, an issue no tracking
@@ -86,9 +87,11 @@ export function resolveBatchBranch(
 export interface Backlog {
   /**
    * Workable issues: open, ready, neither human-only, blocked nor tracking.
-   * `followsPr` is the PR a `Regression of #<PR>` or `Scope cut of #<PR>` first line names.
+   * `followsPr` is the PR a `Regression of #<PR>` or `Scope cut of #<PR>` first line names;
+   * `predecessors` are the issues the body's dependency lines name (predecessors.mts).
+   * Both come from bodies by trusted authors only.
    */
-  ready: { number: number; followsPr?: number }[];
+  ready: { number: number; followsPr?: number; predecessors?: number[] }[];
   /** Open tracking issues by trusted authors. */
   tracking: { number: number; body: string }[];
 }
@@ -121,6 +124,16 @@ export function readyIssueSearch(labels: HarnessConfig["labels"]): string {
 }
 
 const FOLLOW_UP_RE = /^\s*(?:Regression|Scope cut) of #(\d+)/;
+
+/** A ready issue with what its body (by a trusted author, else "") says about its place. */
+function readyIssue(number: number, body: string): Backlog["ready"][number] {
+  const issue: Backlog["ready"][number] = { number };
+  const follows = FOLLOW_UP_RE.exec(body);
+  if (follows) issue.followsPr = Number(follows[1]);
+  const predecessors = dependencyStatements(body, number).get(number);
+  if (predecessors) issue.predecessors = predecessors;
+  return issue;
+}
 
 /** The backlog from gh; undefined when gh fails or prints no list. */
 export function readBacklog(
@@ -160,13 +173,9 @@ export function readBacklog(
   ]);
   if (!ready || !tracking) return undefined;
   return {
-    ready: ready.map((issue) => {
-      const follows = byTrusted(issue) ? FOLLOW_UP_RE.exec(String(issue.body ?? "")) : null;
-      return {
-        number: Number(issue.number),
-        ...(follows ? { followsPr: Number(follows[1]) } : {}),
-      };
-    }),
+    ready: ready.map((issue) =>
+      readyIssue(Number(issue.number), byTrusted(issue) ? String(issue.body ?? "") : ""),
+    ),
     tracking: tracking
       .filter(byTrusted)
       .map((issue) => ({ number: Number(issue.number), body: String(issue.body ?? "") })),

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { readBacklog } from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
+import { DEPENDENCY_PHRASES } from "./predecessors.mts";
 import {
   assembleFixPrompt,
   assemblePrompt,
@@ -64,6 +65,16 @@ test("fills labels, prefix, main branch and the project section", () => {
   assert.ok(prompt.includes(COMPLETE_SIGNAL));
   assert.ok(prompt.includes(ISSUE_DONE_SIGNAL));
   assert.doesNotMatch(prompt, /\{\{(?!SCOPE\}\})[A-Z_]+\}\}/);
+});
+
+test("the issue choice states the harness's predecessor rule with its phrases", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
+  const rule = prompt.split("\n").find((line) => line.startsWith("1. The lowest-numbered")) ?? "";
+  assert.ok(rule.includes(DEPENDENCY_PHRASES.map((p) => `"${p}"`).join(", ")), rule);
+  assert.match(rule, /`PR #N` names a pull request, not a predecessor/);
+  assert.match(rule, /an open PR from another branch still closes it/);
+  assert.match(rule, /not on this branch or on `develop`/);
+  assert.match(rule, /Theme selection applies the same rule/);
 });
 
 test("leaves {{SCOPE}} for sandcastle", () => {

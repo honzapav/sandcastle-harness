@@ -288,13 +288,22 @@ test("the backlog is read from gh; untrusted text decides nothing", () => {
             { number: 4, author: { login: "honzapav" }, body: "Regression of #40\n\ntext" },
             { number: 5, author: { login: "mallory" }, body: "Scope cut of #40" },
             { number: 6, author: null, body: "see\nRegression of #40" },
+            { number: 7, author: { login: "honzapav" }, body: "**Závisí na:** #3, PR #41." },
+            { number: 8, author: { login: "mallory" }, body: "Depends on #3" },
           ]);
     },
     config.labels,
     ["honzapav"],
   );
   assert.deepEqual(read, {
-    ready: [{ number: 3 }, { number: 4, followsPr: 40 }, { number: 5 }, { number: 6 }],
+    ready: [
+      { number: 3 },
+      { number: 4, followsPr: 40 },
+      { number: 5 },
+      { number: 6 },
+      { number: 7, predecessors: [3] },
+      { number: 8 },
+    ],
     tracking: [{ number: 20, body: "#3" }],
   });
   const search = asked[0][asked[0].indexOf("--search") + 1];
