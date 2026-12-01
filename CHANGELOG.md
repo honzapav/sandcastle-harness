@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.25.0
+
+- Theme selection knows the predecessor rule the prompt states. A predecessor is an issue named in a dependency phrase (`depends on`, `blocked by`, `waits for`, `závisí na`, `čeká na`) in the issue body, a tracking issue line or the `Blocked by` column of a tracking table; it counts as open while the issue is open or a PR from another branch that closes it is still open. A theme with no workable issue is skipped without a branch push, draft PR or agent run, and the log says what it waits for; its issues stay ready. One module (`src/predecessors.mts`) holds the rule and the prompt takes the phrases from it.
+- A batch that ends with no file changed against main closes the draft PR it opened in this start, with a comment giving the reason, and keeps the branch. A batch PR resumed from an earlier start is left alone.
+- The `batch-summary` webhook event carries the reason in the new field `duvod`.
+
 ## 0.24.0
 
 - The review phase defaults to the Claude Code alias `fable` instead of the pinned `claude-fable-5-1`, so a loop without its own `review` block reviews on the newest Fable. The price table knows the aliases `fable`, `opus`, `sonnet` and `haiku`, so the review and its `opus` fallback still get a cost estimate.
