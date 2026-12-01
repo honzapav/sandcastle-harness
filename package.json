@@ -38,7 +38,7 @@
     "esbuild@0.28.2": true
   },
   "overrides": {
-    "glob": "^14.0.3",
-    "minimatch": "^11.0.3"
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.5"
   }
 }
