@@ -63,6 +63,8 @@ export interface LoopEventInput {
   run: string;
   /** batch-summary only: the batch ended with the backlog done. */
   ok?: boolean;
+  /** batch-summary only: why the batch ended empty and its draft PR was closed. */
+  reason?: string;
 }
 
 export function loopEventBody(
@@ -85,6 +87,7 @@ export function loopEventBody(
     ...(state.progress === undefined ? {} : { postup: state.progress }),
     ...(state.costUsd === undefined ? {} : { cena_usd: state.costUsd }),
     ...(input.ok === undefined ? {} : { ok: input.ok }),
+    ...(input.reason === undefined ? {} : { duvod: input.reason }),
     cas: at.toISOString(),
   };
 }

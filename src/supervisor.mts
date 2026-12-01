@@ -72,6 +72,16 @@ import { installedHarnessVersion } from "./install.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
+import {
+  describeSkip,
+  describeWait,
+  ghPredecessorFacts,
+  type PredecessorFacts,
+  predecessorMap,
+  type Wait,
+  waitOf,
+  workableThemes,
+} from "./predecessors.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import {
   COMPLETE_SIGNAL,
@@ -384,6 +394,8 @@ export interface SupervisorDeps {
   hostname?: () => string;
   /** git for the batch PR's branch bookkeeping, in `cwd`; production runs git with a 60 s timeout. */
   batchGit?: (args: string[], cwd: string) => string;
+  /** Issue states and the open PRs that close them, for the predecessor rule; production asks gh. */
+  predecessorFacts?: (backlog: Backlog) => PredecessorFacts;
 }
 
 export async function runSupervisor(
@@ -489,15 +501,39 @@ export async function runSupervisor(
   const scope = process.env.SANDCASTLE_SCOPE ?? "";
   const themed = !reviewOnly && (pinned === undefined || isThemeBranch(config, pinned));
   const backlogNow = deps.backlog ?? (() => readBacklog(ghBatch, config.labels, trusted.logins));
-  const planNow = (): Theme[] | undefined => {
+  const factsOf =
+    deps.predecessorFacts ?? ((backlog: Backlog) => ghPredecessorFacts(ghOutput, backlog.ready));
+  // Why the last theme choice skipped themes: each skipped theme's issues
+  // wait for a predecessor (predecessors.mts), so no branch, draft or agent
+  // call is spent on them. Their issues stay ready for a later start.
+  let waitingThemes: string[] = [];
+  // The themes `narrow` leaves (scope, pin), without those that only wait.
+  const planNow = (narrow: (themes: Theme[]) => Theme[]): Theme[] | undefined => {
     const backlog = backlogNow();
     const prs = listOpenPullRequests(ghOutput);
-    return backlog && prs ? planThemes(config, backlog, prs) : undefined;
+    if (!backlog || !prs) return undefined;
+    const choice = workableThemes(
+      narrow(planThemes(config, backlog, prs)),
+      predecessorMap(backlog),
+      factsOf(backlog),
+    );
+    for (const skip of choice.skipped) log(describeSkip(skip));
+    waitingThemes = choice.skipped.map(
+      (skip) => `${skip.theme.branch}: ${skip.waits.map(describeWait).join("; ")}`,
+    );
+    return choice.workable;
   };
-  const planned = themed ? planNow() : undefined;
-  let theme: Theme | undefined = (
-    pinned ? planned?.filter((t) => t.branch === pinned) : themesInScope(planned ?? [], scope)
-  )?.[0];
+  // "backlog empty", or what the themes left in it wait for.
+  const nothingLeft = (): string =>
+    waitingThemes.length === 0
+      ? "backlog empty"
+      : `no workable theme, the rest waits for predecessors (${waitingThemes.join(" | ")})`;
+  const planned = themed
+    ? planNow((themes) =>
+        pinned ? themes.filter((t) => t.branch === pinned) : themesInScope(themes, scope),
+      )
+    : undefined;
+  let theme: Theme | undefined = planned?.[0];
   const batch =
     themed && !pinned
       ? { branch: batchBranch(config), resumed: false }
@@ -521,6 +557,8 @@ export async function runSupervisor(
   let summarySince = loopStartedAt;
   let batchCostUsd: number | undefined;
   let batchOk: boolean | undefined;
+  // Why the batch ended empty, for the batch-summary event (closeEmptyDraft).
+  let batchReason: string | undefined;
   let openAtStart: number | undefined;
   const addCost = (usd: number | undefined): void => {
     if (usd !== undefined) batchCostUsd = (batchCostUsd ?? 0) + usd;
@@ -590,7 +628,12 @@ export async function runSupervisor(
   const postEvent = (event: LoopEvent, message: string, run: string): Promise<void> =>
     webhook.post(
       loopEventBody(
-        { event, message, run, ...(event === "batch-summary" ? { ok: batchOk } : {}) },
+        {
+          event,
+          message,
+          run,
+          ...(event === "batch-summary" ? { ok: batchOk, reason: batchReason } : {}),
+        },
         eventContext,
         {
           prUrl: batchPr?.url,
@@ -1539,10 +1582,65 @@ export async function runSupervisor(
     exit(code);
   }
 
+  // Safety net for a batch that ended with nothing beyond the harness's own
+  // `open batch` commit (0 files against mainBranch): the draft this start
+  // opened is closed with the reason, the branch stays. A resumed PR (one
+  // this start did not open) is left alone. Returns the reason, undefined
+  // when the batch is not empty or gh could not tell.
+  function closeEmptyDraft(): string | undefined {
+    if (!trackPr || !openedDraft || !batchPr) return undefined;
+    let files: string;
+    try {
+      files = ghBatch([
+        "api",
+        `repos/{owner}/{repo}/compare/${config.mainBranch}...${branch}`,
+        "--jq",
+        ".files | length",
+      ]).trim();
+    } catch (e) {
+      log(`Could not compare ${branch} with ${config.mainBranch}: ${reasonOf(e)}`);
+      return undefined;
+    }
+    if (files !== "0") return undefined;
+    const reason = `Empty batch: ${branch} has no change against ${config.mainBranch}. ${emptyBatchCause()}`;
+    try {
+      ghBatch([
+        "pr",
+        "close",
+        String(batchPr.number),
+        "--comment",
+        `Closed by the harness. ${reason} The branch stays, and the theme's open issues stay ready for a later start.`,
+      ]);
+    } catch (e) {
+      log(`Could not close the empty draft PR #${batchPr.number}: ${reasonOf(e)}`);
+      return reason;
+    }
+    log(`Closed the empty draft PR #${batchPr.number}, branch ${branch} kept. ${reason}`);
+    return reason;
+  }
+
+  // What the theme's open issues wait for, by the predecessor rule.
+  function emptyBatchCause(): string {
+    const current = theme;
+    const backlog = current ? backlogNow() : undefined;
+    if (!current || !backlog) return "The agent left the theme without a commit.";
+    const predecessors = predecessorMap(backlog);
+    const facts = factsOf(backlog);
+    const open = new Set(backlog.ready.map((issue) => issue.number));
+    const waits = current.issues
+      .filter((issue) => open.has(issue))
+      .map((issue) => waitOf(issue, branch, predecessors, facts))
+      .filter((wait): wait is Wait => wait !== undefined);
+    return waits.length > 0
+      ? `${waits.map(describeWait).join("; ")}.`
+      : "The agent left the theme without a commit; its comments on the issues say why.";
+  }
+
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
     runLog.append({ type: "loop-end", outcome });
-    if (ok) readyBatchPr();
+    batchReason = closeEmptyDraft();
+    if (ok && !batchReason) readyBatchPr();
     batchOk = ok;
     const summary = collectBatchSummary({
       gh: ghRead,
@@ -1554,7 +1652,8 @@ export async function runSupervisor(
       handedToMerge,
       openFixRounds,
     });
-    const message = formatBatchSummary(branch, outcome, summary);
+    const formatted = formatBatchSummary(branch, outcome, summary);
+    const message = batchReason ? `${formatted}\n${batchReason}` : formatted;
     log(message);
     await notifier.send("batch-summary", message, runId);
   }
@@ -1699,7 +1798,7 @@ export async function runSupervisor(
       await finishLoop("stopped, backlog unreadable", lastRunId);
       exit(1);
     }
-    const message = "No workable issue, backlog empty.";
+    const message = `No workable issue, ${nothingLeft()}.`;
     log(message);
     await notifier.send("complete", message, lastRunId);
     await finishLoop("complete, backlog empty", lastRunId, true);
@@ -1716,11 +1815,9 @@ export async function runSupervisor(
   const nextTheme = (): Theme | "unreadable" | undefined => {
     if (!theme || pinned) return undefined;
     for (const issue of theme.issues) attempted.add(issue);
-    const themes = planNow();
+    const themes = planNow((all) => themesInScope(all, scope));
     if (!themes) return "unreadable";
-    return themesInScope(themes, scope).find((t) =>
-      t.issues.some((issue) => !attempted.has(issue)),
-    );
+    return themes.find((t) => t.issues.some((issue) => !attempted.has(issue)));
   };
   function enterTheme(next: Theme): void {
     theme = next;
@@ -1998,7 +2095,7 @@ export async function runSupervisor(
         await finishLoop("theme done, backlog unreadable", runId, true);
         exit(1);
       }
-      const completeMessage = `${done}, ${next ? `next ${next.branch}` : "backlog empty"}. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
+      const completeMessage = `${done}, ${next ? `next ${next.branch}` : nothingLeft()}. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
       log(completeMessage);
       await notify("complete", completeMessage);
       if (!next) {

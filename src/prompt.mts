@@ -9,6 +9,7 @@ import {
   GENERATED_REVIEW_PROMPT_PATH,
   type HarnessConfig,
 } from "./config.mts";
+import { DEPENDENCY_PHRASES } from "./predecessors.mts";
 
 const CORE_PATH = fileURLToPath(new URL("../prompt/core.md", import.meta.url));
 const REVIEW_PATH = fileURLToPath(new URL("../prompt/review.md", import.meta.url));
@@ -148,6 +149,7 @@ function placeholderValues(
     LABEL_NEEDS_HUMAN: config.labels.needsHuman,
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
+    DEPENDENCY_PHRASES: DEPENDENCY_PHRASES.map((phrase) => `"${phrase}"`).join(", "),
     PROJECT_SECTION: project,
     DECISIONS: readFileSync(DECISIONS_PATH, "utf8").trim(),
     ...(Object.fromEntries(
