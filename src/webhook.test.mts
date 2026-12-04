@@ -347,6 +347,7 @@ test("the launcher reads the webhook secret inside the tmux command and refuses 
       webhook: { url: "https://x/hooks/loop", secretKeychainService: "sandcastle.loop-webhook" },
     }),
     ".sandcastle/logs/loop.log",
+    "darwin",
   );
   assert.equal(
     lines[0],

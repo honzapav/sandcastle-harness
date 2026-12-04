@@ -52,6 +52,14 @@ import {
 } from "./install.mts";
 import { createNotifier, type NotifyEvent } from "./notify.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
+import {
+  keepAwakePrefix,
+  platformTools,
+  secretAddHint,
+  secretPlatform,
+  secretReadShell,
+  secretValue,
+} from "./secretstore.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 import { webhookExportLines } from "./webhook.mts";
@@ -116,12 +124,7 @@ function sh(command: string, args: string[]): string {
 
 /** The value of a Keychain entry, or undefined when it is missing, empty or the keychain is locked. */
 function keychainValue(service: string): string | undefined {
-  const result = spawnSync("security", ["find-generic-password", "-s", service, "-w"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  const value = (result.stdout ?? "").trim();
-  return result.status === 0 && value !== "" ? value : undefined;
+  return secretValue(service);
 }
 
 function keychainReadable(service: string): boolean {
@@ -152,6 +155,13 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   services.push(...Object.values(config.keychain.notifySecrets));
   if (config.webhook) services.push(config.webhook.secretKeychainService);
   if (services.every(keychainReadable)) return;
+  if (secretPlatform() === "linux") {
+    const missing = services.filter((service) => !keychainReadable(service));
+    throw new StartError(
+      `Secret file missing or empty for ${missing.join(", ")}. Add each one:\n` +
+        missing.map((service) => secretAddHint(service)).join("\n"),
+    );
+  }
   // Over ssh the login keychain is locked; unlocking prompts for the login
   // password (needs a TTY: ssh -t).
   spawnSync(
@@ -162,8 +172,7 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   for (const service of services) {
     if (!keychainReadable(service)) {
       throw new StartError(
-        `Keychain entry ${service} is missing or unreadable. Add it:\n` +
-          `  security add-generic-password -U -s ${service} -a "$USER" -w`,
+        `Keychain entry ${service} is missing or unreadable. Add it:\n${secretAddHint(service)}`,
       );
     }
   }
@@ -297,7 +306,7 @@ function handOver(launcher: string, reason: string): never {
 }
 
 function requiredTools(config: HarnessConfig): string[] {
-  const shared = ["tmux", "caffeinate", "security", "git", "gh"];
+  const shared = ["tmux", ...platformTools(), "git", "gh"];
   return config.sandbox === "host" ? [...shared, "claude"] : [...shared, "docker"];
 }
 
@@ -444,17 +453,15 @@ function loopCommand(
   // The OTLP header is a secret and travels like the tokens: read inside the
   // session, never in argv, config or the log.
   const telemetry = config.telemetry
-    ? [
-        `export ${HEADER_ENV}="$(security find-generic-password -s '${config.telemetry.headerKeychainService}' -w)"`,
-      ]
+    ? [`export ${HEADER_ENV}="$(${secretReadShell(config.telemetry.headerKeychainService)})"`]
     : [];
   return [
     `export PATH='${path}'`,
     `export ${PROFILE_ENV}='${profile ?? "default"}'`,
-    `export CLAUDE_CODE_OAUTH_TOKEN="$(security find-generic-password -s '${claudeService}' -w)"`,
+    `export CLAUDE_CODE_OAUTH_TOKEN="$(${secretReadShell(claudeService)})"`,
     // Every account the loop may switch to on a limit; the start one first.
     ...accountExportLines(accounts),
-    `export GH_TOKEN="$(security find-generic-password -s '${config.keychain.githubToken}' -w)"`,
+    `export GH_TOKEN="$(${secretReadShell(config.keychain.githubToken)})"`,
     ...telemetry,
     // Further secrets a repo declares: read the same way, one line each.
     ...secretExportLines(config.keychain.sandboxSecrets),
@@ -467,7 +474,7 @@ function loopCommand(
     ...secretGuardLines(config.keychain.sandboxSecrets, LOOP_LOG_PATH),
     ...secretGuardLines(config.keychain.notifySecrets, LOOP_LOG_PATH, "notifySecrets"),
     ...webhookExportLines(config, LOOP_LOG_PATH),
-    `caffeinate -is '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
+    `${keepAwakePrefix()} '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
   ].join("\n");
 }
 

@@ -17,7 +17,7 @@ const config = normalizeConfig({
 });
 
 test("the tmux command reads one Keychain entry per secret into a launcher-private variable", () => {
-  assert.deepEqual(secretExportLines(config.keychain.sandboxSecrets), [
+  assert.deepEqual(secretExportLines(config.keychain.sandboxSecrets, "sandboxSecrets", "darwin"), [
     `export SANDCASTLE_SECRET_TURSO_TOKEN="$(security find-generic-password -s 'skill.turso.token' -w)"`,
     `export SANDCASTLE_SECRET_OPENAI_API_KEY="$(security find-generic-password -s 'skill.openai.key' -w)"`,
   ]);
@@ -60,7 +60,7 @@ test("notify secrets travel under their own prefix and leave the process environ
     project: "demo",
     keychain: { githubToken: "g", notifySecrets: { NTFY_TOPIC: "sandcastle.ntfy.topic" } },
   });
-  assert.deepEqual(secretExportLines(withNotify.keychain.notifySecrets, "notifySecrets"), [
+  assert.deepEqual(secretExportLines(withNotify.keychain.notifySecrets, "notifySecrets", "darwin"), [
     `export SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC="$(security find-generic-password -s 'sandcastle.ntfy.topic' -w)"`,
   ]);
   const guard = secretGuardLines(withNotify.keychain.notifySecrets, "log", "notifySecrets");
