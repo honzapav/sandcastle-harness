@@ -320,7 +320,11 @@ function checkSandbox(config: HarnessConfig): void {
 
 function checkDocker(config: HarnessConfig): void {
   if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
-    throw new StartError("Docker daemon is not running: start Docker Desktop and retry.");
+    throw new StartError(
+      secretPlatform() === "linux"
+        ? "Docker daemon is not reachable: start it (systemctl start docker) and check that this user is in the docker group (log in again after usermod)."
+        : "Docker daemon is not running: start Docker Desktop and retry.",
+    );
   }
   if (!existsSync(DOCKERFILE_PATH)) {
     throw new StartError(
