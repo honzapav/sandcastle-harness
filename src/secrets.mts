@@ -1,4 +1,5 @@
 import type { HarnessConfig } from "./config.mts";
+import { type SecretPlatform, secretPlatform, secretReadShell } from "./secretstore.mts";
 
 // Extra secrets for the agent. A repo whose tests need a credential beyond
 // the two tokens (a database token, an API key) names it under
@@ -38,10 +39,11 @@ export function secretEnvName(name: string, kind: SecretKind = "sandboxSecrets")
 export function secretExportLines(
   secrets: Record<string, string>,
   kind: SecretKind = "sandboxSecrets",
+  platform: SecretPlatform = secretPlatform(),
 ): string[] {
   return Object.entries(secrets).map(
     ([name, service]) =>
-      `export ${secretEnvName(name, kind)}="$(security find-generic-password -s '${service}' -w)"`,
+      `export ${secretEnvName(name, kind)}="$(${secretReadShell(service, platform)})"`,
   );
 }
 

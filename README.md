@@ -735,6 +735,22 @@ the entry, and the supervisor puts the value into the agent environment
 under `<NAME>` (container env in Docker, process env in host mode). The
 values are never in `config.json`, in argv or in `loop.log`.
 
+### Linux
+
+On Linux the `keychain.*` service names are file names: each secret is a
+file in `${XDG_CONFIG_HOME:-~/.config}/sandcastle/secrets/<service>`
+(directory 0700, file 0600, one value, a trailing newline is dropped). The
+tmux command reads them with `cat` the way it reads the Keychain on macOS,
+and a missing or empty file fails `start` the same way. Add one:
+
+```sh
+install -d -m 700 ~/.config/sandcastle/secrets
+(umask 077; read -rs v && printf %s "$v" > ~/.config/sandcastle/secrets/sandcastle.me.github-pat)
+```
+
+The loop keeps the machine awake with `systemd-inhibit` instead of
+`caffeinate`. Docker Engine must be reachable by the user (`docker` group).
+
 ### The agent's clone
 
 Sandcastle bind-mounts the git dir of the repo it works on into the container,

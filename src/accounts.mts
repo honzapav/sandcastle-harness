@@ -1,5 +1,6 @@
 import type { SwitchAccountAt } from "./config.mts";
 import { waitUntilMs } from "./limit.mts";
+import { type SecretPlatform, secretPlatform, secretReadShell } from "./secretstore.mts";
 
 // The Claude accounts a loop runs on. The loop never runs on extra usage:
 // Claude Code's stream says, at every API call, how full the subscription
@@ -21,12 +22,15 @@ export function accountTokenEnv(name: string): string {
  * per account. Only the start account is guarded there; an account whose
  * token comes back empty is skipped by the supervisor, with a log line.
  */
-export function accountExportLines(accounts: { name: string; service: string }[]): string[] {
+export function accountExportLines(
+  accounts: { name: string; service: string }[],
+  platform: SecretPlatform = secretPlatform(),
+): string[] {
   return [
     `export ${ACCOUNTS_ENV}='${accounts.map((account) => account.name).join(",")}'`,
     ...accounts.map(
       (account) =>
-        `export ${accountTokenEnv(account.name)}="$(security find-generic-password -s '${account.service}' -w)"`,
+        `export ${accountTokenEnv(account.name)}="$(${secretReadShell(account.service, platform)})"`,
     ),
   ];
 }

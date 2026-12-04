@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { HarnessConfig } from "./config.mts";
 import type { Notifier, NotifyEvent } from "./notify.mts";
+import { type SecretPlatform, secretPlatform, secretReadShell } from "./secretstore.mts";
 
 // Loop events as signed JSON POSTs, the second target next to the notify
 // command. A service that mirrors loops (asana-github-sync, `POST
@@ -196,11 +197,15 @@ export function takeWebhookSecret(env: NodeJS.ProcessEnv = process.env): string 
  * Shell lines for the tmux command: the secret is read there like the tokens,
  * and an empty one fails the start instead of posting unsigned events.
  */
-export function webhookExportLines(config: HarnessConfig, logPath: string): string[] {
+export function webhookExportLines(
+  config: HarnessConfig,
+  logPath: string,
+  platform: SecretPlatform = secretPlatform(),
+): string[] {
   if (!config.webhook) return [];
   const service = config.webhook.secretKeychainService;
   return [
-    `export ${WEBHOOK_SECRET_ENV}="$(security find-generic-password -s '${service}' -w)"`,
+    `export ${WEBHOOK_SECRET_ENV}="$(${secretReadShell(service, platform)})"`,
     `if [ -z "$${WEBHOOK_SECRET_ENV}" ]; then`,
     `  echo 'Keychain read failed inside the tmux session for the webhook secret (${service}); unlock the login keychain and rerun sandcastle-loop start' | tee -a ${logPath} >&2`,
     "  exit 1",

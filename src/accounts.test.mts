@@ -190,10 +190,13 @@ test("without the list the single start token is the one account", () => {
 
 test("the launcher reads every account's token inside the tmux command", () => {
   assert.deepEqual(
-    accountExportLines([
-      { name: "tempo", service: "s.tempo" },
-      { name: "osobni", service: "s.osobni" },
-    ]),
+    accountExportLines(
+      [
+        { name: "tempo", service: "s.tempo" },
+        { name: "osobni", service: "s.osobni" },
+      ],
+      "darwin",
+    ),
     [
       `export ${ACCOUNTS_ENV}='tempo,osobni'`,
       `export SANDCASTLE_CLAUDE_TOKEN_TEMPO="$(security find-generic-password -s 's.tempo' -w)"`,
