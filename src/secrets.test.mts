@@ -60,9 +60,12 @@ test("notify secrets travel under their own prefix and leave the process environ
     project: "demo",
     keychain: { githubToken: "g", notifySecrets: { NTFY_TOPIC: "sandcastle.ntfy.topic" } },
   });
-  assert.deepEqual(secretExportLines(withNotify.keychain.notifySecrets, "notifySecrets", "darwin"), [
-    `export SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC="$(security find-generic-password -s 'sandcastle.ntfy.topic' -w)"`,
-  ]);
+  assert.deepEqual(
+    secretExportLines(withNotify.keychain.notifySecrets, "notifySecrets", "darwin"),
+    [
+      `export SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC="$(security find-generic-password -s 'sandcastle.ntfy.topic' -w)"`,
+    ],
+  );
   const guard = secretGuardLines(withNotify.keychain.notifySecrets, "log", "notifySecrets");
   assert.match(guard[1], /notifySecrets\.NTFY_TOPIC \(sandcastle\.ntfy\.topic\)/);
   const env: NodeJS.ProcessEnv = { SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC: "t-1", OTHER: "x" };
