@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.26.0
+
+- The loop runs on Linux. Each `keychain.*` service name is a file in `${XDG_CONFIG_HOME:-~/.config}/sandcastle/secrets/<service>` (directory 0700, file 0600), read the way the Keychain is read on macOS; a missing or empty file fails `start` with the commands to add it. The machine is kept awake with `systemd-inhibit` instead of `caffeinate`, and a Docker daemon the user cannot reach names the `docker` group. macOS behaves as before.
+- Secret names in `keychain.*` must be plain words (`[A-Za-z0-9._-]`, starting with a letter or digit).
+
 ## 0.25.0
 
 - Theme selection knows the predecessor rule the prompt states. A predecessor is an issue named in a dependency phrase (`depends on`, `blocked by`, `waits for`, `závisí na`, `čeká na`) in the issue body, a tracking issue line or the `Blocked by` column of a tracking table; it counts as open while the issue is open or a PR from another branch that closes it is still open. A theme with no workable issue is skipped without a branch push, draft PR or agent run, and the log says what it waits for; its issues stay ready. One module (`src/predecessors.mts`) holds the rule and the prompt takes the phrases from it.
