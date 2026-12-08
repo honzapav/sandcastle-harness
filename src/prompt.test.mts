@@ -104,7 +104,7 @@ test("a repo written for another instruction file is told to read it once", () =
   assert.match(prompt, /Read `AGENTS\.md` once, at the start of the iteration/);
   assert.match(
     prompt,
-    /The instructions file \(`AGENTS\.md`\) is not documentation: never edit it unless the issue asks for it\./,
+    /The instructions file \(`AGENTS\.md`\) is not documentation: edit it only when the issue asks for it\./,
   );
   assert.doesNotMatch(prompt, /CLAUDE\.md/);
 });
@@ -278,7 +278,7 @@ test("the fix prompt names the PRs, the round and the hand-off that ends the rou
   assert.match(prompt, /fix round 1 of 2/);
   assert.match(prompt, /findings left is marked ready for review and left to the merge pass/);
   assert.doesNotMatch(prompt, /needs-human/);
-  assert.match(prompt, /never push to `develop`/);
+  assert.match(prompt, /do not push to `develop`/);
   assert.match(prompt, /`RALPH: fix\(review\): <summary>`/);
   assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);
   assert.ok(prompt.includes(FIX_DONE_SIGNAL));
@@ -531,7 +531,7 @@ test("the theme filter finds an issue older than the 100 newest", {
 test("the agent stops at the end of the theme, not of the backlog", () => {
   const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
   assert.match(prompt, /issue of this branch's theme whose predecessors/);
-  assert.match(prompt, /Never pick an issue outside the theme/);
+  assert.match(prompt, /or an issue outside the theme/);
   assert.match(prompt, /issue is left in this branch's theme/);
   assert.doesNotMatch(prompt, /They never limit the scope/);
 });

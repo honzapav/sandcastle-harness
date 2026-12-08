@@ -5,6 +5,7 @@ import { EGRESS_PORT, type EgressConfig, isEgressHost } from "./egress.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
+import { DEFAULT_MAIN_BRANCH } from "./settings.mts";
 import type { TelemetryConfig } from "./telemetry.mts";
 import type { WebhookConfig } from "./webhook.mts";
 
@@ -243,7 +244,7 @@ const DEFAULTS = {
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
   instructionsFile: "CLAUDE.md",
-  mainBranch: "main",
+  mainBranch: DEFAULT_MAIN_BRANCH,
   requireMain: true,
   harnessUpdates: "latest" as HarnessUpdates,
 };

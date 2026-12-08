@@ -807,7 +807,7 @@ export async function runSupervisor(
   // sandbox start, host: in the private config dir).
   if (config.sandbox === "host") {
     mkdirSync(claudeHome, { recursive: true });
-    writeSettings(claudeHome, config.autoCompactWindow);
+    writeSettings(claudeHome, config.autoCompactWindow, config.mainBranch);
   }
   // Docker mode: the container's only way out is the allowlist proxy
   // (egress.mts), up before every agent run; what it refused is summed into
@@ -863,7 +863,13 @@ export async function runSupervisor(
       ? []
       : [
           { command: "gh auth setup-git" },
-          { command: provisionSettingsCommand(config.autoCompactWindow) },
+          {
+            command: provisionSettingsCommand(
+              config.autoCompactWindow,
+              undefined,
+              config.mainBranch,
+            ),
+          },
         ];
   // An agent that edits code (an issue iteration, a fix round) also gets the
   // repo's setup. Sandcastle's default hook timeout is 60 s; a cold `npm ci`
