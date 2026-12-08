@@ -1,4 +1,4 @@
-FROM node:22-bookworm
+FROM node:24-bookworm
 
 # Base tooling. Add the repo's build dependencies below (Rust, Python, DB
 # clients, ...) so the agent never spends iterations installing them.

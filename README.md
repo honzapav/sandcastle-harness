@@ -69,7 +69,26 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
    per repo; a PAT shared between loops silently gives every loop the same
    permissions.
 
-4. Start it. There is no install step: `bootstrap.sh` finds node (nvm
+4. Claude Code hooks for the repo (optional, the same for interactive
+   sessions and the loop): copy `templates/claude-hooks/post-edit-biome.mjs`
+   and `stop-verify.mjs` unchanged to `<repo>/.claude/hooks/` and merge
+   `templates/claude-hooks/settings-fragment.json` into the committed
+   `<repo>/.claude/settings.json`. The PostToolUse hook runs
+   `biome check --write` on the edited file only (a no-op without a local
+   Biome) and returns what it could not fix with exit 2. The Stop hook runs
+   the repo's quick check when the working tree has changes: the
+   `verify:quick` script of `package.json` or `{"command": "..."}` in
+   `.claude/hooks/verify.json`. The command is taken from the committed
+   version (`HEAD`), so an uncommitted edit by the agent cannot change which
+   command the hook runs (the check still runs the working tree's code and
+   tests, with the same trust as the gate); write `verify:quick` with the tools themselves (`tsc --noEmit &&
+   vitest run`), not `npm run ...`, which would read the working-tree
+   `package.json`. A loop whose `prompt.project.md` already runs the gate
+   sets `"sandboxEnv": { "CLAUDE_STOP_VERIFY": "off" }` in `config.json`, so
+   the gate does not run twice. Keep the repo copies identical to the
+   templates; exclude `.claude/hooks` from Biome if its formatting differs.
+
+5. Start it. There is no install step: `bootstrap.sh` finds node (nvm
    included, which a non-interactive ssh shell does not have on `PATH`) and
    runs `npm ci` when `.sandcastle/node_modules` is missing, and the launcher
    builds the Docker image when it is missing or older than
@@ -296,6 +315,13 @@ The one-issue rule does not depend on the model keeping it:
   `<promise>ISSUE_DONE</promise>` and stop." Reading, searching and running
   the gate stay allowed. This catches what the stream cannot: Claude Code
   reports no `Edit` calls in its stream.
+- What only the human does is denied for the whole session, in every phase:
+  `gh pr merge`, `gh release`, `git tag <name>`, force pushes (`--force`,
+  `--force-with-lease`, `-f`, `+<refspec>`) and pushes to `mainBranch`
+  (`git push origin main`, `HEAD:main`). The same settings carry them as
+  `permissions.deny` rules, and the close guard refuses them by regex too,
+  which also catches them inside a compound command. The settings hold no
+  `allow` rules.
 - An issue that two consecutive iterations pick and do not close gets the
   `labels.blocked` label, a comment naming those iterations and an
   `issue-blocked` notification. The prompt's issue list leaves labelled issues

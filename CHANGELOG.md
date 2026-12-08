@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The agent's Claude Code settings deny what only the human does, for the whole session and in every phase: `gh pr merge`, `gh release`, `git tag <name>`, force pushes and pushes to `mainBranch`. They are `permissions.deny` rules in the settings the harness writes, and the close guard refuses the same commands by regex, also inside a compound command. Before, these were only rules in the prompt.
+- `templates/Dockerfile` starts from `node:24-bookworm`, the Node version CI runs on. An existing repo changes the `FROM` line of its `.sandcastle/Dockerfile`; the next `start` rebuilds the image.
+- `templates/claude-hooks/`: the shared PostToolUse Biome hook and Stop hook for a repo's `.claude/settings.json` (README -> Set up a repo, step 4). A loop whose prompt runs the gate turns the Stop hook off with `"sandboxEnv": { "CLAUDE_STOP_VERIFY": "off" }`.
+- `prompt/core.md` is shorter: rules stated twice are stated once, and rules the close guard or the deny rules enforce are one sentence each.
+
 ## 0.26.0
 
 - The loop runs on Linux. Each `keychain.*` service name is a file in `${XDG_CONFIG_HOME:-~/.config}/sandcastle/secrets/<service>` (directory 0700, file 0600), read the way the Keychain is read on macOS; a missing or empty file fails `start` with the commands to add it. The machine is kept awake with `systemd-inhibit` instead of `caffeinate`, and a Docker daemon the user cannot reach names the `docker` group. macOS behaves as before.

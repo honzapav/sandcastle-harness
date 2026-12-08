@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 // Claude Code settings the harness owns inside the sandbox. The container
 // inherits nothing from the loop machine, so whatever the agent must obey has
 // to be written there at every start: the close guard that ends an
-// iteration's work when its issue is closed, and the context budget.
+// iteration's work when its issue is closed and refuses what is the human's
+// (merge, tag, release, force push, push to the main branch), the same
+// refusals as permission deny rules, and the context budget.
 //
 // `bashOutputMaxChars` is deliberately absent: Claude Code's default of
 // 30 000 characters is the ceiling this harness wants, and a project whose
@@ -27,6 +29,36 @@ export function closeGuardScript(): string {
 /** Percentage of the context window at which Claude Code compacts by itself. */
 export const DEFAULT_AUTO_COMPACT_WINDOW = 25;
 
+/** Branch the deny rules protect when the config names none. */
+export const DEFAULT_MAIN_BRANCH = "main";
+
+/**
+ * Permission deny rules for what only the human does. The close guard refuses
+ * the same commands by regex, which also catches them inside a compound
+ * command or with the flags in another order.
+ */
+export function denyRules(mainBranch: string = DEFAULT_MAIN_BRANCH): string[] {
+  return [
+    "Bash(gh pr merge*)",
+    "Bash(gh release *)",
+    "Bash(git tag *)",
+    // Force flags anywhere among the arguments. The space before `-f` and `+`
+    // keeps a branch name like `feat-fix` from matching.
+    "Bash(git push --force*)",
+    "Bash(git push *--force*)",
+    "Bash(git push -f*)",
+    "Bash(git push * -f*)",
+    "Bash(git push * +*)",
+    `Bash(git push origin ${mainBranch}*)`,
+    `Bash(git push * origin ${mainBranch}*)`,
+  ];
+}
+
+/** Single-quoted for `sh`: the main branch is passed to the guard as an argument. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 /**
  * settings.json content. `hookPath` is what the shell running the hook sees,
  * so `$HOME`-relative in the container and absolute in host mode.
@@ -34,14 +66,19 @@ export const DEFAULT_AUTO_COMPACT_WINDOW = 25;
  * starts: with a 1M window, the default 25 compacts around 750k instead of
  * near the top, where a compaction costs a full re-read of the context.
  */
-export function claudeSettings(hookPath: string, autoCompactWindow: number = DEFAULT_AUTO_COMPACT_WINDOW): Record<string, unknown> {
+export function claudeSettings(
+  hookPath: string,
+  autoCompactWindow: number = DEFAULT_AUTO_COMPACT_WINDOW,
+  mainBranch: string = DEFAULT_MAIN_BRANCH,
+): Record<string, unknown> {
   return {
     autoCompactWindow,
+    permissions: { deny: denyRules(mainBranch) },
     hooks: {
       PreToolUse: [
         {
           matcher: "Bash|Edit|Write|MultiEdit|NotebookEdit",
-          hooks: [{ type: "command", command: `node "${hookPath}"` }],
+          hooks: [{ type: "command", command: `node "${hookPath}" ${shellQuote(mainBranch)}` }],
         },
       ],
     },
@@ -57,8 +94,14 @@ function base64(content: string): string {
  * travel base64-encoded: they contain quotes, newlines and `$`, and the
  * sandbox runs the command through `sh -c`.
  */
-export function provisionSettingsCommand(autoCompactWindow?: number, dir: string = SANDBOX_SETTINGS_DIR): string {
-  const settings = base64(`${JSON.stringify(claudeSettings(`${dir}/${HOOK_FILENAME}`, autoCompactWindow), null, 2)}\n`);
+export function provisionSettingsCommand(
+  autoCompactWindow?: number,
+  dir: string = SANDBOX_SETTINGS_DIR,
+  mainBranch?: string,
+): string {
+  const settings = base64(
+    `${JSON.stringify(claudeSettings(`${dir}/${HOOK_FILENAME}`, autoCompactWindow, mainBranch), null, 2)}\n`,
+  );
   const hook = base64(closeGuardScript());
   return [
     `mkdir -p ${dir}`,
@@ -71,11 +114,18 @@ export function provisionSettingsCommand(autoCompactWindow?: number, dir: string
  * Host mode: the agent's Claude config dir is a directory on the loop machine
  * (`.sandcastle/claude-home/`), so the same two files are written directly.
  */
-export function writeSettings(dir: string, autoCompactWindow?: number): string {
+export function writeSettings(
+  dir: string,
+  autoCompactWindow?: number,
+  mainBranch?: string,
+): string {
   const target = resolve(dir);
   mkdirSync(target, { recursive: true });
   const hookPath = join(target, HOOK_FILENAME);
   writeFileSync(hookPath, closeGuardScript());
-  writeFileSync(join(target, SETTINGS_FILENAME), `${JSON.stringify(claudeSettings(hookPath, autoCompactWindow), null, 2)}\n`);
+  writeFileSync(
+    join(target, SETTINGS_FILENAME),
+    `${JSON.stringify(claudeSettings(hookPath, autoCompactWindow, mainBranch), null, 2)}\n`,
+  );
   return hookPath;
 }
