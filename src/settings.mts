@@ -20,7 +20,7 @@ const HOOK_SOURCE = fileURLToPath(new URL("../hooks/close-guard.mjs", import.met
 export const HOOK_FILENAME = "close-guard.mjs";
 export const SETTINGS_FILENAME = "settings.json";
 /** Claude Code's settings directory inside the container ($HOME-relative). */
-export const SANDBOX_SETTINGS_DIR = "$HOME/.claude";
+const SANDBOX_SETTINGS_DIR = "$HOME/.claude";
 
 export function closeGuardScript(): string {
   return readFileSync(HOOK_SOURCE, "utf8");
