@@ -9,8 +9,11 @@
 // Independently of the close, what only the human does is denied for the
 // whole session: merging a PR, tagging, releases, force pushes and pushes to
 // the main branch (the first argument, `main` when absent). The harness also
-// writes these as permission deny rules; the regexes here also catch them
-// inside a compound command or with the flags in another order.
+// writes these as permission deny rules; the hook reads the command the way
+// the shell will, so it also catches them inside a compound command, a
+// command substitution, `bash -c`, with quoted arguments or the flags in
+// another order, and lets a mere mention in a quoted message, a heredoc body
+// or a comment through.
 //
 // Claude Code passes the event as JSON on stdin and reads the decision as
 // JSON on stdout. State is a marker file per session id, because every tool
@@ -21,27 +24,430 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
-const CLOSE_RE = /gh\s+issue\s+close/;
-const BASH_DENIED = [/git\s+commit/, /git\s+push/, CLOSE_RE];
 const REASON = "This iteration's issue is closed. Output <promise>ISSUE_DONE</promise> and stop.";
-
 const MAIN_BRANCH = process.argv[2] || "main";
-const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-// A command starts at the beginning, after a newline, `;`, `&`, `|` or `(`,
-// optionally after environment assignments; a mention inside a quoted commit
-// message or a comment does not count.
-const AT_START = String.raw`(?:^|[\n;&|(])\s*(?:\w+=\S*\s+)*`;
-const PUSH_ARGS = String.raw`git\s+push\b[^\n;&|]*\s`;
-const HUMAN_ONLY = [
-  String.raw`gh\s+pr\s+merge\b`,
-  String.raw`gh\s+release\b`,
-  String.raw`git\s+tag\s+\S`,
-  // --force, --force-with-lease, -f or a combined short flag with f, +refspec
-  String.raw`${PUSH_ARGS}(?:--force|-[A-Za-z]*f[A-Za-z]*\b|\+\S)`,
-  // to the main branch, also as <src>:<main> or refs/heads/<main>
-  String.raw`${PUSH_ARGS}(?:\S*:)?(?:refs/heads/)?${escapeRe(MAIN_BRANCH)}(?=\s|$|[;&|)])`,
-].map((pattern) => new RegExp(AT_START + pattern));
 const HUMAN_REASON = `Merging, tagging, releases, force pushes and pushes to ${MAIN_BRANCH} are the human's: push your own branch and leave the rest to the human.`;
+const UNREADABLE_REASON =
+  "The guard could not read this command. Run the commands one by one, without nesting.";
+
+// --- Reading the command ----------------------------------------------------
+//
+// A small reader for the shell grammar that matters here: words after quote
+// removal, split into simple commands at `;`, `&`, `|`, newlines and
+// parentheses. Quoted text, heredoc bodies and comments stay data; command
+// substitutions (`$(…)`, backticks, `<(…)`, also inside double quotes and
+// unquoted heredocs) run, so their contents become commands of their own.
+
+/** Index of the backtick closing the one before `from`, or the end. */
+function backtickEnd(text, from) {
+  let i = from;
+  while (i < text.length && text[i] !== "`") i += text[i] === "\\" ? 2 : 1;
+  return Math.min(i, text.length);
+}
+
+/** Reads the commands of a nested piece of script into `out`. */
+function readNested(text, out) {
+  new Reader(text, out).run(false);
+}
+
+/** Runs every command substitution in text that is otherwise data. */
+function readSubstitutions(text, out) {
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "\\") i += 2;
+    else if (text.startsWith("$(", i)) i = new Reader(text, out, i + 2).run(true);
+    else if (text[i] === "`") {
+      const end = backtickEnd(text, i + 1);
+      readNested(text.slice(i + 1, end), out);
+      i = end + 1;
+    } else i += 1;
+  }
+}
+
+const CHARACTER_HANDLERS = {
+  "\\": (r) => r.escaped(),
+  "'": (r) => r.singleQuoted(),
+  '"': (r) => r.doubleQuoted(),
+  "`": (r) => r.backtick(),
+  $: (r) => r.dollar(),
+  "#": (r) => r.comment(),
+  "\n": (r) => r.newline(),
+  " ": (r) => r.space(),
+  "\t": (r) => r.space(),
+  ";": (r) => r.separator(),
+  "|": (r) => r.separator(),
+  "&": (r) => r.ampersand(),
+  "(": (r) => r.open(),
+  ")": (r, closing) => r.close(closing),
+  "<": (r) => r.redirection(),
+  ">": (r) => r.redirection(),
+};
+
+class Reader {
+  constructor(src, out, start = 0) {
+    this.src = src;
+    this.out = out;
+    this.i = start;
+    this.words = [];
+    this.word = "";
+    this.inWord = false;
+    this.quoted = false;
+    // What the next word is: an argument (null), a redirection target to
+    // drop ("drop") or a heredoc delimiter ({ strip }).
+    this.target = null;
+    this.heredocs = [];
+    this.parens = 0;
+  }
+
+  /** Reads to the end, or past the `)` closing a substitution. Returns the index after it. */
+  run(closing) {
+    let done = false;
+    while (!done && this.i < this.src.length) {
+      const handler = CHARACTER_HANDLERS[this.src[this.i]];
+      done = handler ? handler(this, closing) === true : this.append(this.src[this.i], 1);
+    }
+    this.endCommand();
+    return this.i;
+  }
+
+  append(text, advance) {
+    this.word += text;
+    this.inWord = true;
+    this.i += advance;
+    return false;
+  }
+
+  endWord() {
+    if (!this.inWord) return;
+    const target = this.target;
+    this.target = null;
+    if (target === null) this.words.push(this.word);
+    else if (target !== "drop")
+      this.heredocs.push({ delimiter: this.word, strip: target.strip, expand: !this.quoted });
+    this.word = "";
+    this.inWord = false;
+    this.quoted = false;
+  }
+
+  endCommand() {
+    this.endWord();
+    if (this.words.length > 0) this.out.push(this.words);
+    this.words = [];
+  }
+
+  escaped() {
+    if (this.src[this.i + 1] === "\n") this.i += 2;
+    else {
+      this.quoted = true;
+      this.append(this.src[this.i + 1] ?? "", 2);
+    }
+  }
+
+  singleQuoted() {
+    const end = this.src.indexOf("'", this.i + 1);
+    const stop = end < 0 ? this.src.length : end;
+    this.quoted = true;
+    this.append(this.src.slice(this.i + 1, stop), stop + 1 - this.i);
+  }
+
+  doubleQuoted() {
+    this.quoted = true;
+    this.append("", 1);
+    while (this.i < this.src.length && this.src[this.i] !== '"') this.doubleQuotedChar();
+    this.i += 1;
+  }
+
+  doubleQuotedChar() {
+    const next = this.src[this.i + 1];
+    if (this.src[this.i] === "\\" && next !== undefined && '$`"\\\n'.includes(next))
+      this.append(next === "\n" ? "" : next, 2);
+    else if (this.src[this.i] === "`") this.backtick();
+    else if (this.src.startsWith("$(", this.i)) this.dollar();
+    else this.append(this.src[this.i], 1);
+  }
+
+  backtick() {
+    const end = backtickEnd(this.src, this.i + 1);
+    readNested(this.src.slice(this.i + 1, end), this.out);
+    this.append("", end + 1 - this.i);
+  }
+
+  dollar() {
+    const next = this.src[this.i + 1];
+    if (next === "(") this.substitution(this.i + 2);
+    else if (next === "'") this.ansiQuoted();
+    else this.append("$", 1);
+  }
+
+  substitution(start) {
+    this.i = new Reader(this.src, this.out, start).run(true);
+    this.inWord = true;
+  }
+
+  ansiQuoted() {
+    this.quoted = true;
+    this.append("", 2);
+    while (this.i < this.src.length && this.src[this.i] !== "'") {
+      const backslash = this.src[this.i] === "\\";
+      this.append(this.src[this.i + (backslash ? 1 : 0)] ?? "", backslash ? 2 : 1);
+    }
+    this.i += 1;
+  }
+
+  comment() {
+    if (this.inWord) return this.append("#", 1);
+    const end = this.src.indexOf("\n", this.i);
+    this.i = end < 0 ? this.src.length : end;
+    return false;
+  }
+
+  newline() {
+    this.endCommand();
+    this.i += 1;
+    for (const heredoc of this.heredocs) this.heredocBody(heredoc);
+    this.heredocs = [];
+  }
+
+  heredocBody({ delimiter, strip, expand }) {
+    let body = "";
+    while (this.i < this.src.length) {
+      const end = this.src.indexOf("\n", this.i);
+      const stop = end < 0 ? this.src.length : end;
+      const line = this.src.slice(this.i, stop);
+      this.i = stop + 1;
+      if ((strip ? line.replace(/^\t+/, "") : line) === delimiter) break;
+      body += `${line}\n`;
+    }
+    if (expand) readSubstitutions(body, this.out);
+  }
+
+  space() {
+    this.endWord();
+    this.i += 1;
+  }
+
+  separator() {
+    this.endCommand();
+    this.i += 1;
+  }
+
+  ampersand() {
+    if (this.src[this.i + 1] !== ">") return this.separator();
+    this.endWord();
+    this.i += 1;
+    return this.redirection();
+  }
+
+  open() {
+    this.parens += 1;
+    this.separator();
+  }
+
+  close(closing) {
+    this.separator();
+    if (this.parens === 0) return closing;
+    this.parens -= 1;
+    return false;
+  }
+
+  redirection() {
+    if (this.src[this.i + 1] === "(") {
+      this.endWord();
+      return this.substitution(this.i + 2);
+    }
+    // A file descriptor number in front belongs to the operator.
+    if (this.inWord && !this.quoted && /^\d+$/.test(this.word)) this.inWord = false;
+    this.word = this.inWord ? this.word : "";
+    this.endWord();
+    if (this.src.startsWith("<<<", this.i)) return this.redirectTo("drop", 3);
+    if (this.src.startsWith("<<", this.i)) {
+      const strip = this.src[this.i + 2] === "-";
+      return this.redirectTo({ strip }, strip ? 3 : 2);
+    }
+    let length = 1;
+    while ("<>&|".includes(this.src[this.i + length] ?? "_")) length += 1;
+    return this.redirectTo("drop", length);
+  }
+
+  redirectTo(target, length) {
+    this.target = target;
+    this.i += length;
+  }
+}
+
+// --- Judging the commands ---------------------------------------------------
+
+const NONE = Object.freeze({ human: false, close: false, work: false });
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const KEYWORDS = new Set([
+  "!",
+  "{",
+  "}",
+  "if",
+  "then",
+  "else",
+  "elif",
+  "fi",
+  "do",
+  "done",
+  "while",
+  "until",
+]);
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+// Commands that run their operand as a command, with the options that take a value.
+const WRAPPERS = {
+  env: ["-u", "--unset", "-C", "--chdir"],
+  command: [],
+  builtin: [],
+  exec: ["-a"],
+  nohup: [],
+  stdbuf: [],
+  time: ["-f", "-o"],
+  nice: ["-n", "--adjustment"],
+  sudo: ["-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"],
+  timeout: ["-s", "--signal", "-k", "--kill-after"],
+  xargs: ["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"],
+};
+// Positional operands a wrapper reads before the command (the duration of timeout).
+const WRAPPER_OPERANDS = { timeout: 1 };
+const GIT_VALUE_OPTIONS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+]);
+const GH_VALUE_OPTIONS = new Set(["-R", "--repo"]);
+const PUSH_VALUE_OPTIONS = new Set(["--push-option", "--repo", "--receive-pack", "--exec"]);
+// Long push options that overwrite remote history or push every branch, main included.
+const PUSH_HUMAN_OPTIONS = /^--(?:force(?!-if-includes)|mirror|all|branches)(?:$|[-=])/;
+
+const basename = (path) => path.slice(path.lastIndexOf("/") + 1);
+
+/** Everything a script would run, judged. */
+function inspect(script, depth = 0) {
+  const found = { ...NONE };
+  if (depth > 8) throw new Error("nested too deep");
+  const commands = [];
+  new Reader(script, commands).run(false);
+  for (const words of commands) {
+    const verdict = inspectCommand(words, depth);
+    found.human ||= verdict.human;
+    found.close ||= verdict.close;
+    found.work ||= verdict.work;
+  }
+  return found;
+}
+
+function inspectCommand(words, depth) {
+  const command = unwrap(words);
+  if (command.script !== undefined) return inspect(command.script, depth + 1);
+  const tool = TOOLS[basename(command.words[0] ?? "")];
+  return tool ? tool(command.words.slice(1)) : NONE;
+}
+
+/** The command a simple command really runs: its words, or a script for a shell or eval. */
+function unwrap(words) {
+  let args = words;
+  for (;;) {
+    while (args.length > 0 && (KEYWORDS.has(args[0]) || ASSIGNMENT.test(args[0])))
+      args = args.slice(1);
+    const name = basename(args[0] ?? "");
+    if (name === "eval") return { script: args.slice(1).join(" ") };
+    if (SHELLS.has(name)) return shellScript(args.slice(1));
+    if (!Object.hasOwn(WRAPPERS, name)) return { words: args };
+    args = wrapped(name, args.slice(1));
+  }
+}
+
+/** The script of `bash -c '…'`; a shell running a file is not read. */
+function shellScript(args) {
+  let command = false;
+  let i = 0;
+  while (/^[-+]/.test(args[i] ?? "")) {
+    command ||= /^-[A-Za-z]*c/.test(args[i]);
+    i += /^[-+]o$/.test(args[i]) ? 2 : 1;
+  }
+  return command && args[i] !== undefined ? { script: args[i] } : { words: [] };
+}
+
+function wrapped(name, args) {
+  let operands = WRAPPER_OPERANDS[name] ?? 0;
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i];
+    if (arg === "--") return args.slice(i + 1);
+    // `command -v git` only prints where git is.
+    if (name === "command" && /^-[A-Za-z]*[vV]/.test(arg)) return [];
+    if (!arg.startsWith("-") && operands-- <= 0) break;
+    i += WRAPPERS[name].includes(arg) ? 2 : 1;
+  }
+  return args.slice(i);
+}
+
+function inspectGit(args) {
+  let i = 0;
+  while (args[i]?.startsWith("-")) i += GIT_VALUE_OPTIONS.has(args[i]) ? 2 : 1;
+  const rest = args.slice(i + 1);
+  if (args[i] === "push") return { ...NONE, work: true, human: pushIsHumans(rest) };
+  if (args[i] === "commit") return { ...NONE, work: true };
+  if (args[i] === "tag") return { ...NONE, human: rest.length > 0 };
+  return NONE;
+}
+
+function inspectGh(args) {
+  const [group, action] = positionals(args, GH_VALUE_OPTIONS);
+  return {
+    ...NONE,
+    human: (group === "pr" && action === "merge") || group === "release",
+    close: group === "issue" && action === "close",
+  };
+}
+
+const TOOLS = { git: inspectGit, gh: inspectGh };
+
+function positionals(args, valueOptions) {
+  const found = [];
+  for (let i = 0; i < args.length; i += valueOptions.has(args[i]) ? 2 : 1)
+    if (!args[i].startsWith("-")) found.push(args[i]);
+  return found;
+}
+
+/** A force push, or a push that writes the main branch. */
+function pushIsHumans(args) {
+  const operands = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--") {
+      operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (!arg.startsWith("-") || arg === "-") operands.push(arg);
+    else if (arg.startsWith("--")) {
+      if (PUSH_HUMAN_OPTIONS.test(arg)) return true;
+      if (PUSH_VALUE_OPTIONS.has(arg)) i += 1;
+    } else if (shortPushFlags(arg).force) return true;
+    else if (shortPushFlags(arg).takesNext) i += 1;
+  }
+  // The first operand is the remote, the rest are refspecs.
+  return operands.slice(1).some(refspecIsHumans);
+}
+
+/** A cluster like `-uf` or `-o value`: whether it forces and whether `-o` reads the next word. */
+function shortPushFlags(arg) {
+  const cluster = arg.slice(1);
+  const option = cluster.indexOf("o");
+  const flags = option < 0 ? cluster : cluster.slice(0, option);
+  return { force: flags.includes("f"), takesNext: option === cluster.length - 1 };
+}
+
+/** `+src:dst` forces; a destination of main or refs/heads/main writes main. */
+function refspecIsHumans(refspec) {
+  if (refspec.startsWith("+")) return true;
+  const destination = refspec.slice(refspec.lastIndexOf(":") + 1);
+  return destination.replace(/^refs\/heads\//, "") === MAIN_BRANCH;
+}
 
 function readStdin() {
   const chunks = [];
@@ -84,11 +490,20 @@ const tool = String(payload.tool_name ?? "");
 const command = String(payload.tool_input?.command ?? "");
 const closed = existsSync(marker);
 
-if (tool === "Bash" && HUMAN_ONLY.some((pattern) => pattern.test(command))) deny(HUMAN_REASON);
+let found = NONE;
+if (tool === "Bash") {
+  try {
+    found = inspect(command);
+  } catch {
+    deny(UNREADABLE_REASON);
+  }
+}
+
+if (found.human) deny(HUMAN_REASON);
 
 if (!closed) {
   // The close itself is allowed, and it arms the guard for the rest of the session.
-  if (tool === "Bash" && CLOSE_RE.test(command)) {
+  if (found.close) {
     try {
       writeFileSync(marker, new Date().toISOString());
     } catch {
@@ -98,6 +513,5 @@ if (!closed) {
   allow();
 }
 
-if (EDIT_TOOLS.has(tool)) deny();
-if (tool === "Bash" && BASH_DENIED.some((pattern) => pattern.test(command))) deny();
+if (EDIT_TOOLS.has(tool) || found.close || found.work) deny();
 allow();

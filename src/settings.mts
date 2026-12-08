@@ -33,9 +33,9 @@ export const DEFAULT_AUTO_COMPACT_WINDOW = 25;
 export const DEFAULT_MAIN_BRANCH = "main";
 
 /**
- * Permission deny rules for what only the human does. The close guard refuses
- * the same commands by regex, which also catches them inside a compound
- * command or with the flags in another order.
+ * Permission deny rules for what only the human does. They match the raw
+ * command text, so quoting or nesting slips past them; the close guard refuses
+ * the same commands after reading them the way the shell does.
  */
 export function denyRules(mainBranch: string = DEFAULT_MAIN_BRANCH): string[] {
   return [
@@ -51,6 +51,11 @@ export function denyRules(mainBranch: string = DEFAULT_MAIN_BRANCH): string[] {
     "Bash(git push * +*)",
     `Bash(git push origin ${mainBranch}*)`,
     `Bash(git push * origin ${mainBranch}*)`,
+    // <src>:<main>, exactly, so a branch like `main-old` stays allowed.
+    `Bash(git push *:${mainBranch})`,
+    `Bash(git push *:${mainBranch} *)`,
+    `Bash(git push *:refs/heads/${mainBranch})`,
+    `Bash(git push *:refs/heads/${mainBranch} *)`,
   ];
 }
 

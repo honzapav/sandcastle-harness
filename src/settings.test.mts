@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   claudeSettings,
   closeGuardScript,
@@ -15,13 +16,14 @@ import {
   writeSettings,
 } from "./settings.mts";
 
-// The hook is run for real, with fake Claude Code payloads on stdin. Every
-// case gets its own session id and therefore its own marker file.
+// The hook is run for real, from its source file so coverage sees it, with
+// fake Claude Code payloads on stdin. Every case gets its own session id and
+// therefore its own marker file in the case's own TMPDIR.
+
+const HOOK_PATH = fileURLToPath(new URL("../hooks/close-guard.mjs", import.meta.url));
 
 function hookDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "settings-"));
-  writeFileSync(join(dir, HOOK_FILENAME), closeGuardScript());
-  return dir;
+  return mkdtempSync(join(tmpdir(), "settings-"));
 }
 
 function runHook(
@@ -29,7 +31,7 @@ function runHook(
   payload: unknown,
   args: string[] = [],
 ): { stdout: string; status: number | null } {
-  const result = spawnSync(process.execPath, [join(dir, HOOK_FILENAME), ...args], {
+  const result = spawnSync(process.execPath, [HOOK_PATH, ...args], {
     input: JSON.stringify(payload),
     encoding: "utf8",
     env: { ...process.env, TMPDIR: dir },
@@ -94,7 +96,7 @@ test("another session is not affected, and a payload the guard cannot read allow
   const dir = hookDir();
   runHook(dir, call("s4", "Bash", { command: "gh issue close 14" }));
   assert.equal(runHook(dir, call("s5", "Edit", { file_path: "a.ts" })).stdout, "");
-  const broken = spawnSync(process.execPath, [join(dir, HOOK_FILENAME)], {
+  const broken = spawnSync(process.execPath, [HOOK_PATH], {
     input: "not json",
     encoding: "utf8",
     env: { ...process.env, TMPDIR: dir },
@@ -133,6 +135,10 @@ test("settings deny merging, tagging, releases, force pushes and pushes to the m
     "Bash(git push * +*)",
     "Bash(git push origin main*)",
     "Bash(git push * origin main*)",
+    "Bash(git push *:main)",
+    "Bash(git push *:main *)",
+    "Bash(git push *:refs/heads/main)",
+    "Bash(git push *:refs/heads/main *)",
   ]);
   // Only deny rules: the harness never widens what the agent may do.
   assert.deepEqual(Object.keys(settings.permissions), ["deny"]);
@@ -202,6 +208,94 @@ test("the guard lets ordinary pushes, tag listings and mentions in messages thro
       command,
     );
   }
+});
+
+// Expected decisions were checked against real bash: the same commands run with
+// stub git and gh that log the argv bash hands them.
+const reason = (dir: string, session: string, command: string): string => {
+  const { stdout } = runHook(dir, call(session, "Bash", { command }));
+  return stdout === "" ? "allow" : denial(stdout).permissionDecisionReason;
+};
+
+test("the guard reads quoting, escapes and nesting the way the shell does", () => {
+  const dir = hookDir();
+  for (const command of [
+    'git push origin "HEAD:main"',
+    "git push origin 'HEAD:main'",
+    'git push origin HEAD:ma"in"',
+    "git push origin HEAD:ma\\in",
+    "git push origin $'HEAD:main'",
+    'git push "origin" "main"',
+    'git push origin "+backlog/issue-3"',
+    'git push origin backlog/issue-3 "--force"',
+    "git push origin :main",
+    "git push origin --delete main",
+    "git push --mirror origin",
+    "git push --all origin",
+    "git -C . push origin main",
+    "git -c core.x=1 push origin main",
+    "/usr/bin/git push origin main",
+    "git push origin \\\n  main",
+    "bash -c 'git push origin main'",
+    'sh -lc "git push origin HEAD:main"',
+    "eval 'git push origin main'",
+    "echo $(git push origin main)",
+    'echo "$(gh pr merge 3)"',
+    "echo `git tag v1`",
+    "cat <<EOF\n$(git push origin main)\nEOF",
+    "cat <<EOF\ntext\nEOF\ngit push origin main",
+    "npm test 2>&1 && git push origin main",
+    "(cd sub && git push origin main)",
+    "{ git push origin main; }",
+    "if true; then gh pr merge 3; fi",
+    "env GH_TOKEN=x gh pr merge 3",
+    "command git push origin main",
+    "nohup git push origin main",
+    "nice -n 5 git tag v1",
+    "gh pr --repo o/r merge 3",
+    "gh -R o/r release list",
+  ]) {
+    assert.match(reason(dir, "q1", command), /are the human's/, command);
+  }
+});
+
+test("a mention in quotes, a heredoc body or a comment is data, not a command", () => {
+  const dir = hookDir();
+  for (const command of [
+    'git commit -m "docs: policy; git tag v1 is forbidden"',
+    'git commit -m "see (gh pr merge) && git push origin main"',
+    "cat <<EOF\ngh pr merge is forbidden\nEOF",
+    "cat <<'EOF'\n$(git push origin main)\nEOF",
+    "cat <<-EOF\n\tgit tag v1\n\tEOF\necho done",
+    "cat <<EOF > notes.md\ngit push origin main; gh release create\nEOF\ngit push origin feature",
+    "echo gh issue close 3 # gh pr merge",
+    "# git push origin main\necho hi",
+    'echo "a \\" b; gh pr merge 3"',
+    "git log --grep='git push origin main'",
+    "printf '%s\\n' \"git push origin main\" > script.sh",
+    "npm test >log 2>&1; git push origin feature",
+    "git push -o force origin feature",
+    "git push --force-if-includes origin feature",
+    "command -v git",
+  ]) {
+    assert.equal(reason(dir, "q2", command), "allow", command);
+  }
+});
+
+test("only a close that runs arms the guard, wherever in the command it is", () => {
+  const dir = hookDir();
+  runHook(dir, call("q3", "Bash", { command: "echo 'gh issue close 3'" }));
+  runHook(dir, call("q3", "Bash", { command: 'git commit -m "then gh issue close 3"' }));
+  assert.equal(reason(dir, "q3", "git push origin feature"), "allow");
+  runHook(dir, call("q3", "Bash", { command: "npm test && bash -c 'gh issue close 3'" }));
+  assert.match(reason(dir, "q3", "echo $(git commit -m x)"), /ISSUE_DONE/);
+  assert.equal(reason(dir, "q3", 'echo "git commit"'), "allow");
+});
+
+test("a command nested too deep to read is denied", () => {
+  const dir = hookDir();
+  const nested = `${"eval ".repeat(12)}true`;
+  assert.match(reason(dir, "q4", nested), /could not read this command/);
 });
 
 test("with another main branch the guard protects that one", () => {

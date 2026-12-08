@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The agent's Claude Code settings deny what only the human does, for the whole session and in every phase: `gh pr merge`, `gh release`, `git tag <name>`, force pushes and pushes to `mainBranch`. They are `permissions.deny` rules in the settings the harness writes, and the close guard refuses the same commands by regex, also inside a compound command. Before, these were only rules in the prompt.
+- The agent's Claude Code settings deny what only the human does, for the whole session and in every phase: `gh pr merge`, `gh release`, `git tag <name>`, force pushes and pushes to `mainBranch`. They are `permissions.deny` rules in the settings the harness writes, and the close guard refuses the same commands after reading them the way the shell does: quoted (`git push origin "HEAD:main"`), inside a compound command, a command substitution or `bash -c`; a mention in a quoted commit message, a heredoc body or a comment stays allowed. Before, these were only rules in the prompt.
 - `templates/Dockerfile` starts from `node:24-bookworm`, the Node version CI runs on. An existing repo changes the `FROM` line of its `.sandcastle/Dockerfile`; the next `start` rebuilds the image.
 - `templates/claude-hooks/`: the shared PostToolUse Biome hook and Stop hook for a repo's `.claude/settings.json` (README -> Set up a repo, step 4). A loop whose prompt runs the gate turns the Stop hook off with `"sandboxEnv": { "CLAUDE_STOP_VERIFY": "off" }`.
 - `prompt/core.md` is shorter: rules stated twice are stated once, and rules the close guard or the deny rules enforce are one sentence each.

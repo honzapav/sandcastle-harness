@@ -319,9 +319,11 @@ The one-issue rule does not depend on the model keeping it:
   `gh pr merge`, `gh release`, `git tag <name>`, force pushes (`--force`,
   `--force-with-lease`, `-f`, `+<refspec>`) and pushes to `mainBranch`
   (`git push origin main`, `HEAD:main`). The same settings carry them as
-  `permissions.deny` rules, and the close guard refuses them by regex too,
-  which also catches them inside a compound command. The settings hold no
-  `allow` rules.
+  `permissions.deny` rules, and the close guard refuses them too. It reads
+  the command the way the shell does, so it also catches them quoted, inside
+  a compound command, a command substitution or `bash -c`, and lets a mere
+  mention in a quoted message, a heredoc body or a comment through. The
+  settings hold no `allow` rules.
 - An issue that two consecutive iterations pick and do not close gets the
   `labels.blocked` label, a comment naming those iterations and an
   `issue-blocked` notification. The prompt's issue list leaves labelled issues
