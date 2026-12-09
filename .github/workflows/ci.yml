@@ -5,29 +5,49 @@ on:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  checks:
-    name: Lint, typecheck, test
+  # Standard CI (honzapav/ci-recipe): install, Biome, typecheck, tests, and the
+  # security scans Gitleaks, Semgrep and zizmor. Fallow runs in its own job below.
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    uses: honzapav/ci-recipe/.github/workflows/ci.yml@fa3e476101612d55a0769530f6c9bec9b5bf2699 # v1.2.0
+    with:
+      node-version: '24'
+      # Biome only on files the PR touches; existing files predate the config.
+      biome-scope: changed
+      typecheck-command: npm run typecheck
+      test-command: npm test
+      fallow: false
+
+  # Fallow scores complexity against real coverage (tests under c8) instead of
+  # assuming every function is untested; the recipe's Fallow has no coverage input.
+  fallow:
+    name: Fallow (coverage)
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
           cache: npm
       - run: npm ci
-      # Biome only on files the PR touches; existing files predate the config.
-      - if: github.event_name == 'pull_request'
-        run: npx biome ci --changed --since=origin/${{ github.base_ref }} --no-errors-on-unmatched
-      - run: npm run typecheck
-      # The tests, run under c8: fallow scores complexity against real
-      # coverage instead of assuming every function is untested.
       - run: npm run coverage
       # Fails only on dead code, complexity or duplication the PR introduces.
-      - if: github.event_name == 'pull_request'
-        run: npx -y fallow@3.28.0 audit --base origin/${{ github.base_ref }} --coverage coverage/coverage-final.json
+      - env:
+          BASE_REF: ${{ github.base_ref }}
+        run: npx -y fallow@3.28.0 audit --base "origin/$BASE_REF" --coverage coverage/coverage-final.json
