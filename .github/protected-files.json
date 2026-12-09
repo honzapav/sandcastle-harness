@@ -1,0 +1,34 @@
+{
+  "$comment": "Protected paths for honzapav/ci-recipe (protected-files.yml). Read from the base branch. The loop works on this repo itself, so the sandbox boundary (egress proxy, secrets, git dir isolation, trusted authors, the agent's deny rules and close guard), the loop's own config, the templates installed into other repos, the gate configs (Biome, Fallow, tsconfig) and all of .github change only with a human's label; package.json scripts may only shrink.",
+  "approval": [
+    ".github/**",
+    "biome.json",
+    ".fallowrc.json",
+    "tsconfig.json",
+    "src/egress.mts",
+    "src/egress-proxy.mjs",
+    "src/egress-proxy.d.mts",
+    "src/secrets.mts",
+    "src/secretstore.mts",
+    "src/settings.mts",
+    "src/agentrepo.mts",
+    "src/authors.mts",
+    "hooks/**",
+    "templates/**",
+    "bin/**",
+    ".sandcastle/config.json",
+    ".sandcastle/Dockerfile",
+    ".claude/settings.json",
+    ".claude/hooks/**"
+  ],
+  "shrinkOnly": [
+    {
+      "path": "package.json",
+      "key": "scripts"
+    },
+    {
+      "path": ".sandcastle/package.json",
+      "key": "scripts"
+    }
+  ]
+}
