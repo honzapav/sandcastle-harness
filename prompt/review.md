@@ -48,6 +48,7 @@ Give each issue a PR closes to its own subagent (the `Agent` tool, several calls
 
 - Read-only on the code. The only writes you make are the PR review, issue comments and new issues.
 - Never close an issue, never remove a label, never edit another agent's issue body.
+- The agent instruction files ({{INSTRUCTION_PATHS}}) are changed only by a human. Never ask for a change to them and never count a missing update of them as a finding. A diff that changes one of them is a `blocking` finding: the change is reverted and the rule goes in the PR body under `Návrh pravidla`. A rule you think is missing or wrong is a `minor` note starting with `Návrh pravidla:`.
 - Run the project's gate yourself once if a claim in the PR body depends on it; do not rerun it per finding.
 - Keep the review short enough to be read in full. Findings first, why each one is wrong in one or two sentences.
 

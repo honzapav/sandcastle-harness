@@ -87,12 +87,23 @@ function projectSection(config: HarnessConfig, repoRoot: string): string {
 }
 
 /** Claude Code injects CLAUDE.md into the context by itself; any other instruction file the agent has to open. */
-export const CLAUDE_INSTRUCTIONS_FILE = "CLAUDE.md";
+const CLAUDE_INSTRUCTIONS_FILE = "CLAUDE.md";
 
 function instructionsNote(file: string): string {
   if (file === CLAUDE_INSTRUCTIONS_FILE)
     return `\`${file}\` is already in your context; do not read it again.`;
   return `Read \`${file}\` once, at the start of the iteration: it is the repo's instruction file (dev loop, conventions, security rules, gotchas) and nothing puts it in your context for you.`;
+}
+
+/** Files that steer the agents. Only a human changes them; the agent proposes a rule in the PR body. */
+const ALWAYS_INSTRUCTION_FILES = ["CLAUDE.md", "AGENTS.md"];
+
+function instructionPaths(file: string): string {
+  const files = [
+    ...ALWAYS_INSTRUCTION_FILES,
+    ...(ALWAYS_INSTRUCTION_FILES.includes(file) ? [] : [file]),
+  ];
+  return `${files.map((f) => `\`${f}\``).join(", ")} (in any directory) and anything under \`.claude/\``;
 }
 
 /** The batch PR the harness keeps, when it keeps one: `opened` when it opened the draft this start. */
@@ -140,6 +151,7 @@ function placeholderValues(
     TRUSTED_JQ: trustedJqDef(trusted),
     INSTRUCTIONS_FILE: config.instructionsFile,
     INSTRUCTIONS_NOTE: instructionsNote(config.instructionsFile),
+    INSTRUCTION_PATHS: instructionPaths(config.instructionsFile),
     LABEL_READY: config.labels.ready,
     LABEL_TRACKING: config.labels.tracking,
     LABEL_HUMAN_ONLY: config.labels.humanOnly,
