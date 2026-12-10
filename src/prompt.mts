@@ -87,7 +87,7 @@ function projectSection(config: HarnessConfig, repoRoot: string): string {
 }
 
 /** Claude Code injects CLAUDE.md into the context by itself; any other instruction file the agent has to open. */
-export const CLAUDE_INSTRUCTIONS_FILE = "CLAUDE.md";
+const CLAUDE_INSTRUCTIONS_FILE = "CLAUDE.md";
 
 function instructionsNote(file: string): string {
   if (file === CLAUDE_INSTRUCTIONS_FILE)
@@ -96,7 +96,7 @@ function instructionsNote(file: string): string {
 }
 
 /** Files that steer the agents. Only a human changes them; the agent proposes a rule in the PR body. */
-export const ALWAYS_INSTRUCTION_FILES = ["CLAUDE.md", "AGENTS.md"];
+const ALWAYS_INSTRUCTION_FILES = ["CLAUDE.md", "AGENTS.md"];
 
 function instructionPaths(file: string): string {
   const files = [
