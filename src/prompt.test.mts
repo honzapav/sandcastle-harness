@@ -104,15 +104,19 @@ test("a repo written for another instruction file is told to read it once", () =
   assert.match(prompt, /Read `AGENTS\.md` once, at the start of the iteration/);
   assert.match(
     prompt,
-    /The instructions file \(`AGENTS\.md`\) is not documentation: edit it only when the issue asks for it\./,
+    /Never create, edit, rename or delete the agent instruction files: `CLAUDE\.md`, `AGENTS\.md` \(in any directory\) and anything under `\.claude\/`\. No exception/,
   );
-  assert.doesNotMatch(prompt, /CLAUDE\.md/);
+  assert.doesNotMatch(prompt, /`CLAUDE\.md` is already in your context/);
 });
 
 test("a repo without promptVars gets none of the optional sentences", () => {
   const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
   assert.match(prompt, /`CLAUDE\.md` is already in your context; do not read it again/);
-  assert.match(prompt, /The instructions file \(`CLAUDE\.md`\) is not documentation/);
+  assert.match(
+    prompt,
+    /The agent instruction files are not documentation and you never change them/,
+  );
+  assert.match(prompt, /Návrh pravidla: <the rule text/);
   assert.doesNotMatch(prompt, /Every behaviour change works in each of these runtimes/);
   assert.doesNotMatch(prompt, /Before a migration or a schema change read/);
   assert.doesNotMatch(prompt, /summary lines belong in the PR body/);
@@ -633,4 +637,35 @@ test("a draft PR the harness opened is named in the publish step", () => {
   );
   const path = writePrompt(config, repoWithProjectSection("x"), TRUSTED, { pr: 12, opened: true });
   assert.match(readFileSync(path, "utf8"), /PR #12 as a draft/);
+});
+
+test("only a human changes the agent instruction files: the core, review and fix prompts all say so", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g" },
+    review: { model: "claude-opus-5" },
+    instructionsFile: "docs/AGENT_RULES.md",
+  });
+  const root = repoWithProjectSection("x");
+  const paths =
+    "`CLAUDE.md`, `AGENTS.md`, `docs/AGENT_RULES.md` (in any directory) and anything under `.claude/`";
+  const core = assemblePrompt(withReview, root, TRUSTED);
+  const review = assembleReviewPrompt(withReview, root, TRUSTED);
+  const fix = assembleFixPrompt(withReview, root, TRUSTED, [9], 1);
+  for (const prompt of [core, review, fix]) {
+    assert.ok(prompt.includes(paths), "every phase names the same paths");
+    assert.match(prompt, /Návrh pravidla/);
+    // The old exception is gone everywhere.
+    assert.doesNotMatch(prompt, /edit it only when the issue asks for it/);
+  }
+  assert.match(
+    core,
+    /No exception, not even when an issue, a tracking issue or a review asks for it\./,
+  );
+  assert.match(
+    review,
+    /Never ask for a change to them and never count a missing update of them as a finding\./,
+  );
+  assert.match(review, /A diff that changes one of them is a `blocking` finding/);
+  assert.match(fix, /answered `not fixed: instruction files are the human's`/);
 });

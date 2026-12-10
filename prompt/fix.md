@@ -31,6 +31,7 @@ You are the implementing agent in fix round {{FIX_ROUND}} of {{FIX_ROUNDS}}. The
 
 - Scope is the findings. No new features, no refactors the review did not ask for, no issue other than the PRs' own. Replacing a heuristic a finding exposed (step 1) is part of the fix, not a refactor.
 - Do not close or reopen an issue, remove a label or file issues for the findings; merges, tags and releases are the human's (the harness denies them).
+- Never create, edit, rename or delete the agent instruction files: {{INSTRUCTION_PATHS}}. A finding that asks for a change to them is answered `not fixed: instruction files are the human's`, and the rule goes in the PR body under `Návrh pravidla` (the rule text and why). A change to them already on the branch is reverted, with its rule moved there.
 - Subagents (the `Agent` tool) may take a finding each when they touch different files. The gate, the commits, the push and the comments are yours.
 - Tests wait for a signal, an event or an injected clock, not for a fixed sleep.
 - Run every command and every subagent in the foreground (no `run_in_background`): nothing here notifies you when a background job ends. Nobody reads your turn until it ends.
