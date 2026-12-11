@@ -33,6 +33,8 @@ Then read each PR's checks: `gh pr checks <PR>`, waiting for pending ones with `
 
 A suppression the PR adds is a `major` finding unless the PR body or a comment next to it says why it is needed: a `biome-ignore`, `eslint-disable`, `fallow-ignore`, `@ts-expect-error` or `# type: ignore`, a skipped or `.only` test, a lowered threshold. Find them in the added lines of the diff.
 
+A comment the PR adds that says what the code does, repeats a name or type, or carries the code's history or origin (links to issues and PRs, how it was before) is a `minor` finding; a comment carries only a reason the code cannot show.
+
 Then verify each PR body. Every claim in it that names a command, a number or a test run: run that command yourself and compare. A claim whose line you cannot reproduce is a finding, not a detail.
 
 Give each issue a PR closes to its own subagent (the `Agent` tool, several calls in one message, never `run_in_background`). Brief it in full, since it does not see your context: the issue number, the PR number, the two axes, that it does not run the gate (you run it once), and that it returns findings with their evidence, not file dumps. When a subagent reports back, check its evidence before you accept a finding. The review, the issues you file and the signal stay yours.
