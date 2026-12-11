@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.28.0
+
+- `prompt/core.md`: a code comment carries only a reason the code cannot show (a constraint of an external system, a security assumption, an invariant, a deliberately unintuitive choice); no what-it-does, no names or types, no history or origin of the code and no issue or PR links. `prompt/review.md` reports an added comment that breaks the rule as `minor`.
+
 ## 0.27.0
 
 - The agent never changes the agent instruction files: `CLAUDE.md`, `AGENTS.md` (in any directory), the configured `instructionsFile` and anything under `.claude/`, in every phase and with no exception, also when an issue or a review asks for it. A missing or wrong rule goes in the PR body under `Návrh pravidla` for the human to decide. The review never asks for an instruction-file update and treats a change to one as `blocking`; the fix answers such a finding `not fixed` and reverts a change already on the branch. Before, the core allowed an edit when the issue asked for it, and the review could ask for one.
