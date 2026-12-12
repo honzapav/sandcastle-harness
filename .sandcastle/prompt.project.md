@@ -1,3 +1,7 @@
+## Interactive only
+
+This repo changes only in interactive sessions with its owner (`docs/adr/0001-repo-jen-v-interaktivni-session.md`). No loop and no queue agent works here. If you are running in a loop, change nothing, comment on the issue that the repo is interactive-only and end the iteration.
+
 ## Gate
 
 `npm test && npm run typecheck && npx biome ci --changed --since=origin/main --no-errors-on-unmatched` (node test runner over `src/*.test.mts`, then `tsc --noEmit`, then Biome on the files the branch changes, as CI runs it). Nothing is committed while it is red.

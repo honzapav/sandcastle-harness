@@ -17,6 +17,15 @@ extra usage or hits a limit is aborted, its account is set aside until the
 reset, and the loop goes on on the next account; only when every account is
 out does it wait, for the earliest reset (see Claude accounts and limits).
 
+## Changes to this repo
+
+This repo changes only in interactive sessions with its owner: no loop and no
+queue agent works on the harness itself, and the AI queue runner refuses to
+start either here. Every pull request needs the owner's approval before it
+merges (`.github/protected-files.json` lists every path under `approval`).
+The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
+`templates/` and the rest of this README describe the loop in other repos.
+
 ## Set up a repo
 
 1. Files in `<repo>/.sandcastle/`:
