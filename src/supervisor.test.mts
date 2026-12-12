@@ -786,12 +786,13 @@ test("docker mode keeps the container sandbox and gh auth setup-git", async () =
   const commands = (seen.hooks?.sandbox?.onSandboxReady ?? []).map(
     (h: { command: string }) => h.command,
   );
-  assert.equal(commands[0], "gh auth setup-git");
+  // One hook: Sandcastle starts hooks at once, the setup must run in order.
+  assert.equal(commands.length, 1);
+  assert.match(commands[0], /^\(gh auth setup-git\) && \(mkdir -p \$HOME\/\.claude && /);
   // The container gets the harness's Claude Code settings (the close guard).
-  assert.match(commands[1], /^mkdir -p \$HOME\/\.claude && /);
-  assert.match(commands[1], /\$HOME\/\.claude\/settings\.json/);
-  assert.match(commands[1], /\$HOME\/\.claude\/close-guard\.mjs/);
-  assert.equal(commands[2], "npm ci");
+  assert.match(commands[0], /\$HOME\/\.claude\/settings\.json/);
+  assert.match(commands[0], /\$HOME\/\.claude\/close-guard\.mjs/);
+  assert.match(commands[0], / && \(npm ci\)$/);
   assert.ok(!existsSync(join(root, ".sandcastle", "claude-home")));
 });
 

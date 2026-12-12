@@ -98,6 +98,7 @@ import {
 import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
 import { secretEnvForAgent, takeNotifySecrets } from "./secrets.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
+import { sequentialSetup } from "./setup.mts";
 import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
 import {
@@ -896,10 +897,10 @@ export async function runSupervisor(
   // repo's setup. Sandcastle's default hook timeout is 60 s; a cold `npm ci`
   // or a first cargo fetch exceeds it and would burn the whole iteration, so
   // setup commands get 10 minutes each.
-  const implementSetup = [
+  const implementSetup = sequentialSetup([
     ...setupCommands,
     ...config.sandboxSetup.map((command) => ({ command, timeoutMs: 600_000 })),
-  ];
+  ]);
 
   type Notify = (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>;
   // Consecutive waits with no agent call finishing in between. A real limit
