@@ -2971,7 +2971,7 @@ test("egress off leaves the container on Docker's default network, without a pro
 const HOOK_URL = "https://hook.test/hooks/loop";
 
 const BATCH_GH_ANSWERS: [string, string][] = [
-  ["api user", "sandcastle-bot"],
+  ["api graphql", "sandcastle-bot"],
   ["repo view --json owner", "honzapav"],
   ["repo view --json nameWithOwner", "honzapav/portuni"],
   ["issue list", "7"],
@@ -3945,4 +3945,91 @@ test("review and fix rounds run on the account the loop switched to", async () =
       "review:tok-osobni",
     ],
   );
+});
+
+// The loop's GitHub identity: startGithubAuth (githubapp.test.mts covers it)
+// decides the agent's GitHub environment, and its failure ends the start.
+
+const APP_CONFIG = {
+  review: false,
+  project: "appproj",
+  keychain: {},
+  githubApp: {
+    slug: "firebird-aiq-agent",
+    appId: "6169637",
+    installationId: "191716787",
+    privateKeyKeychainService: "aiq.github.app.firebird.private-key",
+  },
+  maxRuns: 1,
+};
+
+test("with an App the agent gets the gh config, not a token in its environment", async () => {
+  const root = makeRepoRoot();
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  let asked: unknown;
+  await assert.rejects(
+    runSupervisor(normalizeConfig(APP_CONFIG), root, {
+      ...baseDeps,
+      startGithubAuth: async (config) => {
+        asked = config.githubApp?.slug;
+        return {
+          agentEnv: { GH_TOKEN: "", GH_CONFIG_DIR: "/run/sandcastle-gh" },
+          mounts: [{ hostPath: root, sandboxPath: "/run/sandcastle-gh", readonly: true }],
+          stop: () => {},
+        };
+      },
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(asked, "firebird-aiq-agent");
+  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  assert.equal(sandbox.env.GH_TOKEN, "");
+  assert.equal(sandbox.env.GH_CONFIG_DIR, "/run/sandcastle-gh");
+});
+
+test("a GitHub identity that cannot be set up ends the start before any gh call or run", async () => {
+  const root = makeRepoRoot();
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(normalizeConfig(APP_CONFIG), root, {
+      ...baseDeps,
+      ghOutput: (args) => {
+        ghCalls.push(args);
+        return "";
+      },
+      startGithubAuth: async () => {
+        throw new Error("GitHub issued no token for App firebird-aiq-agent: HTTP 401");
+      },
+      runAgent: async () => assert.fail("no run without a GitHub identity"),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.deepEqual(ghCalls, []);
+});
+
+test("a signal while the token is being issued ends the loop without a notifier", async () => {
+  const root = makeRepoRoot();
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  let stopExit: unknown;
+  await assert.rejects(
+    runSupervisor(normalizeConfig(APP_CONFIG), root, {
+      ...baseDeps,
+      onStopSignal: (handler) => {
+        onStop = handler;
+      },
+      startGithubAuth: async () => {
+        await onStop?.("SIGTERM").catch((e: unknown) => {
+          stopExit = e;
+        });
+        return { agentEnv: {}, mounts: [], stop: () => {} };
+      },
+      runAgent: async () => assert.fail("no run after a stop"),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  assert.ok(stopExit instanceof ExitError && stopExit.code === 143);
 });

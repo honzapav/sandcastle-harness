@@ -18,6 +18,7 @@ import {
   requestedHarnessUpdates,
   resolveClaudeTokenService,
 } from "./config.mts";
+import { GITHUB_APP_KEY_ENV } from "./githubapp.mts";
 import {
   createAnonymousDockerConfig,
   currentDockerHost,
@@ -148,8 +149,13 @@ function checkEnvFile(): void {
   }
 }
 
+/** The Keychain entry of the loop's GitHub identity: the App's private key or the token. */
+function githubService(config: HarnessConfig): string {
+  return config.githubApp?.privateKeyKeychainService ?? (config.keychain.githubToken as string);
+}
+
 function checkKeychain(config: HarnessConfig, claudeService: string): void {
-  const services = [claudeService, config.keychain.githubToken];
+  const services = [claudeService, githubService(config)];
   if (config.telemetry) services.push(config.telemetry.headerKeychainService);
   services.push(...Object.values(config.keychain.sandboxSecrets));
   services.push(...Object.values(config.keychain.notifySecrets));
@@ -456,6 +462,9 @@ function loopCommand(
     throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
   // The OTLP header is a secret and travels like the tokens: read inside the
   // session, never in argv, config or the log.
+  // With an App the launcher hands over its private key; the supervisor
+  // issues the tokens.
+  const githubVar = config.githubApp ? GITHUB_APP_KEY_ENV : "GH_TOKEN";
   const telemetry = config.telemetry
     ? [`export ${HEADER_ENV}="$(${secretReadShell(config.telemetry.headerKeychainService)})"`]
     : [];
@@ -465,13 +474,13 @@ function loopCommand(
     `export CLAUDE_CODE_OAUTH_TOKEN="$(${secretReadShell(claudeService)})"`,
     // Every account the loop may switch to on a limit; the start one first.
     ...accountExportLines(accounts),
-    `export GH_TOKEN="$(${secretReadShell(config.keychain.githubToken)})"`,
+    `export ${githubVar}="$(${secretReadShell(githubService(config))})"`,
     ...telemetry,
     // Further secrets a repo declares: read the same way, one line each.
     ...secretExportLines(config.keychain.sandboxSecrets),
     ...secretExportLines(config.keychain.notifySecrets, "notifySecrets"),
     ...(reviewOnly ? [`export ${REVIEW_ONLY_ENV}=1`] : []),
-    `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$GH_TOKEN" ]; then`,
+    `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$${githubVar}" ]; then`,
     `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
     `  exit 1`,
     `fi`,

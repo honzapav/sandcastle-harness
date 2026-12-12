@@ -52,8 +52,7 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
 
    ```bash
    ssh -t <host> 'security unlock-keychain ~/Library/Keychains/login.keychain-db && \
-     security add-generic-password -U -s sandcastle.claude-code.oauth-token -a "$USER" -w && \
-     security add-generic-password -U -s sandcastle.<project>.github-pat -a "$USER" -w'
+     security add-generic-password -U -s sandcastle.claude-code.oauth-token -a "$USER" -w'
    ```
 
    Claude token: `claude setup-token` under the account the loop should bill.
@@ -62,12 +61,45 @@ out does it wait, for the earliest reset (see Claude accounts and limits).
    the loop starts on, the others are where it goes on a limit. The token carries the account on its own -- the loop never reads a
    `CLAUDE_CONFIG_DIR` profile directory, so which profile minted the token is
    the only thing that decides what it bills.
-   GitHub: a fine-grained PAT with the repo selected under *Only select
-   repositories*, Contents, Issues, Pull requests: read and write, and
-   Actions: read (the batch summary reads failed CI runs with it). A
-   public repo is readable by any PAT, writable only when selected. One PAT
-   per repo; a PAT shared between loops silently gives every loop the same
-   permissions.
+   GitHub: the loop works as the GitHub App of the repo's world. Name it in
+   `.sandcastle/config.json` instead of `keychain.githubToken`:
+
+   ```json
+   "githubApp": {
+     "slug": "firebird-aiq-agent",
+     "appId": "6169637",
+     "installationId": "191716787",
+     "privateKeyKeychainService": "aiq.github.app.firebird.private-key"
+   }
+   ```
+
+   The App needs Contents, Issues and Pull requests: read and write, and
+   Actions, Checks and Metadata: read (the batch summary reads failed CI
+   runs), and an installation that includes the repo. Its private key is
+   one Keychain entry; the AI queue runner's console already stores the
+   world keys as `aiq.github.app.<world>.private-key`, and the loop reads the
+   same entry. To store one yourself, generate the key in the App's settings
+   (*Private keys*, *Generate a private key*) and save the file in one line:
+
+   ```bash
+   security add-generic-password -U -s aiq.github.app.<world>.private-key -a "$USER" \
+     -w "$(base64 -i <downloaded>.pem)" && rm <downloaded>.pem
+   ```
+
+   The value may be the PEM, the PEM without line breaks, base64 of it or
+   the hex `security -w` prints for a value with line breaks. The key stays
+   in the supervisor: it issues the installation token (one hour) and renews
+   it while the loop runs, and the agent only ever sees the token. PRs,
+   commits and comments carry `<slug>[bot]`. To replace a key, generate a new
+   one, store it under the same entry, restart the loop and delete the old
+   key in the App's settings.
+
+   Without an App: `keychain.githubToken` names a Keychain entry
+   (`sandcastle.<project>.github-pat`) holding a fine-grained PAT with the
+   repo selected under *Only select repositories*, Contents, Issues, Pull
+   requests: read and write, and Actions: read. One PAT per repo; a PAT
+   shared between loops silently gives every loop the same permissions.
+   `keychain.githubToken` and `githubApp` exclude each other.
 
 4. Claude Code hooks for the repo (optional, the same for interactive
    sessions and the loop): copy `templates/claude-hooks/post-edit-biome.mjs`
@@ -177,7 +209,9 @@ tokens, as its process environment. What differs:
 - `claude` must be on `PATH` (checked at start), and git's global credential
   helper must be gh (`gh auth setup-git`, once per machine; checked at start).
   gh serves `GH_TOKEN` from the environment, so pushes and PRs use the loop's
-  PAT, not the machine's gh login.
+  PAT, not the machine's gh login. With `githubApp` the agent's
+  `GH_CONFIG_DIR` points at the loop's gh config directory instead, and gh
+  serves the App's current token from there.
 - `sandboxSetup` commands run on the host in the worktree; `gh auth setup-git`
   is not run (it would rewrite the machine's global git config).
 - Docker is not required or checked.
@@ -755,6 +789,21 @@ loop, would be that loop's tokens. Each project has its own socket on top of
 that so `watch`/`stop` never touch another loop. Inside the container the
 tokens arrive as environment (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`); no file
 carries them. A `.sandcastle/.env` with a non-empty value makes `start` refuse.
+
+With `githubApp` the tmux command reads the App's private key instead of a
+GitHub token (`SANDCASTLE_GITHUB_APP_KEY`); the supervisor takes it out of
+its environment before it runs anything, so no child process inherits it.
+An installation token expires after an hour and a container's environment
+cannot change, so the agent gets no `GH_TOKEN`: the supervisor writes the
+token into a gh config directory (`~/.cache/sandcastle/github-app/<project>`,
+0700, files 0600), rewrites it whenever it renews the token, and Docker
+mounts it read-only at `/run/sandcastle-gh` with `GH_CONFIG_DIR` pointing
+there. gh, and git through `gh auth git-credential`, read the current token
+at every call. The supervisor's own gh and git calls read `GH_TOKEN` from
+its environment, which it replaces at each renewal. The directory is
+deleted when the loop ends. A `GITHUB_TOKEN` in the agent's environment (a
+`sandboxSecrets` entry, or the machine's own in host mode) takes precedence
+over that config in gh, so the agent would work as that token instead.
 
 `keychain.sandboxSecrets` travel the same road: the tmux command reads each
 entry with `security find-generic-password` into a launcher-private

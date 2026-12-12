@@ -18,7 +18,10 @@ export function isLogin(value: string): boolean {
 export interface AuthorLookup {
   /** Login of the repo owner (`gh repo view`). */
   owner: () => string | undefined;
-  /** Login of the token the agent runs with (`gh api user`). */
+  /**
+   * Login of the token the agent runs with: GraphQL `viewer`, which an App
+   * installation token may read (`GET /user` it may not); `<slug>[bot]` then.
+   */
   self: () => string | undefined;
 }
 
@@ -27,6 +30,16 @@ export interface TrustedAuthors {
   logins: string[];
   /** One line for loop.log: whose text the agent sees and where the list came from. */
   description: string;
+}
+
+/**
+ * The forms one login takes in gh's JSON. An App's own text shows as
+ * `app/<slug>` (issue and PR authors), bare `<slug>` (comments) or
+ * `<slug>[bot]` (REST); a user's login is the same everywhere.
+ */
+export function loginForms(login: string): string[] {
+  const slug = login.match(/^(?:app\/)?(.+)\[bot\]$/)?.[1];
+  return slug === undefined ? [login] : [slug, `app/${slug}`, `${slug}[bot]`];
 }
 
 /**
@@ -43,7 +56,9 @@ export function resolveTrustedAuthors(
   const self = lookup.self();
   const logins = [
     ...new Set(
-      [...base, ...(self === undefined ? [] : [self])].map((login) => login.toLowerCase()),
+      [...base, ...(self === undefined ? [] : loginForms(self))].map((login) =>
+        login.toLowerCase(),
+      ),
     ),
   ].filter(isLogin);
   const source = configured === undefined ? "the repo owner" : "trustedAuthors";
