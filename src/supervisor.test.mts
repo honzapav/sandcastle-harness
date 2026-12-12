@@ -95,6 +95,8 @@ const baseDeps = {
     throw new ExitError(code);
   },
   sleep: async () => {},
+  // Never the real gh: it would label an issue of whatever repo the tests run in.
+  gh: () => {},
   openPullRequestHeads: () => [] as string[],
   ghOutput: (args: string[]) =>
     args[0] === "api"

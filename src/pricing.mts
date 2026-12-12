@@ -33,8 +33,10 @@ export const DEFAULT_PRICES: Record<string, ModelPrice> = {
   "claude-opus-4-8": { input: 5, output: 25 },
   "claude-opus-4-7": { input: 5, output: 25 },
   "claude-opus-4-6": { input: 5, output: 25 },
+  "claude-opus-4-5": { input: 5, output: 25 },
   "claude-sonnet-5": { input: 2, output: 10 },
   "claude-sonnet-4-6": { input: 3, output: 15 },
+  "claude-sonnet-4-5": { input: 3, output: 15 },
   "claude-haiku-4-5": { input: 1, output: 5 },
   // Claude Code model aliases follow the newest model of each family.
   fable: { input: 10, output: 50 },
@@ -56,6 +58,9 @@ export function resolveModelPrice(
   for (const table of [overrides, DEFAULT_PRICES]) {
     if (table[model]) return table[model];
   }
+  // `opus[1m]`, `claude-sonnet-5[1m]`: the context window suffix is not part of the price's id.
+  const bare = model.replace(/\[[^\]]*\]$/, "");
+  if (bare !== model) return resolveModelPrice(bare, overrides);
   let best: { key: string; price: ModelPrice } | undefined;
   for (const table of [overrides, DEFAULT_PRICES]) {
     for (const [key, price] of Object.entries(table)) {

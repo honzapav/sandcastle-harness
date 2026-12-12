@@ -481,8 +481,31 @@ function pricing(value: unknown): Record<string, ModelPrice> {
   return out;
 }
 
+// The prompt puts these values into shell commands the agent's sandbox runs
+// (`gh issue list --label <ready>`, `git log --grep="<prefix>"`): a space or
+// a shell character in one fails every run at the prompt, so it is refused here.
+function shellWord(value: string, key: string): string {
+  if (!/^[A-Za-z0-9._:/@+-]+$/.test(value))
+    throw new ConfigError(
+      `${key} must be one word of letters, digits and . _ : / @ + - (the prompt uses it in shell commands); got ${JSON.stringify(value)}`,
+    );
+  return value;
+}
+
+function quotedShellText(value: string, key: string): string {
+  if (/[\s"'`$\\]/.test(value))
+    throw new ConfigError(
+      `${key} must not hold whitespace, quotes, a backtick, $ or \\ (the prompt uses it in shell commands); got ${JSON.stringify(value)}`,
+    );
+  return value;
+}
+
 function secretLooking(key: string, where: string): void {
-  if (/TOKEN|SECRET|PASSWORD|KEY$/i.test(key)) {
+  // A whole word of the name, so MAX_THINKING_TOKENS is a setting and GH_TOKEN a secret.
+  if (
+    /(?:^|_)(?:TOKEN|SECRET|PASSWORD|KEY)(?:_|$)/i.test(key) ||
+    /(?:Token|Secret|Password|Key)$/.test(key)
+  ) {
     throw new ConfigError(
       `${where}.${key} looks like a secret; secrets live in the Keychain, not in config.json`,
     );
@@ -746,20 +769,37 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   if (!isRecord(labelsRaw)) throw new ConfigError("labels must be an object");
   rejectUnknownKeys(labelsRaw, KNOWN_KEYS.labels, "labels");
   const labels = {
-    ready: nonEmptyString(labelsRaw.ready, "labels.ready", DEFAULTS.labels.ready),
-    tracking: nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),
-    humanOnly: nonEmptyString(labelsRaw.humanOnly, "labels.humanOnly", DEFAULTS.labels.humanOnly),
-    blocked: nonEmptyString(labelsRaw.blocked, "labels.blocked", DEFAULTS.labels.blocked),
-    agent: nonEmptyString(labelsRaw.agent, "labels.agent", DEFAULTS.labels.agent),
-    closedByAgent: nonEmptyString(
-      labelsRaw.closedByAgent,
-      "labels.closedByAgent",
-      DEFAULTS.labels.closedByAgent,
+    ready: shellWord(
+      nonEmptyString(labelsRaw.ready, "labels.ready", DEFAULTS.labels.ready),
+      "labels.ready",
     ),
-    needsHuman: nonEmptyString(
-      labelsRaw.needsHuman,
+    tracking: shellWord(
+      nonEmptyString(labelsRaw.tracking, "labels.tracking", DEFAULTS.labels.tracking),
+      "labels.tracking",
+    ),
+    humanOnly: shellWord(
+      nonEmptyString(labelsRaw.humanOnly, "labels.humanOnly", DEFAULTS.labels.humanOnly),
+      "labels.humanOnly",
+    ),
+    blocked: shellWord(
+      nonEmptyString(labelsRaw.blocked, "labels.blocked", DEFAULTS.labels.blocked),
+      "labels.blocked",
+    ),
+    agent: shellWord(
+      nonEmptyString(labelsRaw.agent, "labels.agent", DEFAULTS.labels.agent),
+      "labels.agent",
+    ),
+    closedByAgent: shellWord(
+      nonEmptyString(
+        labelsRaw.closedByAgent,
+        "labels.closedByAgent",
+        DEFAULTS.labels.closedByAgent,
+      ),
+      "labels.closedByAgent",
+    ),
+    needsHuman: shellWord(
+      nonEmptyString(labelsRaw.needsHuman, "labels.needsHuman", DEFAULTS.labels.needsHuman),
       "labels.needsHuman",
-      DEFAULTS.labels.needsHuman,
     ),
   };
 
@@ -814,7 +854,10 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     ),
     labels,
     pricing: pricing(raw.pricing),
-    commitPrefix: nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
+    commitPrefix: quotedShellText(
+      nonEmptyString(raw.commitPrefix, "commitPrefix", DEFAULTS.commitPrefix),
+      "commitPrefix",
+    ),
     trustedAuthors: trustedAuthors(raw.trustedAuthors),
     promptVars: promptVars(raw.promptVars),
     promptProject: nonEmptyString(raw.promptProject, "promptProject", DEFAULTS.promptProject),
@@ -823,7 +866,10 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       "instructionsFile",
       DEFAULTS.instructionsFile,
     ),
-    mainBranch: nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
+    mainBranch: shellWord(
+      nonEmptyString(raw.mainBranch, "mainBranch", DEFAULTS.mainBranch),
+      "mainBranch",
+    ),
     requireMain,
     harnessUpdates: harnessUpdates(raw.harnessUpdates),
     review: review(raw.review),
