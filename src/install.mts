@@ -150,3 +150,12 @@ export function followsLatestRelease(
     updates === "latest" && state !== null && state.runningFromInstall && state.source !== null
   );
 }
+
+/** Last non-empty line of a failed command's stderr, for the one-line log. */
+export function lastErrorLine(stderr: string | null | undefined): string | null {
+  const lines = String(stderr ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.at(-1) ?? null;
+}

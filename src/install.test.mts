@@ -11,6 +11,7 @@ import {
   INSTALLED_PACKAGE_JSON,
   installedHarnessVersion,
   installIsStale,
+  lastErrorLine,
   latestReleaseVersion,
   pinnedHarnessVersion,
 } from "./install.mts";
@@ -145,4 +146,13 @@ test("only a latest-mode install from a git source looks for releases", () => {
     JSON.stringify({ name: "@honzapav/sandcastle-harness", version: "0.12.0" }),
   );
   assert.equal(followsLatestRelease(harnessInstallState(root, checkout), "latest"), false);
+});
+
+test("lastErrorLine picks the last non-empty stderr line", () => {
+  assert.equal(
+    lastErrorLine("remote: Repository not found.\nfatal: repository 'x' not found\n\n"),
+    "fatal: repository 'x' not found",
+  );
+  assert.equal(lastErrorLine(""), null);
+  assert.equal(lastErrorLine(undefined), null);
 });

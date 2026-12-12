@@ -47,6 +47,7 @@ import {
   INSTALLED_PACKAGE_JSON,
   installedHarnessVersion,
   installIsStale,
+  lastErrorLine,
   latestReleaseVersion,
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
@@ -279,12 +280,16 @@ function listReleaseTags(source: string): string {
     ["ls-remote", "--tags", "--refs", source.replace(/^git\+/, ""), "v*"],
     {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
       timeout: 30_000,
     },
   );
   if (listed.status === 0) return listed.stdout ?? "";
-  console.log("Could not list harness releases; staying on the installed version.");
+  const reason =
+    lastErrorLine(listed.stderr) ?? (listed.error ? String(listed.error.message) : null);
+  console.log(
+    `Could not list harness releases${reason ? ` (${reason})` : ""}; staying on the installed version.`,
+  );
   return "";
 }
 

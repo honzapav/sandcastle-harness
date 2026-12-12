@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When the launcher cannot list the harness release tags, the log line says why (the last line of git's error output), instead of only that it could not.
+
 ## 0.29.0
 
 - The loop can work as a GitHub App instead of a token: `githubApp` (`slug`, `appId`, `installationId`, `privateKeyKeychainService`) replaces `keychain.githubToken`. The launcher reads the App's private key from the Keychain, the supervisor issues the installation token (one hour) and renews it every time less than 20 minutes are left. The supervisor's own gh and git calls use it as `GH_TOKEN`; the agent reads it from a gh config directory (`~/.cache/sandcastle/github-app/<project>`, mounted read-only at `/run/sandcastle-gh` in Docker), so a run longer than an hour keeps a valid token. PRs, commits and comments carry `<slug>[bot]`. Without `githubApp` the loop runs on `keychain.githubToken` as before; the two exclude each other.
