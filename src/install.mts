@@ -150,3 +150,14 @@ export function followsLatestRelease(
     updates === "latest" && state !== null && state.runningFromInstall && state.source !== null
   );
 }
+
+/** The log line for a failed `git ls-remote` of the release tags, with git's last error line or the spawn error. */
+export function releaseListFailure(stderr: string | null | undefined, error?: Error): string {
+  const lines = String(stderr ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const reason = lines.at(-1) ?? error?.message;
+  const detail = reason ? ` (${reason})` : "";
+  return `Could not list harness releases${detail}; staying on the installed version.`;
+}

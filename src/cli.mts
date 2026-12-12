@@ -48,6 +48,7 @@ import {
   installedHarnessVersion,
   installIsStale,
   latestReleaseVersion,
+  releaseListFailure,
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
@@ -279,12 +280,12 @@ function listReleaseTags(source: string): string {
     ["ls-remote", "--tags", "--refs", source.replace(/^git\+/, ""), "v*"],
     {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
       timeout: 30_000,
     },
   );
   if (listed.status === 0) return listed.stdout ?? "";
-  console.log("Could not list harness releases; staying on the installed version.");
+  console.log(releaseListFailure(listed.stderr, listed.error));
   return "";
 }
 

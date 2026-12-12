@@ -13,6 +13,7 @@ import {
   installIsStale,
   latestReleaseVersion,
   pinnedHarnessVersion,
+  releaseListFailure,
 } from "./install.mts";
 
 test("reads the version tag off the git dependency spec", () => {
@@ -145,4 +146,19 @@ test("only a latest-mode install from a git source looks for releases", () => {
     JSON.stringify({ name: "@honzapav/sandcastle-harness", version: "0.12.0" }),
   );
   assert.equal(followsLatestRelease(harnessInstallState(root, checkout), "latest"), false);
+});
+
+test("releaseListFailure names git's last error line, the spawn error, or nothing", () => {
+  assert.equal(
+    releaseListFailure("remote: Repository not found.\nfatal: repository 'x' not found\n\n"),
+    "Could not list harness releases (fatal: repository 'x' not found); staying on the installed version.",
+  );
+  assert.equal(
+    releaseListFailure("", new Error("spawnSync git ETIMEDOUT")),
+    "Could not list harness releases (spawnSync git ETIMEDOUT); staying on the installed version.",
+  );
+  assert.equal(
+    releaseListFailure(undefined),
+    "Could not list harness releases; staying on the installed version.",
+  );
 });
