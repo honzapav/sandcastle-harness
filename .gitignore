@@ -3,6 +3,7 @@ node_modules/
 .sandcastle/worktrees/
 .sandcastle/node_modules/
 .sandcastle/prompt.generated.md
+.sandcastle/prompt.*.generated.md
 .sandcastle/claude-home/
 coverage/
 .sandcastle/agent-repo/
