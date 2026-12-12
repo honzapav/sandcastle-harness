@@ -151,11 +151,13 @@ export function followsLatestRelease(
   );
 }
 
-/** Last non-empty line of a failed command's stderr, for the one-line log. */
-export function lastErrorLine(stderr: string | null | undefined): string | null {
+/** The log line for a failed `git ls-remote` of the release tags, with git's last error line or the spawn error. */
+export function releaseListFailure(stderr: string | null | undefined, error?: Error): string {
   const lines = String(stderr ?? "")
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
-  return lines.at(-1) ?? null;
+  const reason = lines.at(-1) ?? error?.message;
+  const detail = reason ? ` (${reason})` : "";
+  return `Could not list harness releases${detail}; staying on the installed version.`;
 }

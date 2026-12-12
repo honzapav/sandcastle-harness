@@ -47,8 +47,8 @@ import {
   INSTALLED_PACKAGE_JSON,
   installedHarnessVersion,
   installIsStale,
-  lastErrorLine,
   latestReleaseVersion,
+  releaseListFailure,
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
@@ -285,11 +285,7 @@ function listReleaseTags(source: string): string {
     },
   );
   if (listed.status === 0) return listed.stdout ?? "";
-  const reason =
-    lastErrorLine(listed.stderr) ?? (listed.error ? String(listed.error.message) : null);
-  console.log(
-    `Could not list harness releases${reason ? ` (${reason})` : ""}; staying on the installed version.`,
-  );
+  console.log(releaseListFailure(listed.stderr, listed.error));
   return "";
 }
 

@@ -2,12 +2,6 @@
   "project": "harness",
   "sandbox": "docker",
   "image": "sandcastle:harness",
-  "githubApp": {
-    "slug": "firebird-aiq-agent",
-    "appId": "6169637",
-    "installationId": "191716787",
-    "privateKeyKeychainService": "aiq.github.app.firebird.private-key"
-  },
   "keychain": {
     "claudeToken": "sandcastle.claude-code.oauth-token",
     "claudeTokens": {

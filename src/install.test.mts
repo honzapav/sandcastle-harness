@@ -11,9 +11,9 @@ import {
   INSTALLED_PACKAGE_JSON,
   installedHarnessVersion,
   installIsStale,
-  lastErrorLine,
   latestReleaseVersion,
   pinnedHarnessVersion,
+  releaseListFailure,
 } from "./install.mts";
 
 test("reads the version tag off the git dependency spec", () => {
@@ -148,11 +148,17 @@ test("only a latest-mode install from a git source looks for releases", () => {
   assert.equal(followsLatestRelease(harnessInstallState(root, checkout), "latest"), false);
 });
 
-test("lastErrorLine picks the last non-empty stderr line", () => {
+test("releaseListFailure names git's last error line, the spawn error, or nothing", () => {
   assert.equal(
-    lastErrorLine("remote: Repository not found.\nfatal: repository 'x' not found\n\n"),
-    "fatal: repository 'x' not found",
+    releaseListFailure("remote: Repository not found.\nfatal: repository 'x' not found\n\n"),
+    "Could not list harness releases (fatal: repository 'x' not found); staying on the installed version.",
   );
-  assert.equal(lastErrorLine(""), null);
-  assert.equal(lastErrorLine(undefined), null);
+  assert.equal(
+    releaseListFailure("", new Error("spawnSync git ETIMEDOUT")),
+    "Could not list harness releases (spawnSync git ETIMEDOUT); staying on the installed version.",
+  );
+  assert.equal(
+    releaseListFailure(undefined),
+    "Could not list harness releases; staying on the installed version.",
+  );
 });
