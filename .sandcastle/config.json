@@ -17,6 +17,12 @@
     },
     "notifySecrets": { "NTFY_TOPIC": "sandcastle.ntfy.topic" }
   },
+  "githubApp": {
+    "slug": "firebird-aiq-agent",
+    "appId": "6169637",
+    "installationId": "191716787",
+    "privateKeyKeychainService": "aiq.github.app.firebird.private-key"
+  },
   "branchPrefix": "backlog",
   "maxIterations": 10,
   "maxRuns": 24,
