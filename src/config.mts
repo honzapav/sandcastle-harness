@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isLogin } from "./authors.mts";
 import { EGRESS_PORT, type EgressConfig, isEgressHost } from "./egress.mts";
+import type { GithubAppConfig } from "./githubapp.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
@@ -34,7 +35,8 @@ export interface HarnessConfig {
      * only a Keychain lookup, the agent itself never sees a profile directory.
      */
     claudeTokens: Record<string, string>;
-    githubToken: string;
+    /** GitHub token of the loop; absent when `githubApp` gives it. */
+    githubToken?: string;
     /**
      * Further secrets the agent needs, ENV_NAME -> Keychain service. Read by
      * the launcher inside the tmux command like the tokens and handed to the
@@ -175,6 +177,12 @@ export interface HarnessConfig {
      */
     fixRounds: number;
   };
+  /**
+   * The GitHub App the loop works as, instead of `keychain.githubToken`: the
+   * supervisor issues the App's installation tokens (one hour each) from its
+   * private key and renews them while the loop runs.
+   */
+  githubApp?: GithubAppConfig;
   /** OTLP export of the agent's own metrics and events. Unset: no telemetry. */
   telemetry?: TelemetryConfig;
   /**
@@ -299,6 +307,7 @@ export const KNOWN_KEYS = {
     "requireMain",
     "harnessUpdates",
     "review",
+    "githubApp",
     "telemetry",
     "notify",
     "webhook",
@@ -309,6 +318,7 @@ export const KNOWN_KEYS = {
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
   review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
+  githubApp: ["slug", "appId", "installationId", "privateKeyKeychainService"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
   webhook: ["url", "secretKeychainService"],
   egress: ["enabled", "allow", "hostPorts"],
@@ -537,6 +547,46 @@ function webhook(value: unknown): WebhookConfig | undefined {
   };
 }
 
+function numericId(value: unknown, key: string): string {
+  const id = typeof value === "number" ? String(value) : nonEmptyString(value, key);
+  if (!/^[0-9]+$/.test(id)) throw new ConfigError(`${key} must be a numeric id`);
+  return id;
+}
+
+function githubApp(value: unknown): GithubAppConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value))
+    throw new ConfigError(
+      "githubApp must be an object with slug, appId, installationId and privateKeyKeychainService",
+    );
+  rejectUnknownKeys(value, KNOWN_KEYS.githubApp, "githubApp");
+  const slug = nonEmptyString(value.slug, "githubApp.slug");
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(slug))
+    throw new ConfigError(
+      "githubApp.slug must be the App's slug (lowercase letters, digits, hyphens)",
+    );
+  return {
+    slug,
+    appId: numericId(value.appId, "githubApp.appId"),
+    installationId: numericId(value.installationId, "githubApp.installationId"),
+    privateKeyKeychainService: nonEmptyString(
+      value.privateKeyKeychainService,
+      "githubApp.privateKeyKeychainService",
+    ),
+  };
+}
+
+// One GitHub identity per loop: a token beside an App would leave which one
+// the agent works as to the order of the code.
+function githubToken(value: unknown, app: GithubAppConfig | undefined): string | undefined {
+  if (app === undefined) return nonEmptyString(value, "keychain.githubToken");
+  if (value !== undefined)
+    throw new ConfigError(
+      "keychain.githubToken and githubApp exclude each other: drop keychain.githubToken to work as the App",
+    );
+  return undefined;
+}
+
 function telemetry(value: unknown): TelemetryConfig | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value))
@@ -666,6 +716,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   if (!isRecord(keychainRaw))
     throw new ConfigError("keychain must be an object with claudeToken and githubToken");
   rejectUnknownKeys(keychainRaw, KNOWN_KEYS.keychain, "keychain");
+  const app = githubApp(raw.githubApp);
   const keychain = {
     claudeToken: nonEmptyString(
       keychainRaw.claudeToken,
@@ -673,7 +724,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       "sandcastle.claude-code.oauth-token",
     ),
     claudeTokens: claudeTokens(keychainRaw.claudeTokens),
-    githubToken: nonEmptyString(keychainRaw.githubToken, "keychain.githubToken"),
+    githubToken: githubToken(keychainRaw.githubToken, app),
     sandboxSecrets: secrets(keychainRaw.sandboxSecrets, "sandboxSecrets"),
     notifySecrets: secrets(keychainRaw.notifySecrets, "notifySecrets"),
   };
@@ -763,6 +814,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     requireMain,
     harnessUpdates: harnessUpdates(raw.harnessUpdates),
     review: review(raw.review),
+    githubApp: app,
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
     webhook: webhook(raw.webhook),

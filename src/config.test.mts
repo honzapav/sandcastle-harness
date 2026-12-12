@@ -477,3 +477,54 @@ test("the accounts are the start profile first, then the others in config order"
     { name: "default", service: "sandcastle.claude-code.oauth-token" },
   ]);
 });
+
+const APP = {
+  slug: "firebird-aiq-agent",
+  appId: "6169637",
+  installationId: 191716787,
+  privateKeyKeychainService: "aiq.github.app.firebird.private-key",
+};
+
+test("githubApp replaces keychain.githubToken", () => {
+  const c = normalizeConfig({ project: "portuni", keychain: {}, githubApp: APP });
+  assert.deepEqual(c.githubApp, { ...APP, installationId: "191716787" });
+  assert.equal(c.keychain.githubToken, undefined);
+  assert.equal(normalizeConfig(minimal).githubApp, undefined);
+});
+
+const GITHUB_APP_ERROR_ROWS: [string, unknown, RegExp][] = [
+  ["neither identity", { keychain: {} }, /keychain\.githubToken is required/],
+  ["both identities", { keychain: minimal.keychain, githubApp: APP }, /exclude each other/],
+  ["not an object", { keychain: {}, githubApp: "firebird" }, /githubApp must be an object/],
+  [
+    "a slug in capitals",
+    { keychain: {}, githubApp: { ...APP, slug: "Firebird" } },
+    /githubApp\.slug/,
+  ],
+  [
+    "an app id that is no number",
+    { keychain: {}, githubApp: { ...APP, appId: "abc" } },
+    /githubApp\.appId must be a numeric id/,
+  ],
+  [
+    "no installation",
+    { keychain: {}, githubApp: { ...APP, installationId: undefined } },
+    /githubApp\.installationId is required/,
+  ],
+  [
+    "no key entry",
+    { keychain: {}, githubApp: { ...APP, privateKeyKeychainService: "" } },
+    /githubApp\.privateKeyKeychainService/,
+  ],
+  [
+    "an unknown key",
+    { keychain: {}, githubApp: { ...APP, privateKey: "-----BEGIN" } },
+    /githubApp/,
+  ],
+];
+
+for (const [name, fields, error] of GITHUB_APP_ERROR_ROWS) {
+  test(`githubApp refuses ${name}`, () => {
+    assert.throws(() => normalizeConfig({ project: "portuni", ...(fields as object) }), error);
+  });
+}

@@ -67,6 +67,7 @@ import {
   effectiveAllowlist,
   egressProxyEnv,
 } from "./egress.mts";
+import { type GithubAuth, startGithubAuth } from "./githubapp.mts";
 import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.mts";
 import { installedHarnessVersion } from "./install.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
@@ -396,6 +397,8 @@ export interface SupervisorDeps {
   batchGit?: (args: string[], cwd: string) => string;
   /** Issue states and the open PRs that close them, for the predecessor rule; production asks gh. */
   predecessorFacts?: (backlog: Backlog) => PredecessorFacts;
+  /** The loop's GitHub identity (token from the launcher or the App's renewed tokens); production: startGithubAuth. */
+  startGithubAuth?: typeof startGithubAuth;
 }
 
 export async function runSupervisor(
@@ -407,12 +410,14 @@ export async function runSupervisor(
   const baseExit: (code: number) => never = deps.exit ?? process.exit;
   // Whatever ends the loop ends the heartbeat with it.
   let stopHeartbeat = (): void => {};
+  let stopGithub = (): void => {};
   // Set once the loop exits: a failure handler that catches the exit (an
   // injected exit throws) passes it on instead of taking it for a failure.
   let exiting = false;
   const exit: (code: number) => never = (code) => {
     exiting = true;
     stopHeartbeat();
+    stopGithub();
     return baseExit(code);
   };
   const wait = deps.sleep ?? ((ms: number) => sleep(ms));
@@ -451,10 +456,10 @@ export async function runSupervisor(
   // The stack hostPreStart brought up is already running, so a signal ends
   // the loop through its one end (stopBySignal) from here on: setup, a
   // --review-only start and the runs alike. Node holds a signal that has a
-  // listener until the next await. The first await comes after the notifier
-  // and lastRunId the handler reads are set, except the end of a start with
-  // no trusted author, which starts the loop end first: the handler then
-  // waits for that end and reads neither.
+  // listener until the next await. The awaits before the notifier and
+  // lastRunId exist (issuing the GitHub token, the end of a start with no
+  // trusted author) are covered: the handler then ends the loop without
+  // reading either.
   const onStopSignal = deps.onStopSignal ?? installStopSignals;
   onStopSignal((signal) => stopBySignal(signal));
   // Docker mode: the agent works in a clone of its own (agentrepo.mts), never
@@ -468,6 +473,21 @@ export async function runSupervisor(
   let agentRepo = repoRoot;
   // The gh calls of the webhook and the batch PR: stderr in the error, 60 s at most.
   const ghBatch = deps.ghOutput ?? ghRunner(repoRoot);
+  // Before the first gh call: with an App, GH_TOKEN exists once issued.
+  let github: GithubAuth;
+  try {
+    github = await (deps.startGithubAuth ?? startGithubAuth)(config, {
+      log,
+      now,
+      every: deps.every,
+    });
+  } catch (e) {
+    log(`GitHub: ${(e as Error).message}`);
+    await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
+    exit(1);
+  }
+  stopGithub = github.stop;
+  await haltIfEnding();
   // Issue text by anyone else never reaches a prompt: the repo may be
   // public, and a comment the agent reads is an instruction to it.
   const lookup = (args: string[]): string | undefined => {
@@ -480,7 +500,8 @@ export async function runSupervisor(
   };
   const trusted = resolveTrustedAuthors(config.trustedAuthors, {
     owner: () => lookup(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
-    self: () => lookup(["api", "user", "--jq", ".login"]),
+    self: () =>
+      lookup(["api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login"]),
   });
   if (trusted.logins.length === 0) {
     log(
@@ -669,7 +690,6 @@ export async function runSupervisor(
   const price = resolveModelPrice(config.model, config.pricing);
   // The launcher's guard: the start account's token is never empty.
   requireToken("CLAUDE_CODE_OAUTH_TOKEN");
-  const githubToken = requireToken("GH_TOKEN");
   // Repo-declared secrets arrive the same way, under launcher-private names.
   const sandboxSecrets = secretEnvForAgent(config);
 
@@ -711,9 +731,9 @@ export async function runSupervisor(
   // the agent inherits none of the machine's MCP servers, hooks or skills.
   // The Claude token is the current account's, set per sandbox (makeSandbox).
   const agentEnv = {
-    GH_TOKEN: githubToken,
     ...config.sandboxEnv,
     ...sandboxSecrets,
+    ...github.agentEnv,
   };
   // The agent exports its own OTLP metrics and events when the environment
   // says so. The header comes from the Keychain through the launcher, never
@@ -854,6 +874,7 @@ export async function runSupervisor(
             ...extraEnv,
           },
           ...(egress ? { network: egress.network } : {}),
+          ...(github.mounts.length > 0 ? { mounts: github.mounts } : {}),
         });
   // gh auth setup-git wires GH_TOKEN into git inside the container (branch
   // push, PR). On the host git already uses gh as its credential helper
@@ -1573,6 +1594,13 @@ export async function runSupervisor(
     if (ending) {
       log(`${signal} while the loop was ending; waiting for that end.`);
       await ending;
+      exit(code);
+    }
+    // A signal while the GitHub token is being issued: neither the notifier
+    // nor lastRunId exists yet, the end logs only.
+    if (!notifierReady) {
+      log(`Stopped by ${signal}.`);
+      await finishLoop(`stopped by ${signal}`, `0/${config.maxRuns}`);
       exit(code);
     }
     // The end starts now, before the first await, so the loop's own code

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLogin, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { isLogin, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 
 const lookup = (owner?: string, self?: string) => ({ owner: () => owner, self: () => self });
 
@@ -46,4 +46,33 @@ test("the jq definition compares lowercased logins", () => {
     trustedJqDef(["HonzaPav", "bot"]),
     'def trusted: ((.author.login // "") | ascii_downcase) as $l | any(["honzapav","bot"][]; . == $l);',
   );
+});
+
+// The forms gh prints an App's own text under: `app/<slug>` (issue and PR
+// authors), `<slug>` (comments), `<slug>[bot]` (GraphQL viewer, REST).
+const LOGIN_FORM_ROWS: [string, string[]][] = [
+  ["honzapav", ["honzapav"]],
+  [
+    "firebird-aiq-agent[bot]",
+    ["firebird-aiq-agent", "app/firebird-aiq-agent", "firebird-aiq-agent[bot]"],
+  ],
+  ["app/tempo-aiq-agent[bot]", ["tempo-aiq-agent", "app/tempo-aiq-agent", "tempo-aiq-agent[bot]"]],
+];
+
+for (const [login, forms] of LOGIN_FORM_ROWS) {
+  test(`loginForms(${login})`, () => {
+    assert.deepEqual(loginForms(login), forms);
+  });
+}
+
+test("an App's own login is trusted in every form gh prints it", () => {
+  const trusted = resolveTrustedAuthors(undefined, lookup("honzapav", "Firebird-AIQ-Agent[bot]"));
+  assert.deepEqual(trusted.logins, [
+    "honzapav",
+    "firebird-aiq-agent",
+    "app/firebird-aiq-agent",
+    "firebird-aiq-agent[bot]",
+  ]);
+  const jq = trustedJqDef(trusted.logins);
+  assert.match(jq, /"app\/firebird-aiq-agent"/);
 });
