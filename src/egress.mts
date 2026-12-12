@@ -75,6 +75,18 @@ export function effectiveAllowlist(egress: EgressConfig, telemetryEndpoint?: str
   ];
 }
 
+/** Ports a tunnel may reach on an allowed host: HTTPS, and the telemetry endpoint's own when it is HTTPS on another. */
+export function egressTunnelPorts(telemetryEndpoint?: string): number[] {
+  const ports = [443];
+  try {
+    const url = new URL(telemetryEndpoint ?? "");
+    if (url.protocol === "https:" && url.port) ports.push(Number(url.port));
+  } catch {
+    // No endpoint, or one config.mts already refused.
+  }
+  return [...new Set(ports)];
+}
+
 /** The proxy variables of the agent container; every client the loop uses reads one of them. */
 export function egressProxyEnv(): Record<string, string> {
   const url = `http://${EGRESS_ALIAS}:${EGRESS_PORT}`;
@@ -137,6 +149,8 @@ export interface EgressOptions {
   allow: string[];
   /** egress.hostPorts; empty or unset: no forwarding, no host-gateway entry. */
   hostPorts?: number[];
+  /** egressTunnelPorts(); unset: 443 only. */
+  tunnelPorts?: number[];
   docker?: DockerExec;
   /** Blocks for `ms`; the proxy start is polled synchronously. */
   pause?: (ms: number) => void;
@@ -198,6 +212,8 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
         `EGRESS_ALLOW=${options.allow.join(",")}`,
         "-e",
         `EGRESS_PORT=${EGRESS_PORT}`,
+        "-e",
+        `EGRESS_TUNNEL_PORTS=${(options.tunnelPorts ?? [443]).join(",")}`,
         "-e",
         "EGRESS_LOG=/egress/logs/egress.log",
         ...hostForward,

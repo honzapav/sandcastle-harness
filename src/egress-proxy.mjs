@@ -2,8 +2,8 @@
 // container from the project's image, the only one with a route out: the
 // agent container sits on an internal Docker network and reaches the outside
 // through this proxy alone. HTTPS goes through CONNECT, plain HTTP as an
-// absolute-URI request; a host outside the allowlist gets 403 and one JSON
-// line in the refusal log. Plain JavaScript without dependencies, so the
+// absolute-URI request; a host outside the allowlist, or a CONNECT to a port
+// other than 443, gets 403 and one JSON line in the refusal log. Plain JavaScript without dependencies, so the
 // image's own node runs it.
 //
 // Each port of EGRESS_HOST_PORTS is forwarded as raw TCP to the same port on
@@ -11,7 +11,8 @@
 // such as a scratch database as `egress-proxy:<port>`, and no other host port.
 //
 // Env: EGRESS_ALLOW (comma-separated hosts, `*.example.com` or
-// `.example.com` for subdomains), EGRESS_PORT (default 3128), EGRESS_LOG
+// `.example.com` for subdomains), EGRESS_TUNNEL_PORTS (comma-separated ports
+// CONNECT may reach; default 443), EGRESS_PORT (default 3128), EGRESS_LOG
 // (refusal log path; unset: stderr only), EGRESS_HOST_PORTS (comma-separated
 // ports; unset: none), EGRESS_HOST_TARGET (default host.docker.internal).
 
@@ -82,7 +83,10 @@ function forwardHttp(req, res, allow, refuse) {
   req.pipe(upstream);
 }
 
-export function createEgressProxy({ allow, log }) {
+/** The port a tunnel may reach: HTTPS. Another port on an allowed host is another service (SSH on github.com). */
+const TUNNEL_PORTS = [443];
+
+export function createEgressProxy({ allow, log, tunnelPorts = TUNNEL_PORTS }) {
   const refuse = (host, port, method) => {
     log({ time: new Date().toISOString(), host, port, method });
   };
@@ -97,7 +101,7 @@ export function createEgressProxy({ allow, log }) {
       socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
       return;
     }
-    if (!hostAllowed(target.host, allow)) {
+    if (!hostAllowed(target.host, allow) || !tunnelPorts.includes(target.port)) {
       refuse(target.host, target.port, "CONNECT");
       socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
@@ -129,8 +133,13 @@ if (isMain) {
   const allow = (process.env.EGRESS_ALLOW ?? "").split(",").filter((entry) => entry.trim());
   const logPath = process.env.EGRESS_LOG;
   const port = Number(process.env.EGRESS_PORT ?? 3128);
+  const tunnelPorts = (process.env.EGRESS_TUNNEL_PORTS ?? "443")
+    .split(",")
+    .filter((entry) => entry.trim())
+    .map(Number);
   const server = createEgressProxy({
     allow,
+    tunnelPorts,
     log: (entry) => {
       const line = JSON.stringify(entry);
       console.error(`refused ${line}`);

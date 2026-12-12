@@ -485,6 +485,23 @@ const APP = {
   privateKeyKeychainService: "aiq.github.app.firebird.private-key",
 };
 
+test("githubApp.repositories holds bare repo names", () => {
+  const withRepos = {
+    project: "portuni",
+    keychain: {},
+    githubApp: { ...APP, repositories: ["shared"] },
+  };
+  assert.deepEqual(normalizeConfig(withRepos).githubApp?.repositories, ["shared"]);
+  assert.throws(
+    () =>
+      normalizeConfig({
+        ...withRepos,
+        githubApp: { ...APP, repositories: ["honzapav/shared"] },
+      }),
+    /without the owner/,
+  );
+});
+
 test("githubApp replaces keychain.githubToken", () => {
   const c = normalizeConfig({ project: "portuni", keychain: {}, githubApp: APP });
   assert.deepEqual(c.githubApp, { ...APP, installationId: "191716787" });

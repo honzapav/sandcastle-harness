@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Security: before each git call of its own in the agent's clone (reading a commit message, the branch tip, the fetch for the batch PR) the supervisor puts the clone's git config back to the one it wrote, worktrees kept. A container could write `gpg.program`, a remote's `uploadpack` or an `ext::` url there, and the supervisor's git ran it on the host. Host git calls also run with `log.showSignature=false` and `protocol.ext.allow=never`.
+- Security: the GitHub App's installation token is issued for the loop's repo only, instead of every repo of the installation. `githubApp.repositories` (optional, repo names of the same owner) adds repos the agent also needs. A loop whose origin is not a GitHub url does not start as an App. The supervisor revokes the token when the loop ends.
+- Security: `harnessUpdates: "latest"` installs a release only when its tag is on the harness repo's default branch, and installs the checked commit instead of the tag. A tag outside the default branch is skipped with a log line.
+- Security: the egress proxy tunnels to port 443 only (and to the port of an HTTPS `telemetry.endpoint`); `CONNECT github.com:22` is refused and logged.
+- `.gitignore`: the rule `.sandcastle/prompt.*.generated.md` covers the review and fix prompts the harness writes; before, only `prompt.generated.md` was ignored and `prompt.fix.generated.md` showed up as an untracked file. `templates/gitignore` holds the lines a repo adds (README -> Set up a repo, step 1).
+- Secrets the loop holds (Claude tokens, the GitHub token, `sandboxSecrets`) are replaced by `[redacted]` in `loop.log` and in the error text of notifications and run records. README no longer says the values are never in argv: sandcastle passes them to `docker run` as `-e` arguments.
+
 ## 0.31.0
 
 - Without `trustedAuthors`, a private repo trusts the people with write access to it (write, maintain or admin, from a collaborator invite, a team, the organisation's base permission or organisation ownership; read-only and triage users are not trusted), read at start from `GET /repos/{owner}/{repo}/collaborators?affiliation=all`, plus the agent's own login. Before, the default was the repo owner, so in an organisation repo with the loop on a GitHub App the agent saw no human's issue text and blocked the issue as empty. A public or internal repo keeps the owner default, and a configured `trustedAuthors` still replaces the default. When the access list cannot be read (the App lacks Metadata: read), `loop.log` says so and names the permission, and the loop falls back to the owner.

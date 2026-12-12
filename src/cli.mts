@@ -48,6 +48,7 @@ import {
   installedHarnessVersion,
   installIsStale,
   latestReleaseVersion,
+  releaseCommitOnDefaultBranch,
   releaseListFailure,
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
@@ -292,8 +293,16 @@ function listReleaseTags(source: string): string {
 // `npm install --no-save` leaves package.json and the lockfile as the repo
 // has them.
 function upgradeTo(source: string, version: string, installed: string): void {
+  const commit = releaseCommitOnDefaultBranch(source.replace(/^git\+/, ""), version);
+  if (commit === null) {
+    console.log(
+      `Harness tag v${version} is not on the default branch of the harness repo (or could not be checked); staying on v${installed}.`,
+    );
+    return;
+  }
   console.log(`Harness v${version} is released, running v${installed}; installing it.`);
-  const spec = `${HARNESS_PACKAGE}@${source}#v${version}`;
+  // The commit that was checked, not the tag: a tag can move in between.
+  const spec = `${HARNESS_PACKAGE}@${source}#${commit}`;
   const install = spawnSync("npm", ["install", "--no-save", "--no-audit", "--no-fund", spec], {
     cwd: SANDCASTLE_DIR,
     stdio: "inherit",
