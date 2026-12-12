@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `sandboxSetup` commands run one after another, after `gh auth setup-git`, and stop at the first failure. Sandcastle starts all setup hooks at once, so a command that needs an earlier one (`astro sync` after `npm ci --prefix sites/docs`) failed before the install finished.
 - When the launcher cannot list the harness release tags, the log line says why (the last line of git's error output), instead of only that it could not.
 
 ## 0.29.0
