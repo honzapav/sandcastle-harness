@@ -2,7 +2,7 @@
   "name": "sandcastle-harness-sandcastle",
   "private": true,
   "type": "module",
-  "description": "Sandcastle loop for this repo (the harness runs its own newest release on itself). Launch from the repo root: ./.sandcastle/node_modules/.bin/sandcastle-loop start",
+  "description": "Sandcastle loop config of this repo, kept for manual checks of the harness on itself (check, image build). No loop runs here: the repo changes only in interactive sessions (docs/adr/0001-repo-jen-v-interaktivni-session.md).",
   "dependencies": {
     "@honzapav/sandcastle-harness": "git+https://github.com/honzapav/sandcastle-harness.git#semver:*"
   }
