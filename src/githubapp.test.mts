@@ -248,7 +248,6 @@ test("with an App: the key leaves the environment, the token goes to GH_TOKEN an
   assert.equal(hostsToken(h.dir), "ghs_one");
   assert.deepEqual(auth.agentEnv, {
     GH_TOKEN: "",
-    GITHUB_TOKEN: "",
     GH_CONFIG_DIR: SANDBOX_GH_CONFIG_DIR,
     GH_NO_UPDATE_NOTIFIER: "1",
   });
@@ -258,6 +257,7 @@ test("with an App: the key leaves the environment, the token goes to GH_TOKEN an
   assert.match(h.lines.join("\n"), /installation token of App firebird-aiq-agent/);
   auth.stop();
   assert.equal(h.stopped.value, true);
+  assert.equal(existsSync(h.dir), false);
 });
 
 test("with an App in host mode the agent reads the host directory, nothing is mounted", async () => {

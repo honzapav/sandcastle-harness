@@ -800,7 +800,10 @@ token into a gh config directory (`~/.cache/sandcastle/github-app/<project>`,
 mounts it read-only at `/run/sandcastle-gh` with `GH_CONFIG_DIR` pointing
 there. gh, and git through `gh auth git-credential`, read the current token
 at every call. The supervisor's own gh and git calls read `GH_TOKEN` from
-its environment, which it replaces at each renewal.
+its environment, which it replaces at each renewal. The directory is
+deleted when the loop ends. A `GITHUB_TOKEN` in the agent's environment (a
+`sandboxSecrets` entry, or the machine's own in host mode) takes precedence
+over that config in gh, so the agent would work as that token instead.
 
 `keychain.sandboxSecrets` travel the same road: the tmux command reads each
 entry with `security find-generic-password` into a launcher-private

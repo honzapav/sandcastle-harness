@@ -1,5 +1,5 @@
 import { createPrivateKey, sign } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -35,7 +35,7 @@ const GITHUB_API = "https://api.github.com";
 /** How often the supervisor checks the token. */
 export const TOKEN_CHECK_EVERY_MS = 5 * 60_000;
 /** A token with less validity left is replaced. */
-export const TOKEN_RENEW_BEFORE_MS = 20 * 60_000;
+const TOKEN_RENEW_BEFORE_MS = 20 * 60_000;
 
 const PEM_RE = /-----BEGIN ([A-Z ]+)-----([\s\S]*?)-----END \1-----/;
 
@@ -171,7 +171,7 @@ export interface GithubAuth {
   agentEnv: Record<string, string>;
   /** Docker bind mounts (the gh config directory, read-only). */
   mounts: { hostPath: string; sandboxPath: string; readonly: boolean }[];
-  /** Ends the renewal. */
+  /** Ends the renewal and deletes the token files: the token outlives the loop by up to an hour. */
   stop: () => void;
 }
 
@@ -256,20 +256,22 @@ export async function startGithubAuth(
       renewing = false;
     }
   };
-  const stop = (options.every ?? unrefEvery)(TOKEN_CHECK_EVERY_MS, () => void renew());
+  const stopRenewal = (options.every ?? unrefEvery)(TOKEN_CHECK_EVERY_MS, () => void renew());
   const inContainer = config.sandbox !== "host";
   return {
     agentEnv: {
       // Empty, not absent: a host-mode agent inherits the supervisor's
       // environment, and gh prefers GH_TOKEN over its config.
       GH_TOKEN: "",
-      GITHUB_TOKEN: "",
       GH_CONFIG_DIR: inContainer ? SANDBOX_GH_CONFIG_DIR : dir,
       GH_NO_UPDATE_NOTIFIER: "1",
     },
     mounts: inContainer
       ? [{ hostPath: dir, sandboxPath: SANDBOX_GH_CONFIG_DIR, readonly: true }]
       : [],
-    stop,
+    stop: () => {
+      stopRenewal();
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
 }
