@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLogin, loginForms, resolveTrustedAuthors, trustedJqDef, writersOf } from "./authors.mts";
+import {
+  ghAuthorLookup,
+  isLogin,
+  loginForms,
+  resolveTrustedAuthors,
+  trustedJqDef,
+  writersOf,
+} from "./authors.mts";
 
 const lookup = (
   owner?: string,
@@ -188,4 +195,39 @@ test("only users with write, maintain or admin access count as writers", () => {
     "",
   ].join("\n");
   assert.deepEqual(writersOf(lines), ["admin", "maintainer", "writer"]);
+});
+
+test("ghAuthorLookup asks gh for each source and keeps only writers", () => {
+  const calls: string[] = [];
+  // The collaborators path names {owner}, so it is matched first.
+  const answers: Record<string, string | undefined> = {
+    collaborators: [
+      '{"login":"writer","type":"User","permissions":{"push":true}}',
+      '{"login":"reader","type":"User","permissions":{"push":false,"pull":true}}',
+    ].join("\n"),
+    owner: "honzapav",
+    visibility: "PRIVATE",
+    viewer: "bot[bot]",
+  };
+  const gh = (args: string[]): string | undefined => {
+    const joined = args.join(" ");
+    calls.push(joined);
+    const key = Object.keys(answers).find((part) => joined.includes(part));
+    return key === undefined ? undefined : answers[key];
+  };
+  const lookup = ghAuthorLookup(gh);
+  assert.equal(lookup.owner(), "honzapav");
+  assert.equal(lookup.visibility(), "PRIVATE");
+  assert.deepEqual(lookup.collaborators(), ["writer"]);
+  assert.equal(lookup.self(), "bot[bot]");
+  assert.ok(calls.some((c) => c.includes("collaborators?affiliation=all&per_page=100")));
+  answers.collaborators = undefined;
+  assert.equal(lookup.collaborators(), undefined);
+});
+
+test("logLines put the fallback warning before the description", () => {
+  const ok = resolveTrustedAuthors(undefined, lookup("honzapav", "bot"));
+  assert.deepEqual(ok.logLines, [ok.description]);
+  const fallback = resolveTrustedAuthors(undefined, lookup("org", "bot", "PRIVATE", undefined));
+  assert.deepEqual(fallback.logLines, [fallback.warning, fallback.description]);
 });

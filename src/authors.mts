@@ -44,6 +44,30 @@ export interface TrustedAuthors {
   description: string;
   /** For loop.log when the default fell back: why, and what to fix. */
   warning?: string;
+  /** What loop.log gets: the warning, if any, then the description. */
+  logLines: string[];
+}
+
+/**
+ * The lookups through gh in the repo's directory; `gh` returns undefined
+ * for a failed call or empty output.
+ */
+export function ghAuthorLookup(gh: (args: string[]) => string | undefined): AuthorLookup {
+  return {
+    owner: () => gh(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
+    visibility: () => gh(["repo", "view", "--json", "visibility", "--jq", ".visibility"]),
+    collaborators: () => {
+      const entries = gh([
+        "api",
+        "--paginate",
+        "repos/{owner}/{repo}/collaborators?affiliation=all&per_page=100",
+        "--jq",
+        ".[] | {login, type, permissions}",
+      ]);
+      return entries === undefined ? undefined : writersOf(entries);
+    },
+    self: () => gh(["api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login"]),
+  };
 }
 
 /**
@@ -134,10 +158,13 @@ export function resolveTrustedAuthors(
     self === undefined
       ? "the agent's own login could not be resolved"
       : `the agent is ${self.toLowerCase()}`;
+  const description = `Issue text shown to the agent: by ${logins.length > 0 ? logins.join(", ") : "nobody"} (${source}; ${selfNote}).`;
+  const warning = fallback?.warning;
   return {
     logins,
-    description: `Issue text shown to the agent: by ${logins.length > 0 ? logins.join(", ") : "nobody"} (${source}; ${selfNote}).`,
-    ...(fallback?.warning === undefined ? {} : { warning: fallback.warning }),
+    description,
+    warning,
+    logLines: [warning, description].filter((line): line is string => line !== undefined),
   };
 }
 

@@ -2049,13 +2049,15 @@ test("the prompts filter issue text to the repo owner and the agent's own login"
 // gh as a private org repo sees it: `collaborators` is the access list, or
 // a throw when the token may not read it.
 function privateRepoGh(collaborators: () => string): (args: string[]) => string {
+  const answers: [string, () => string][] = [
+    ["/collaborators", collaborators],
+    ["api graphql", () => "tempo-aiq-agent[bot]"],
+    ["repo view --json visibility", () => "PRIVATE"],
+    ["repo view --json owner", () => "Tempo-Ventures"],
+  ];
   return (args) => {
-    const joined = args.join(" ");
-    if (joined.includes("/collaborators")) return collaborators();
-    if (joined.startsWith("api graphql")) return "tempo-aiq-agent[bot]";
-    if (joined.startsWith("repo view --json visibility")) return "PRIVATE";
-    if (joined.startsWith("repo view --json owner")) return "Tempo-Ventures";
-    return baseDeps.ghOutput(args);
+    const answer = answers.find(([part]) => args.join(" ").includes(part))?.[1];
+    return answer ? answer() : baseDeps.ghOutput(args);
   };
 }
 
