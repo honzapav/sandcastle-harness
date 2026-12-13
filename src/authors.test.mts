@@ -1,8 +1,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLogin, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import {
+  ghAuthorLookup,
+  isLogin,
+  loginForms,
+  resolveTrustedAuthors,
+  trustedJqDef,
+  writersOf,
+} from "./authors.mts";
 
-const lookup = (owner?: string, self?: string) => ({ owner: () => owner, self: () => self });
+const lookup = (
+  owner?: string,
+  self?: string,
+  visibility: string | undefined = "PUBLIC",
+  collaborators?: string[],
+) => ({
+  owner: () => owner,
+  self: () => self,
+  visibility: () => visibility,
+  collaborators: () => collaborators,
+});
 
 test("without trustedAuthors the repo owner is trusted, plus the agent's own login", () => {
   const trusted = resolveTrustedAuthors(undefined, lookup("HonzaPav", "sandcastle-bot"));
@@ -21,9 +38,18 @@ test("configured logins replace the owner; the agent's login is still added once
       return "org";
     },
     self: () => "bob",
+    visibility: () => {
+      ownerAsked = true;
+      return "PRIVATE";
+    },
+    collaborators: () => {
+      ownerAsked = true;
+      return ["carol"];
+    },
   });
   assert.deepEqual(trusted.logins, ["alice", "bob"]);
   assert.equal(ownerAsked, false);
+  assert.equal(trusted.warning, undefined);
   assert.match(trusted.description, /\(trustedAuthors; the agent is bob\)/);
 });
 
@@ -75,4 +101,133 @@ test("an App's own login is trusted in every form gh prints it", () => {
   ]);
   const jq = trustedJqDef(trusted.logins);
   assert.match(jq, /"app\/firebird-aiq-agent"/);
+});
+
+test("a private repo trusts the people with write access to it, plus the agent", () => {
+  let ownerAsked = false;
+  const trusted = resolveTrustedAuthors(undefined, {
+    owner: () => {
+      ownerAsked = true;
+      return "Tempo-Ventures";
+    },
+    self: () => "tempo-aiq-agent[bot]",
+    visibility: () => "PRIVATE",
+    collaborators: () => ["HonzaPav", "honzajelinek", "honzapav"],
+  });
+  assert.deepEqual(trusted.logins, [
+    "honzapav",
+    "honzajelinek",
+    "tempo-aiq-agent",
+    "app/tempo-aiq-agent",
+    "tempo-aiq-agent[bot]",
+  ]);
+  assert.equal(ownerAsked, false);
+  assert.equal(trusted.warning, undefined);
+  assert.match(
+    trusted.description,
+    /\(everyone with write access to the private repo; the agent is /,
+  );
+});
+
+test("a public or internal repo keeps the owner default and never lists collaborators", () => {
+  for (const visibility of ["PUBLIC", "INTERNAL"]) {
+    let listed = false;
+    const trusted = resolveTrustedAuthors(undefined, {
+      ...lookup("honzapav", "sandcastle-bot", visibility),
+      collaborators: () => {
+        listed = true;
+        return ["stranger"];
+      },
+    });
+    assert.deepEqual(trusted.logins, ["honzapav", "sandcastle-bot"], visibility);
+    assert.equal(listed, false, visibility);
+    assert.equal(trusted.warning, undefined, visibility);
+  }
+});
+
+test("an unreadable access list falls back to the owner and says which permission is missing", () => {
+  for (const collaborators of [undefined, []]) {
+    const trusted = resolveTrustedAuthors(
+      undefined,
+      lookup("Tempo-Ventures", "tempo-aiq-agent[bot]", "PRIVATE", collaborators),
+    );
+    assert.equal(trusted.logins[0], "tempo-ventures");
+    assert.match(trusted.description, /the private repo's access list could not be read/);
+    assert.match(trusted.warning ?? "", /Metadata: read/);
+  }
+});
+
+test("an unreadable visibility falls back to the owner with a warning", () => {
+  const trusted = resolveTrustedAuthors(undefined, {
+    ...lookup("honzapav", "bot"),
+    visibility: () => undefined,
+  });
+  assert.deepEqual(trusted.logins, ["honzapav", "bot"]);
+  assert.match(trusted.warning ?? "", /visibility could not be read/);
+});
+
+test("access-list entries that are not logins are dropped", () => {
+  const trusted = resolveTrustedAuthors(
+    undefined,
+    lookup("org", undefined, "private", ["alice", "", "a'b"]),
+  );
+  assert.deepEqual(trusted.logins, ["alice"]);
+});
+
+test("only users with write, maintain or admin access count as writers", () => {
+  const entry = (login: string, type: string, permissions: Record<string, boolean>) =>
+    JSON.stringify({ login, type, permissions });
+  const lines = [
+    entry("admin", "User", { admin: true, maintain: true, push: true, triage: true, pull: true }),
+    entry("maintainer", "User", { admin: false, maintain: true, push: false, pull: true }),
+    entry("writer", "User", { admin: false, push: true, pull: true }),
+    entry("reader", "User", {
+      admin: false,
+      maintain: false,
+      push: false,
+      triage: false,
+      pull: true,
+    }),
+    entry("triager", "User", { admin: false, push: false, triage: true, pull: true }),
+    entry("some-bot[bot]", "Bot", { push: true }),
+    '{"login":"nopermissions","type":"User"}',
+    "not json",
+    "",
+  ].join("\n");
+  assert.deepEqual(writersOf(lines), ["admin", "maintainer", "writer"]);
+});
+
+test("ghAuthorLookup asks gh for each source and keeps only writers", () => {
+  const calls: string[] = [];
+  // The collaborators path names {owner}, so it is matched first.
+  const answers: Record<string, string | undefined> = {
+    collaborators: [
+      '{"login":"writer","type":"User","permissions":{"push":true}}',
+      '{"login":"reader","type":"User","permissions":{"push":false,"pull":true}}',
+    ].join("\n"),
+    owner: "honzapav",
+    visibility: "PRIVATE",
+    viewer: "bot[bot]",
+  };
+  const gh = (args: string[]): string | undefined => {
+    const joined = args.join(" ");
+    calls.push(joined);
+    const key = Object.keys(answers).find((part) => joined.includes(part));
+    return key === undefined ? undefined : answers[key];
+  };
+  const lookup = ghAuthorLookup(gh);
+  assert.equal(lookup.owner(), "honzapav");
+  assert.equal(lookup.visibility(), "PRIVATE");
+  assert.deepEqual(lookup.collaborators(), ["writer"]);
+  assert.equal(lookup.self(), "bot[bot]");
+  assert.ok(calls.some((c) => c.includes("collaborators?affiliation=all&per_page=100")));
+  answers.collaborators = undefined;
+  assert.equal(lookup.collaborators(), undefined);
+});
+
+test("logLines put the fallback warning before the description", () => {
+  const ok = resolveTrustedAuthors(undefined, lookup("honzapav", "bot"));
+  assert.deepEqual(ok.logLines, [ok.description]);
+  const fallback = resolveTrustedAuthors(undefined, lookup("org", "bot", "PRIVATE", undefined));
+  assert.deepEqual(fallback.logLines, [fallback.warning, fallback.description]);
 });

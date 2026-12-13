@@ -1,8 +1,10 @@
 // Issue text the agent reads comes from trusted logins only. The repo may be
 // public: anyone can comment on a `ready-for-agent` issue, and a comment the
-// prompt shows verbatim is an instruction to the agent. The harness resolves
-// the trusted logins once at start and bakes them into the jq filters of the
-// prompt's shell expressions, so the agent never sees the other text.
+// prompt shows verbatim is an instruction to the agent. A private repo can be
+// read and written only by those it is shared with, so there the people
+// who may push to it are trusted. The harness resolves the trusted logins
+// once at start and bakes them into the jq filters of the prompt's shell
+// expressions, so the agent never sees the other text.
 
 /**
  * GitHub logins: alphanumerics and hyphens. gh prints a GitHub App author as
@@ -18,6 +20,16 @@ export function isLogin(value: string): boolean {
 export interface AuthorLookup {
   /** Login of the repo owner (`gh repo view`). */
   owner: () => string | undefined;
+  /** `PRIVATE`, `PUBLIC` or `INTERNAL` (`gh repo view`). */
+  visibility: () => string | undefined;
+  /**
+   * Users with write access to the repo (writersOf): collaborators, members
+   * through teams and the organisation's base permission, organisation owners
+   * (`GET /repos/{owner}/{repo}/collaborators?affiliation=all`, which an App
+   * installation token reads with Metadata: read). Undefined when the list
+   * cannot be read.
+   */
+  collaborators: () => string[] | undefined;
   /**
    * Login of the token the agent runs with: GraphQL `viewer`, which an App
    * installation token may read (`GET /user` it may not); `<slug>[bot]` then.
@@ -30,6 +42,84 @@ export interface TrustedAuthors {
   logins: string[];
   /** One line for loop.log: whose text the agent sees and where the list came from. */
   description: string;
+  /** For loop.log when the default fell back: why, and what to fix. */
+  warning?: string;
+  /** What loop.log gets: the warning, if any, then the description. */
+  logLines: string[];
+}
+
+/**
+ * The lookups through gh in the repo's directory; `gh` returns undefined
+ * for a failed call or empty output.
+ */
+export function ghAuthorLookup(gh: (args: string[]) => string | undefined): AuthorLookup {
+  return {
+    owner: () => gh(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
+    visibility: () => gh(["repo", "view", "--json", "visibility", "--jq", ".visibility"]),
+    collaborators: () => {
+      const entries = gh([
+        "api",
+        "--paginate",
+        "repos/{owner}/{repo}/collaborators?affiliation=all&per_page=100",
+        "--jq",
+        ".[] | {login, type, permissions}",
+      ]);
+      return entries === undefined ? undefined : writersOf(entries);
+    },
+    self: () => gh(["api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login"]),
+  };
+}
+
+/**
+ * Logins of the users with at least write access, from the collaborators
+ * endpoint's entries, one JSON object per line. A read-only collaborator can
+ * comment but must not steer an agent that pushes to the repo; Apps and bots
+ * are trusted only when trustedAuthors names them.
+ */
+export function writersOf(jsonLines: string): string[] {
+  const logins: string[] = [];
+  for (const line of jsonLines.split("\n")) {
+    if (line.trim() === "") continue;
+    let entry: { login?: unknown; type?: unknown; permissions?: Record<string, unknown> };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const p = entry.permissions ?? {};
+    const writes = p.push === true || p.maintain === true || p.admin === true;
+    if (entry.type === "User" && writes && typeof entry.login === "string")
+      logins.push(entry.login);
+  }
+  return logins;
+}
+
+/** Where the default comes from when `trustedAuthors` is unset. */
+function defaultAuthors(lookup: AuthorLookup): {
+  base: string[];
+  source: string;
+  warning?: string;
+} {
+  const owner = (): string[] =>
+    [lookup.owner()].filter((login): login is string => login !== undefined);
+  const visibility = lookup.visibility()?.toUpperCase();
+  if (visibility === undefined)
+    return {
+      base: owner(),
+      source: "the repo owner",
+      warning:
+        "Trusted issue authors: the repo's visibility could not be read, so only the repo owner and the agent are trusted. In an organisation repo the agent then sees no human's issue text; set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
+    };
+  if (visibility !== "PRIVATE") return { base: owner(), source: "the repo owner" };
+  const users = lookup.collaborators()?.filter(isLogin) ?? [];
+  if (users.length > 0)
+    return { base: users, source: "everyone with write access to the private repo" };
+  return {
+    base: owner(),
+    source: "the repo owner; the private repo's access list could not be read",
+    warning:
+      "Trusted issue authors: the access list of the private repo could not be read or named no user with write access (GET /repos/{owner}/{repo}/collaborators), so only the repo owner and the agent are trusted. In an organisation repo the agent then sees no human's issue text. The loop's GitHub App needs the repository permission Metadata: read (a token: read access to the repo's metadata and push access); or set trustedAuthors in .sandcastle/config.json.",
+  };
 }
 
 /**
@@ -43,16 +133,18 @@ export function loginForms(login: string): string[] {
 }
 
 /**
- * `trustedAuthors` from the config, or the repo owner when unset, plus the
- * agent's own login so it reads back what it wrote. Empty when neither
- * source yields a login: the caller must not start an agent that way.
+ * `trustedAuthors` from the config; when unset, everyone with write access to
+ * a private repo, else the repo owner (also when the access list cannot be
+ * read, with a warning). Plus the agent's own login so it reads back what it
+ * wrote. Empty when no source yields a login: the caller must not start an
+ * agent that way.
  */
 export function resolveTrustedAuthors(
   configured: string[] | undefined,
   lookup: AuthorLookup,
 ): TrustedAuthors {
-  const base =
-    configured ?? [lookup.owner()].filter((login): login is string => login !== undefined);
+  const fallback = configured === undefined ? defaultAuthors(lookup) : undefined;
+  const base = configured ?? fallback?.base ?? [];
   const self = lookup.self();
   const logins = [
     ...new Set(
@@ -61,14 +153,18 @@ export function resolveTrustedAuthors(
       ),
     ),
   ].filter(isLogin);
-  const source = configured === undefined ? "the repo owner" : "trustedAuthors";
+  const source = fallback?.source ?? "trustedAuthors";
   const selfNote =
     self === undefined
       ? "the agent's own login could not be resolved"
       : `the agent is ${self.toLowerCase()}`;
+  const description = `Issue text shown to the agent: by ${logins.length > 0 ? logins.join(", ") : "nobody"} (${source}; ${selfNote}).`;
+  const warning = fallback?.warning;
   return {
     logins,
-    description: `Issue text shown to the agent: by ${logins.length > 0 ? logins.join(", ") : "nobody"} (${source}; ${selfNote}).`,
+    description,
+    warning,
+    logLines: [warning, description].filter((line): line is string => line !== undefined),
   };
 }
 

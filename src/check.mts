@@ -43,7 +43,7 @@ function reviewLine(config: HarnessConfig, profile: string | undefined): string 
 function issueTextLine(config: HarnessConfig): string {
   const by = config.trustedAuthors
     ? `${config.trustedAuthors.join(", ")} (trustedAuthors)`
-    : "the repo owner (resolved at start; set trustedAuthors for others)";
+    : "the people with write access to the repo if it is private, else the repo owner (resolved at start; set trustedAuthors for others)";
   return `Issue text: the agent and the reviewer see titles, bodies and comments by ${by} and by the agent's own login; the rest is left out and counted.`;
 }
 

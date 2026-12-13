@@ -2046,6 +2046,66 @@ test("the prompts filter issue text to the repo owner and the agent's own login"
   assert.match(prompt, /any\(\["honzapav","sandcastle-bot"\]\[\]; \. == \$l\)/);
 });
 
+// gh as a private org repo sees it: `collaborators` is the access list, or
+// a throw when the token may not read it.
+function privateRepoGh(collaborators: () => string): (args: string[]) => string {
+  const answers: [string, () => string][] = [
+    ["/collaborators", collaborators],
+    ["api graphql", () => "tempo-aiq-agent[bot]"],
+    ["repo view --json visibility", () => "PRIVATE"],
+    ["repo view --json owner", () => "Tempo-Ventures"],
+  ];
+  return (args) => {
+    const answer = answers.find(([part]) => args.join(" ").includes(part))?.[1];
+    return answer ? answer() : baseDeps.ghOutput(args);
+  };
+}
+
+async function promptAndLog(
+  ghOutput: (args: string[]) => string,
+): Promise<{ prompt: string; lines: string[] }> {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const lines: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: string) => lines.push(line);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, { ...baseDeps, ghOutput, runAgent: async () => okResult() }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  return { prompt: readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8"), lines };
+}
+
+test("in a private repo the prompts let through the people with write access, not readers", async () => {
+  const user = (login: string, push: boolean) =>
+    JSON.stringify({ login, type: "User", permissions: { admin: false, push, pull: true } });
+  const { prompt, lines } = await promptAndLog(
+    privateRepoGh(() =>
+      [user("honzapav", true), user("reader", false), user("honzajelinek", true)].join("\n"),
+    ),
+  );
+  assert.match(
+    prompt,
+    /any\(\["honzapav","honzajelinek","tempo-aiq-agent","app\/tempo-aiq-agent","tempo-aiq-agent\[bot\]"\]\[\]; \. == \$l\)/,
+  );
+  assert.ok(lines.some((l) => l.includes("(everyone with write access to the private repo;")));
+});
+
+test("an unreadable access list falls back to the owner and loop.log says why", async () => {
+  const { prompt, lines } = await promptAndLog(
+    privateRepoGh(() => {
+      throw new Error("HTTP 403");
+    }),
+  );
+  assert.match(prompt, /any\(\["tempo-ventures","tempo-aiq-agent",/);
+  assert.ok(lines.some((l) => l.includes("access list of the private repo could not be read")));
+  assert.ok(lines.some((l) => l.includes("Metadata: read")));
+});
+
 test("refuses to start an agent when no trusted issue author resolves", async () => {
   const root = makeRepoRoot();
   const { config } = makeConfig(root, 1);

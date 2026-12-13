@@ -18,7 +18,7 @@ import {
 } from "./accounts.mts";
 import { loopAgent } from "./agent.mts";
 import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
-import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
   isThemeBranch,
@@ -490,7 +490,8 @@ export async function runSupervisor(
   stopGithub = github.stop;
   await haltIfEnding();
   // Issue text by anyone else never reaches a prompt: the repo may be
-  // public, and a comment the agent reads is an instruction to it.
+  // public, and a comment the agent reads is an instruction to it. Resolved
+  // once: the prompts and filters below are built from this list.
   const lookup = (args: string[]): string | undefined => {
     try {
       return ghOutput(args) || undefined;
@@ -499,21 +500,19 @@ export async function runSupervisor(
       return undefined;
     }
   };
-  const trusted = resolveTrustedAuthors(config.trustedAuthors, {
-    owner: () => lookup(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
-    self: () =>
-      lookup(["api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login"]),
-  });
+  const trusted = resolveTrustedAuthors(config.trustedAuthors, ghAuthorLookup(lookup));
   if (trusted.logins.length === 0) {
     log(
-      "No trusted issue author: the repo owner could not be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
+      "No trusted issue author: neither the private repo's access list nor the repo owner could be resolved and trustedAuthors is not set, so the agent would see no issue text. Set trustedAuthors in .sandcastle/config.json or check gh on this machine.",
     );
     // Before the notifier and lastRunId exist (the theme, and so the branch
     // events name, needs the trusted authors): the end logs only.
     await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
     exit(1);
   }
-  log(trusted.description);
+  trusted.logLines.forEach((line) => {
+    log(line);
+  });
 
   // One PR carries one theme. A pin to a branch that is no theme's, and a
   // review-only start, work on no theme: the pin is the operator's explicit
