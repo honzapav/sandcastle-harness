@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.31.0
 
 - Without `trustedAuthors`, a private repo trusts the people with write access to it (write, maintain or admin, from a collaborator invite, a team, the organisation's base permission or organisation ownership; read-only and triage users are not trusted), read at start from `GET /repos/{owner}/{repo}/collaborators?affiliation=all`, plus the agent's own login. Before, the default was the repo owner, so in an organisation repo with the loop on a GitHub App the agent saw no human's issue text and blocked the issue as empty. A public or internal repo keeps the owner default, and a configured `trustedAuthors` still replaces the default. When the access list cannot be read (the App lacks Metadata: read), `loop.log` says so and names the permission, and the loop falls back to the owner.
 
