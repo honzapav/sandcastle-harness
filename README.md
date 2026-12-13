@@ -84,7 +84,8 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 
    The App needs Contents, Issues and Pull requests: read and write, and
    Actions, Checks and Metadata: read (the batch summary reads failed CI
-   runs), and an installation that includes the repo. Its private key is
+   runs; Metadata also lists who has access to a private repo, see
+   `trustedAuthors`), and an installation that includes the repo. Its private key is
    one Keychain entry; the AI queue runner's console already stores the
    world keys as `aiq.github.app.<world>.private-key`, and the loop reads the
    same entry. To store one yourself, generate the key in the App's settings
@@ -180,7 +181,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
-| `trustedAuthors` | repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset: the repo owner, resolved with `gh` at start (an organisation owner writes no comments, so an org repo sets this). Other authors' text is left out and counted — see Prompt |
+| `trustedAuthors` | everyone with access (private repo), else repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset, resolved with `gh` at start: in a private repo every user with access to it (collaborators, organisation members through teams or the base permission, organisation owners), in a public or internal repo the repo owner (an organisation owner writes no comments, so a public org repo sets this). Set, the list replaces that default. Apps and bots are trusted only when listed. Other authors' text is left out and counted — see Prompt |
 | `promptVars` | `{}` | Values for the optional sentences of the prompt core: `runtimeTargets` (array), `lessonsDoc` (path), `evidenceCommands` (array). An unset one removes its sentence — see Prompt |
 | `promptProject` | `.sandcastle/prompt.project.md` | Project section of the prompt |
 | `instructionsFile` | `CLAUDE.md` | The repo's agent instruction file. `CLAUDE.md` is injected by Claude Code, so the prompt says not to read it again; any other name (`AGENTS.md`) the prompt tells the agent to read once at the start of the iteration. The agent never changes it, `CLAUDE.md`, `AGENTS.md` or `.claude/`; it proposes a rule in the PR body under `Návrh pravidla` |
@@ -988,16 +989,24 @@ supervisor start; do not edit it.
 
 Issue text reaches the agent only from trusted authors. A public repo lets
 anyone comment on a `ready-for-agent` issue, and a comment the agent reads is
-an instruction to it. At start the supervisor resolves `trustedAuthors` (or
-the repo owner) plus the login of the agent's GitHub token, logs the list in
-`loop.log`, and bakes it into the `jq` filters of the prompts' shell
+an instruction to it. A private repo is read and written only by those it is
+shared with, so there the access list is the boundary. At start the
+supervisor resolves `trustedAuthors` (unset: every user with access to a
+private repo, `GET /repos/{owner}/{repo}/collaborators?affiliation=all`, or
+the owner of a public or internal repo) plus the login of the agent's GitHub
+token, logs the list in `loop.log`, and bakes it into the `jq` filters of the
+prompts' shell
 expressions: issue bodies, comments and tracking issue bodies by anyone else
 are replaced by a note (`(3 comments by other users not shown.)`), and the
 review phase's context of the batch's issues gets the same filter
 (`commentsNotShown`). The prompts tell both agents never to read issue text
-through `gh issue view` or the API. When no login resolves (no
-`trustedAuthors`, `gh repo view` failing), the supervisor stops instead of
-running an agent that sees no issue text.
+through `gh issue view` or the API. The list is resolved once per start; a
+person added to the repo is trusted from the next start. When the access list
+of a private repo cannot be read (the token lacks Metadata: read), `loop.log`
+says so with a warning naming the permission and the loop falls back to the
+repo owner, under which an organisation repo shows the agent no human's issue
+text. When no login resolves (no `trustedAuthors`, `gh repo view` failing),
+the supervisor stops instead of running an agent that sees no issue text.
 
 The core also carries what "done" means: an issue's numbered items are its
 done-list (a partial leaves the issue open with a comment naming the item),

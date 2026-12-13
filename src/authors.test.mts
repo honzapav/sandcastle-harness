@@ -2,7 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isLogin, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 
-const lookup = (owner?: string, self?: string) => ({ owner: () => owner, self: () => self });
+const lookup = (
+  owner?: string,
+  self?: string,
+  visibility: string | undefined = "PUBLIC",
+  collaborators?: string[],
+) => ({
+  owner: () => owner,
+  self: () => self,
+  visibility: () => visibility,
+  collaborators: () => collaborators,
+});
 
 test("without trustedAuthors the repo owner is trusted, plus the agent's own login", () => {
   const trusted = resolveTrustedAuthors(undefined, lookup("HonzaPav", "sandcastle-bot"));
@@ -21,9 +31,18 @@ test("configured logins replace the owner; the agent's login is still added once
       return "org";
     },
     self: () => "bob",
+    visibility: () => {
+      ownerAsked = true;
+      return "PRIVATE";
+    },
+    collaborators: () => {
+      ownerAsked = true;
+      return ["carol"];
+    },
   });
   assert.deepEqual(trusted.logins, ["alice", "bob"]);
   assert.equal(ownerAsked, false);
+  assert.equal(trusted.warning, undefined);
   assert.match(trusted.description, /\(trustedAuthors; the agent is bob\)/);
 });
 
@@ -75,4 +94,72 @@ test("an App's own login is trusted in every form gh prints it", () => {
   ]);
   const jq = trustedJqDef(trusted.logins);
   assert.match(jq, /"app\/firebird-aiq-agent"/);
+});
+
+test("a private repo trusts everyone with access to it, plus the agent", () => {
+  let ownerAsked = false;
+  const trusted = resolveTrustedAuthors(undefined, {
+    owner: () => {
+      ownerAsked = true;
+      return "Tempo-Ventures";
+    },
+    self: () => "tempo-aiq-agent[bot]",
+    visibility: () => "PRIVATE",
+    collaborators: () => ["HonzaPav", "honzajelinek", "honzapav"],
+  });
+  assert.deepEqual(trusted.logins, [
+    "honzapav",
+    "honzajelinek",
+    "tempo-aiq-agent",
+    "app/tempo-aiq-agent",
+    "tempo-aiq-agent[bot]",
+  ]);
+  assert.equal(ownerAsked, false);
+  assert.equal(trusted.warning, undefined);
+  assert.match(trusted.description, /\(everyone with access to the private repo; the agent is /);
+});
+
+test("a public or internal repo keeps the owner default and never lists collaborators", () => {
+  for (const visibility of ["PUBLIC", "INTERNAL"]) {
+    let listed = false;
+    const trusted = resolveTrustedAuthors(undefined, {
+      ...lookup("honzapav", "sandcastle-bot", visibility),
+      collaborators: () => {
+        listed = true;
+        return ["stranger"];
+      },
+    });
+    assert.deepEqual(trusted.logins, ["honzapav", "sandcastle-bot"], visibility);
+    assert.equal(listed, false, visibility);
+    assert.equal(trusted.warning, undefined, visibility);
+  }
+});
+
+test("an unreadable access list falls back to the owner and says which permission is missing", () => {
+  for (const collaborators of [undefined, []]) {
+    const trusted = resolveTrustedAuthors(
+      undefined,
+      lookup("Tempo-Ventures", "tempo-aiq-agent[bot]", "PRIVATE", collaborators),
+    );
+    assert.equal(trusted.logins[0], "tempo-ventures");
+    assert.match(trusted.description, /the private repo's access list could not be read/);
+    assert.match(trusted.warning ?? "", /Metadata: read/);
+  }
+});
+
+test("an unreadable visibility falls back to the owner with a warning", () => {
+  const trusted = resolveTrustedAuthors(undefined, {
+    ...lookup("honzapav", "bot"),
+    visibility: () => undefined,
+  });
+  assert.deepEqual(trusted.logins, ["honzapav", "bot"]);
+  assert.match(trusted.warning ?? "", /visibility could not be read/);
+});
+
+test("access-list entries that are not logins are dropped", () => {
+  const trusted = resolveTrustedAuthors(
+    undefined,
+    lookup("org", undefined, "private", ["alice", "", "a'b"]),
+  );
+  assert.deepEqual(trusted.logins, ["alice"]);
 });

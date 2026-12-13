@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Without `trustedAuthors`, a private repo trusts every user with access to it (collaborators, organisation members through teams or the base permission, organisation owners), read at start from `GET /repos/{owner}/{repo}/collaborators?affiliation=all`, plus the agent's own login. Before, the default was the repo owner, so in an organisation repo with the loop on a GitHub App the agent saw no human's issue text and blocked the issue as empty. A public or internal repo keeps the owner default, and a configured `trustedAuthors` still replaces the default. When the access list cannot be read (the App lacks Metadata: read), `loop.log` says so and names the permission, and the loop falls back to the owner.
+
 ## 0.30.0
 
 - `sandboxSetup` commands run one after another, after `gh auth setup-git`, and stop at the first failure. Sandcastle starts all setup hooks at once, so a command that needs an earlier one (`astro sync` after `npm ci --prefix sites/docs`) failed before the install finished.

@@ -81,7 +81,10 @@ test("check names what is off", () => {
     /pinned in \.sandcastle\/package\.json, host mode, .*Claude token default/,
   );
   assert.equal(lines[1], 'Review phase: off ("review": false in the config).');
-  assert.match(lines[2], /by the repo owner \(resolved at start/);
+  assert.match(
+    lines[2],
+    /by everyone with access to the repo if it is private, else the repo owner \(resolved at start/,
+  );
   assert.equal(lines[4], "Egress: not fenced (host mode has no container).");
   assert.equal(lines[5], "Sandbox secrets: none (keychain.sandboxSecrets).");
   assert.match(lines[8], /^Time cap: off/);
