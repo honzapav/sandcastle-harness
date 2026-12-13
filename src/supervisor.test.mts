@@ -2078,13 +2078,19 @@ async function promptAndLog(
   return { prompt: readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8"), lines };
 }
 
-test("in a private repo the prompts let through everyone with access to it", async () => {
-  const { prompt, lines } = await promptAndLog(privateRepoGh(() => "honzapav\nhonzajelinek"));
+test("in a private repo the prompts let through the people with write access, not readers", async () => {
+  const user = (login: string, push: boolean) =>
+    JSON.stringify({ login, type: "User", permissions: { admin: false, push, pull: true } });
+  const { prompt, lines } = await promptAndLog(
+    privateRepoGh(() =>
+      [user("honzapav", true), user("reader", false), user("honzajelinek", true)].join("\n"),
+    ),
+  );
   assert.match(
     prompt,
     /any\(\["honzapav","honzajelinek","tempo-aiq-agent","app\/tempo-aiq-agent","tempo-aiq-agent\[bot\]"\]\[\]; \. == \$l\)/,
   );
-  assert.ok(lines.some((l) => l.includes("(everyone with access to the private repo;")));
+  assert.ok(lines.some((l) => l.includes("(everyone with write access to the private repo;")));
 });
 
 test("an unreadable access list falls back to the owner and loop.log says why", async () => {

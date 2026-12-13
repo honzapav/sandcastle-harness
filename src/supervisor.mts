@@ -18,7 +18,7 @@ import {
 } from "./accounts.mts";
 import { loopAgent } from "./agent.mts";
 import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
-import { resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { resolveTrustedAuthors, trustedJqDef, writersOf } from "./authors.mts";
 import {
   type Backlog,
   isThemeBranch,
@@ -503,15 +503,16 @@ export async function runSupervisor(
   const trusted = resolveTrustedAuthors(config.trustedAuthors, {
     owner: () => lookup(["repo", "view", "--json", "owner", "--jq", ".owner.login"]),
     visibility: () => lookup(["repo", "view", "--json", "visibility", "--jq", ".visibility"]),
-    // Users only: an App or bot is trusted only when trustedAuthors names it.
-    collaborators: () =>
-      lookup([
+    collaborators: () => {
+      const entries = lookup([
         "api",
         "--paginate",
         "repos/{owner}/{repo}/collaborators?affiliation=all&per_page=100",
         "--jq",
-        '.[] | select(.type == "User") | .login',
-      ])?.split("\n"),
+        ".[] | {login, type, permissions}",
+      ]);
+      return entries === undefined ? undefined : writersOf(entries);
+    },
     self: () =>
       lookup(["api", "graphql", "-f", "query={viewer{login}}", "--jq", ".data.viewer.login"]),
   });

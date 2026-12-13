@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLogin, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { isLogin, loginForms, resolveTrustedAuthors, trustedJqDef, writersOf } from "./authors.mts";
 
 const lookup = (
   owner?: string,
@@ -96,7 +96,7 @@ test("an App's own login is trusted in every form gh prints it", () => {
   assert.match(jq, /"app\/firebird-aiq-agent"/);
 });
 
-test("a private repo trusts everyone with access to it, plus the agent", () => {
+test("a private repo trusts the people with write access to it, plus the agent", () => {
   let ownerAsked = false;
   const trusted = resolveTrustedAuthors(undefined, {
     owner: () => {
@@ -116,7 +116,10 @@ test("a private repo trusts everyone with access to it, plus the agent", () => {
   ]);
   assert.equal(ownerAsked, false);
   assert.equal(trusted.warning, undefined);
-  assert.match(trusted.description, /\(everyone with access to the private repo; the agent is /);
+  assert.match(
+    trusted.description,
+    /\(everyone with write access to the private repo; the agent is /,
+  );
 });
 
 test("a public or internal repo keeps the owner default and never lists collaborators", () => {
@@ -162,4 +165,27 @@ test("access-list entries that are not logins are dropped", () => {
     lookup("org", undefined, "private", ["alice", "", "a'b"]),
   );
   assert.deepEqual(trusted.logins, ["alice"]);
+});
+
+test("only users with write, maintain or admin access count as writers", () => {
+  const entry = (login: string, type: string, permissions: Record<string, boolean>) =>
+    JSON.stringify({ login, type, permissions });
+  const lines = [
+    entry("admin", "User", { admin: true, maintain: true, push: true, triage: true, pull: true }),
+    entry("maintainer", "User", { admin: false, maintain: true, push: false, pull: true }),
+    entry("writer", "User", { admin: false, push: true, pull: true }),
+    entry("reader", "User", {
+      admin: false,
+      maintain: false,
+      push: false,
+      triage: false,
+      pull: true,
+    }),
+    entry("triager", "User", { admin: false, push: false, triage: true, pull: true }),
+    entry("some-bot[bot]", "Bot", { push: true }),
+    '{"login":"nopermissions","type":"User"}',
+    "not json",
+    "",
+  ].join("\n");
+  assert.deepEqual(writersOf(lines), ["admin", "maintainer", "writer"]);
 });

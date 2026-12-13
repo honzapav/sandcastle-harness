@@ -1,8 +1,8 @@
 // Issue text the agent reads comes from trusted logins only. The repo may be
 // public: anyone can comment on a `ready-for-agent` issue, and a comment the
 // prompt shows verbatim is an instruction to the agent. A private repo can be
-// read and written only by those it is shared with, so there the repo's
-// access list is the trust boundary. The harness resolves the trusted logins
+// read and written only by those it is shared with, so there the people
+// who may push to it are trusted. The harness resolves the trusted logins
 // once at start and bakes them into the jq filters of the prompt's shell
 // expressions, so the agent never sees the other text.
 
@@ -23,8 +23,8 @@ export interface AuthorLookup {
   /** `PRIVATE`, `PUBLIC` or `INTERNAL` (`gh repo view`). */
   visibility: () => string | undefined;
   /**
-   * Users with access to the repo: collaborators, members through teams and
-   * the organisation's base permission, organisation owners
+   * Users with write access to the repo (writersOf): collaborators, members
+   * through teams and the organisation's base permission, organisation owners
    * (`GET /repos/{owner}/{repo}/collaborators?affiliation=all`, which an App
    * installation token reads with Metadata: read). Undefined when the list
    * cannot be read.
@@ -46,6 +46,30 @@ export interface TrustedAuthors {
   warning?: string;
 }
 
+/**
+ * Logins of the users with at least write access, from the collaborators
+ * endpoint's entries, one JSON object per line. A read-only collaborator can
+ * comment but must not steer an agent that pushes to the repo; Apps and bots
+ * are trusted only when trustedAuthors names them.
+ */
+export function writersOf(jsonLines: string): string[] {
+  const logins: string[] = [];
+  for (const line of jsonLines.split("\n")) {
+    if (line.trim() === "") continue;
+    let entry: { login?: unknown; type?: unknown; permissions?: Record<string, unknown> };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const p = entry.permissions ?? {};
+    const writes = p.push === true || p.maintain === true || p.admin === true;
+    if (entry.type === "User" && writes && typeof entry.login === "string")
+      logins.push(entry.login);
+  }
+  return logins;
+}
+
 /** Where the default comes from when `trustedAuthors` is unset. */
 function defaultAuthors(lookup: AuthorLookup): {
   base: string[];
@@ -64,12 +88,13 @@ function defaultAuthors(lookup: AuthorLookup): {
     };
   if (visibility !== "PRIVATE") return { base: owner(), source: "the repo owner" };
   const users = lookup.collaborators()?.filter(isLogin) ?? [];
-  if (users.length > 0) return { base: users, source: "everyone with access to the private repo" };
+  if (users.length > 0)
+    return { base: users, source: "everyone with write access to the private repo" };
   return {
     base: owner(),
     source: "the repo owner; the private repo's access list could not be read",
     warning:
-      "Trusted issue authors: the access list of the private repo could not be read (GET /repos/{owner}/{repo}/collaborators), so only the repo owner and the agent are trusted. In an organisation repo the agent then sees no human's issue text. The loop's GitHub App needs the repository permission Metadata: read (a token: read access to the repo's metadata and push access); or set trustedAuthors in .sandcastle/config.json.",
+      "Trusted issue authors: the access list of the private repo could not be read or named no user with write access (GET /repos/{owner}/{repo}/collaborators), so only the repo owner and the agent are trusted. In an organisation repo the agent then sees no human's issue text. The loop's GitHub App needs the repository permission Metadata: read (a token: read access to the repo's metadata and push access); or set trustedAuthors in .sandcastle/config.json.",
   };
 }
 
@@ -84,8 +109,8 @@ export function loginForms(login: string): string[] {
 }
 
 /**
- * `trustedAuthors` from the config; when unset, everyone with access to a
- * private repo, else the repo owner (also when the access list cannot be
+ * `trustedAuthors` from the config; when unset, everyone with write access to
+ * a private repo, else the repo owner (also when the access list cannot be
  * read, with a warning). Plus the agent's own login so it reads back what it
  * wrote. Empty when no source yields a login: the caller must not start an
  * agent that way.

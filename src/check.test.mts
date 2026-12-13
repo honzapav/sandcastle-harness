@@ -83,7 +83,7 @@ test("check names what is off", () => {
   assert.equal(lines[1], 'Review phase: off ("review": false in the config).');
   assert.match(
     lines[2],
-    /by everyone with access to the repo if it is private, else the repo owner \(resolved at start/,
+    /by the people with write access to the repo if it is private, else the repo owner \(resolved at start/,
   );
   assert.equal(lines[4], "Egress: not fenced (host mode has no container).");
   assert.equal(lines[5], "Sandbox secrets: none (keychain.sandboxSecrets).");
