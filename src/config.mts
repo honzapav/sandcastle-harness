@@ -233,7 +233,7 @@ const DEFAULTS = {
   maxRuns: 24,
   switchAccountAt: { fiveHour: 85, sevenDay: 95 } as SwitchAccountAt,
   idleTimeoutSeconds: 1800,
-  autoCompactWindow: 25,
+  autoCompactWindow: 750_000,
   sandboxSetup: [] as string[],
   sandboxEnv: {} as Record<string, string>,
   hostPreStart: [] as string[],
@@ -366,10 +366,23 @@ function positiveNumber(value: unknown, key: string): number | undefined {
   return value;
 }
 
-function percentage(value: unknown, key: string, fallback: number): number {
+// Claude Code reads `autoCompactWindow` as a size in tokens, at least 100k.
+// A value of 1 to 99 is the percentage of a 1M window left at compaction that
+// configs written before 0.32 hold; it becomes the size it stood for (25 ->
+// 750 000), so those configs keep working.
+const MIN_COMPACT_WINDOW = 100_000;
+const LEGACY_WINDOW = 1_000_000;
+
+function compactWindow(value: unknown, fallback: number): number {
   if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 99) {
-    throw new ConfigError(`${key} must be an integer percentage between 1 and 99`);
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new ConfigError("autoCompactWindow must be a whole number of tokens, at least 100000");
+  }
+  if (value <= 99) return Math.max(MIN_COMPACT_WINDOW, (LEGACY_WINDOW * (100 - value)) / 100);
+  if (value < MIN_COMPACT_WINDOW) {
+    throw new ConfigError(
+      `autoCompactWindow is a size in tokens of at least ${MIN_COMPACT_WINDOW} (or, as before, a percentage of 1 to 99); got ${value}`,
+    );
   }
   return value;
 }
@@ -833,11 +846,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       "idleTimeoutSeconds",
       DEFAULTS.idleTimeoutSeconds,
     ),
-    autoCompactWindow: percentage(
-      raw.autoCompactWindow,
-      "autoCompactWindow",
-      DEFAULTS.autoCompactWindow,
-    ),
+    autoCompactWindow: compactWindow(raw.autoCompactWindow, DEFAULTS.autoCompactWindow),
     sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),
     sandboxEnv: sandboxEnvRaw as Record<string, string>,
     hostPreStart: stringList(raw.hostPreStart, "hostPreStart"),

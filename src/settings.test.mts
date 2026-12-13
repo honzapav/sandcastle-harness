@@ -352,8 +352,9 @@ test("the context budget is part of the same settings file", () => {
     DEFAULT_AUTO_COMPACT_WINDOW,
   );
   assert.equal(
-    (claudeSettings("/h/close-guard.mjs", 40) as { autoCompactWindow: number }).autoCompactWindow,
-    40,
+    (claudeSettings("/h/close-guard.mjs", 400_000) as { autoCompactWindow: number })
+      .autoCompactWindow,
+    400_000,
   );
   // Claude Code's own default bounds Bash output; the harness never raises it.
   assert.equal("bashOutputMaxChars" in claudeSettings("/h/close-guard.mjs"), false);

@@ -310,12 +310,17 @@ test("rejects a price that is not a non-negative number", () => {
   assert.throws(() => normalizeConfig({ ...minimal, pricing: [] }), ConfigError);
 });
 
-test("autoCompactWindow defaults to a quarter of the window and must be a sane percentage", () => {
-  assert.equal(normalizeConfig(minimal).autoCompactWindow, 25);
-  assert.equal(normalizeConfig({ ...minimal, autoCompactWindow: 40 }).autoCompactWindow, 40);
-  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 0 }), ConfigError);
-  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 100 }), ConfigError);
-  assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: 12.5 }), ConfigError);
+test("autoCompactWindow is a size in tokens; an old percentage becomes the size it stood for", () => {
+  assert.equal(normalizeConfig(minimal).autoCompactWindow, 750_000);
+  assert.equal(
+    normalizeConfig({ ...minimal, autoCompactWindow: 400_000 }).autoCompactWindow,
+    400_000,
+  );
+  assert.equal(normalizeConfig({ ...minimal, autoCompactWindow: 25 }).autoCompactWindow, 750_000);
+  assert.equal(normalizeConfig({ ...minimal, autoCompactWindow: 40 }).autoCompactWindow, 600_000);
+  assert.equal(normalizeConfig({ ...minimal, autoCompactWindow: 99 }).autoCompactWindow, 100_000);
+  for (const bad of [0, 100, 99_999, 12.5, "auto"])
+    assert.throws(() => normalizeConfig({ ...minimal, autoCompactWindow: bad }), ConfigError);
 });
 
 test("rejects unknown keys instead of ignoring them", () => {
