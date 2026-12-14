@@ -17,7 +17,7 @@ import {
   switchPercentFor,
 } from "./accounts.mts";
 import { loopAgent } from "./agent.mts";
-import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo } from "./agentrepo.mts";
+import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo, scrubAgentRepo } from "./agentrepo.mts";
 import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
@@ -66,6 +66,7 @@ import {
   type EgressRuntime,
   effectiveAllowlist,
   egressProxyEnv,
+  egressTunnelPorts,
 } from "./egress.mts";
 import { type GithubAuth, startGithubAuth } from "./githubapp.mts";
 import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.mts";
@@ -96,7 +97,7 @@ import {
   writeReviewPrompt,
 } from "./prompt.mts";
 import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
-import { secretEnvForAgent, takeNotifySecrets } from "./secrets.mts";
+import { redact, rememberSecret, secretEnvForAgent, takeNotifySecrets } from "./secrets.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { sequentialSetup } from "./setup.mts";
 import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
@@ -139,7 +140,12 @@ const LIMIT_FALLBACK_MS = 30 * 60_000;
 const FAILURE_BACKOFFS_MIN = [5, 10, 20, 40, 80, 160];
 
 function log(message: string): void {
-  console.log(`[loop ${new Date().toISOString()}] ${message}`);
+  console.log(`[loop ${new Date().toISOString()}] ${secretFree(message)}`);
+}
+
+/** Text safe to log, notify or record: no secret the loop holds, the current GitHub token included. */
+function secretFree(text: string): string {
+  return redact(text, [process.env.GH_TOKEN]);
 }
 
 /**
@@ -176,6 +182,15 @@ export function installStopSignals(handler: (signal: string) => Promise<void>): 
       }
       void handler(signal);
     });
+}
+
+/** `owner/name` of origin in the host repo; empty when origin is not a GitHub url. */
+function originRepoOf(repoRoot: string): string {
+  try {
+    return repoFromRemoteUrl(git(["remote", "get-url", "origin"], repoRoot));
+  } catch {
+    return "";
+  }
 }
 
 function git(args: string[], cwd?: string): string {
@@ -384,6 +399,7 @@ export interface SupervisorDeps {
   ghOutput?: (args: string[]) => string;
   /** Docker mode: the agent's own clone, ready for a run; returns its path. */
   prepareAgentRepo?: (repoRoot: string, mainBranch: string) => string;
+  scrubAgentRepo?: (repoRoot: string) => void;
   /** Registers the handler for a stop by signal (tmux kill-session, Ctrl-C); production uses process signals. */
   onStopSignal?: (handler: (signal: string) => Promise<void>) => void;
   /** Docker mode with egress on: the allowlist proxy; production starts it with docker. */
@@ -412,6 +428,7 @@ export async function runSupervisor(
   // Whatever ends the loop ends the heartbeat with it.
   let stopHeartbeat = (): void => {};
   let stopGithub = (): void => {};
+  let revokeGithub = (): Promise<void> => Promise.resolve();
   // Set once the loop exits: a failure handler that catches the exit (an
   // injected exit throws) passes it on instead of taking it for a failure.
   let exiting = false;
@@ -427,7 +444,7 @@ export async function runSupervisor(
     deps.commitMessage ??
     ((sha: string) => {
       try {
-        return git(["show", "-s", "--format=%B", sha], agentRepo);
+        return git(["show", "-s", "--format=%B", sha], hostSide());
       } catch {
         return "";
       }
@@ -472,6 +489,20 @@ export async function runSupervisor(
   if (inContainer) Object.assign(process.env, hostGitEnv(process.env));
   const prepare = deps.prepareAgentRepo ?? prepareAgentRepo;
   let agentRepo = repoRoot;
+  const scrub = deps.scrubAgentRepo ?? scrubAgentRepo;
+  // The container can write the clone's git config, and git runs commands a
+  // config names: the config is put back before each git call made here.
+  const hostSide = (): string => {
+    if (inContainer) scrub(repoRoot);
+    return agentRepo;
+  };
+  const tipOf = (name: string): string => {
+    try {
+      return branchTip(name, hostSide());
+    } catch {
+      return "";
+    }
+  };
   // The gh calls of the webhook and the batch PR: stderr in the error, 60 s at most.
   const ghBatch = deps.ghOutput ?? ghRunner(repoRoot);
   // Before the first gh call: with an App, GH_TOKEN exists once issued.
@@ -481,6 +512,7 @@ export async function runSupervisor(
       log,
       now,
       every: deps.every,
+      repository: config.githubApp ? originRepoOf(repoRoot) : undefined,
     });
   } catch (e) {
     log(`GitHub: ${(e as Error).message}`);
@@ -488,6 +520,7 @@ export async function runSupervisor(
     exit(1);
   }
   stopGithub = github.stop;
+  revokeGithub = () => github.revoke?.() ?? Promise.resolve();
   await haltIfEnding();
   // Issue text by anyone else never reaches a prompt: the repo may be
   // public, and a comment the agent reads is an instruction to it. Resolved
@@ -692,6 +725,7 @@ export async function runSupervisor(
   requireToken("CLAUDE_CODE_OAUTH_TOKEN");
   // Repo-declared secrets arrive the same way, under launcher-private names.
   const sandboxSecrets = secretEnvForAgent(config);
+  for (const value of Object.values(sandboxSecrets)) rememberSecret(value);
 
   // Git refuses to check out one branch in two worktrees. In host mode the
   // agent gets the batch branch in a worktree of the host repo under
@@ -745,6 +779,7 @@ export async function runSupervisor(
     log(
       `Claude account ${name}: its token came back empty from the Keychain; the loop runs without it.`,
     );
+  for (const account of fromEnv.accounts) rememberSecret(account.token);
   const pool = new AccountPool(fromEnv.accounts, now);
   log(
     `Claude accounts: ${pool.accounts.map((account) => account.name).join(" > ")} (never on extra usage; switch at ${config.switchAccountAt.fiveHour}% of the 5-hour, ${config.switchAccountAt.sevenDay}% of a 7-day window).`,
@@ -841,6 +876,7 @@ export async function runSupervisor(
           repoRoot,
           allow: effectiveAllowlist(config.egress, config.telemetry?.endpoint),
           hostPorts: config.egress.hostPorts,
+          tunnelPorts: egressTunnelPorts(config.telemetry?.endpoint),
         }))
       : undefined;
   if (egress && !deps.egress) process.on("exit", () => egress.stop());
@@ -941,7 +977,7 @@ export async function runSupervisor(
   function dropAccount(account: Account, error: Error): void {
     pool.disable(account, "token rejected");
     log(
-      `Claude account ${account.name}: authentication failed, dropped for this loop: ${error.message.slice(0, 200)}`,
+      `Claude account ${account.name}: authentication failed, dropped for this loop: ${secretFree(error.message).slice(0, 200)}`,
     );
   }
 
@@ -1290,7 +1326,7 @@ export async function runSupervisor(
           reviewPosted(startedAt),
         );
         log(
-          `Worktree cleanup failed after the review ended (${e.message.slice(0, 200)}); the review is posted, so it counts.`,
+          `Worktree cleanup failed after the review ended (${secretFree(e.message).slice(0, 200)}); the review is posted, so it counts.`,
         );
         return recovered;
       });
@@ -1351,7 +1387,7 @@ export async function runSupervisor(
         return await onAccount(notify, reviewOnAccount);
       } catch (e) {
         if (exiting) throw e;
-        const message = `Review failed: ${(e as Error).message.slice(0, 300)}`;
+        const message = `Review failed: ${secretFree((e as Error).message).slice(0, 300)}`;
         log(message);
         await notify("review-failed", message);
         return undefined;
@@ -1410,7 +1446,7 @@ export async function runSupervisor(
             if (guard.tripped) throw e;
             const recovered = afterCleanupFailure(e, streamed.text(), FIX_DONE_SIGNAL, () => true);
             log(
-              `Worktree cleanup failed after fix round ${round} ended (${e.message.slice(0, 200)}); the round counts.`,
+              `Worktree cleanup failed after fix round ${round} ended (${secretFree(e.message).slice(0, 200)}); the round counts.`,
             );
             return recovered;
           });
@@ -1447,7 +1483,7 @@ export async function runSupervisor(
         return true;
       } catch (e) {
         if (exiting) throw e;
-        const message = `Fix round ${round} failed: ${(e as Error).message.slice(0, 300)}`;
+        const message = `Fix round ${round} failed: ${secretFree((e as Error).message).slice(0, 300)}`;
         log(message);
         await notify("fix-failed", message);
         return false;
@@ -1545,7 +1581,8 @@ export async function runSupervisor(
   // (which may take a while) starts. A second caller gets the end already in
   // progress, so one loop sends one summary and waits for its hostPostStop.
   function finishLoop(outcome: string, runId: string, ok = false): Promise<void> {
-    ending ??= endLoop(outcome, runId, ok);
+    // hostPostStop may still need the token; it goes last.
+    ending ??= endLoop(outcome, runId, ok).then(() => revokeGithub());
     return ending;
   }
 
@@ -1697,7 +1734,14 @@ export async function runSupervisor(
   const checkoutRepo = (): string | undefined => {
     if (!inContainer) return repoRoot;
     const clone = resolve(repoRoot, AGENT_REPO_PATH);
-    return existsSync(resolve(clone, ".git", "HEAD")) ? clone : undefined;
+    if (!existsSync(resolve(clone, ".git", "HEAD"))) return undefined;
+    try {
+      scrub(repoRoot);
+    } catch (e) {
+      log(`Could not reset the git config of ${clone}: ${(e as Error).message}`);
+      return undefined;
+    }
+    return clone;
   };
 
   // Brings origin's batch branch into the checkout repo; true when it did.
@@ -1774,7 +1818,7 @@ export async function runSupervisor(
       log(`Opened draft PR #${batchPr.number} for ${branch}: ${batchPr.url}`);
     } catch (e) {
       log(
-        `No draft PR for ${branch} (${reasonOf(e).slice(0, 300)}); the agent opens the PR with its first issue.`,
+        `No draft PR for ${branch} (${secretFree(reasonOf(e)).slice(0, 300)}); the agent opens the PR with its first issue.`,
       );
     }
   }
@@ -1932,7 +1976,7 @@ export async function runSupervisor(
       syncBatchCloses();
     };
     const startedAt = Date.now();
-    let tipBefore = branchTip(branch, agentRepo);
+    let tipBefore = tipOf(branch);
 
     try {
       // Every run starts from a clean clone: fresh config, no hooks, origin
@@ -2105,7 +2149,7 @@ export async function runSupervisor(
         type: "run-end",
         run: runNumber,
         outcome: "failed",
-        error: failed.message.slice(0, 2000),
+        error: secretFree(failed.message).slice(0, 2000),
         iterations,
         commits,
         closed: [...closed].sort((a, b) => a - b),
@@ -2113,7 +2157,7 @@ export async function runSupervisor(
         usage: runUsage,
         costUsd: costOf(runUsage, price),
       });
-      const failMessage = `Run failed: ${failed.message.slice(0, 300)}`;
+      const failMessage = `Run failed: ${secretFree(failed.message).slice(0, 300)}`;
       log(failMessage);
       await notify("run-failed", failMessage);
     }
@@ -2172,7 +2216,7 @@ export async function runSupervisor(
         await ensureAccount(notify);
         continue;
       }
-      const message = `Authentication failed, stopping: ${failed.message.slice(0, 300)}`;
+      const message = `Authentication failed, stopping: ${secretFree(failed.message).slice(0, 300)}`;
       log(message);
       await notify("stopped", message);
       await finishLoop("stopped, authentication failed", runId);
@@ -2180,7 +2224,7 @@ export async function runSupervisor(
     }
 
     if (failed) {
-      otherFailures = branchTip(branch, agentRepo) !== tipBefore ? 1 : otherFailures + 1;
+      otherFailures = tipOf(branch) !== tipBefore ? 1 : otherFailures + 1;
       if (otherFailures > FAILURE_BACKOFFS_MIN.length) {
         const message =
           "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";

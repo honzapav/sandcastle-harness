@@ -23,6 +23,8 @@ export interface GithubAppConfig {
   installationId: string;
   /** Keychain service (Linux: secret file) holding the App's private key. */
   privateKeyKeychainService: string;
+  /** Other repos of the installation's owner the token also covers, by name; the loop's own is always in. */
+  repositories?: string[];
 }
 
 /** Launcher-private variable the private key travels in, launcher to supervisor. */
@@ -104,6 +106,7 @@ export async function issueInstallationToken(
   app: GithubAppConfig,
   privateKeyPem: string,
   deps: TokenDeps = {},
+  repositories?: string[],
 ): Promise<InstallationToken> {
   const now = deps.now ?? Date.now;
   const url = `${deps.apiBase ?? GITHUB_API}/app/installations/${app.installationId}/access_tokens`;
@@ -114,7 +117,10 @@ export async function issueInstallationToken(
       "x-github-api-version": "2022-11-28",
       "user-agent": "sandcastle-harness",
       authorization: `Bearer ${appJwt(app.appId, privateKeyPem, now())}`,
+      ...(repositories ? { "content-type": "application/json" } : {}),
     },
+    // Without the list GitHub issues a token for every repo of the installation.
+    ...(repositories ? { body: JSON.stringify({ repositories }) } : {}),
   });
   if (!res.ok)
     throw new Error(
@@ -125,6 +131,30 @@ export async function issueInstallationToken(
   if (!TOKEN_RE.test(token))
     throw new Error(`GitHub issued no token for App ${app.slug}: the response has no usable token`);
   return { token, expiresAtMs: Date.parse(String(body.expires_at)) || now() + 3_600_000 };
+}
+
+const REVOKE_TIMEOUT_MS = 5_000;
+
+/** Revokes an installation token; true when GitHub confirmed it. Never throws. */
+export async function revokeInstallationToken(
+  token: string,
+  deps: TokenDeps = {},
+): Promise<boolean> {
+  try {
+    const res = await (deps.fetch ?? fetch)(`${deps.apiBase ?? GITHUB_API}/installation/token`, {
+      method: "DELETE",
+      headers: {
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "sandcastle-harness",
+        authorization: `Bearer ${token}`,
+      },
+      signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
+    });
+    return res.status === 204;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -171,13 +201,17 @@ export interface GithubAuth {
   agentEnv: Record<string, string>;
   /** Docker bind mounts (the gh config directory, read-only). */
   mounts: { hostPath: string; sandboxPath: string; readonly: boolean }[];
-  /** Ends the renewal and deletes the token files: the token outlives the loop by up to an hour. */
+  /** Ends the renewal and deletes the token files. */
   stop: () => void;
+  /** Revokes the App's current token at GitHub, so a copy of it ends with the loop; absent with a Keychain token. */
+  revoke?: () => Promise<void>;
 }
 
 export interface GithubAuthOptions extends TokenDeps {
   /** The supervisor's environment: the key is taken out of it, GH_TOKEN put in. */
   env?: NodeJS.ProcessEnv;
+  /** `owner/name` of the loop's repo, from origin's url: the App's token is issued for it only. */
+  repository?: string;
   /** gh config directory on the host; default ghConfigDir(project). */
   dir?: string;
   log: (line: string) => void;
@@ -233,21 +267,27 @@ export async function startGithubAuth(
   const key = takeKey(env, app);
   const now = options.now ?? Date.now;
   const dir = options.dir ?? ghConfigDir(config.project);
-  let current = await issueInstallationToken(app, key, options);
+  const own = options.repository?.split("/")[1];
+  if (!own)
+    throw new Error(
+      `origin is not a GitHub repo, so the token of App ${app.slug} cannot be limited to it`,
+    );
+  const repositories = [...new Set([own, ...(app.repositories ?? [])])];
+  let current = await issueInstallationToken(app, key, options, repositories);
   const apply = (): void => {
     writeGhConfig(dir, current.token);
     env.GH_TOKEN = current.token;
   };
   apply();
   options.log(
-    `GitHub: installation token of App ${app.slug} (installation ${app.installationId}), renewed while the loop runs.`,
+    `GitHub: installation token of App ${app.slug} (installation ${app.installationId}) for ${repositories.join(", ")}, renewed while the loop runs.`,
   );
   let renewing = false;
   const renew = async (): Promise<void> => {
     if (renewing || current.expiresAtMs - now() > TOKEN_RENEW_BEFORE_MS) return;
     renewing = true;
     try {
-      current = await issueInstallationToken(app, key, options);
+      current = await issueInstallationToken(app, key, options, repositories);
       apply();
       options.log(`GitHub: token of App ${app.slug} renewed.`);
     } catch (e) {
@@ -272,6 +312,12 @@ export async function startGithubAuth(
     stop: () => {
       stopRenewal();
       rmSync(dir, { recursive: true, force: true });
+    },
+    revoke: async () => {
+      if (!(await revokeInstallationToken(current.token, options)))
+        options.log(
+          `GitHub: the token of App ${app.slug} could not be revoked; it expires within the hour.`,
+        );
     },
   };
 }

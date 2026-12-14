@@ -1,0 +1,7 @@
+.sandcastle/logs/
+.sandcastle/worktrees/
+.sandcastle/agent-repo/
+.sandcastle/node_modules/
+.sandcastle/prompt.generated.md
+.sandcastle/prompt.*.generated.md
+.sandcastle/claude-home/

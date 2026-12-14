@@ -13,5 +13,6 @@ export function parseAuthority(authority: string): { host: string; port: number 
 export function createEgressProxy(options: {
   allow: readonly string[];
   log: (refusal: Refusal) => void;
+  tunnelPorts?: readonly number[];
 }): Server;
 export function createHostForwarder(options: { host: string; port: number }): NetServer;

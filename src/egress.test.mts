@@ -15,6 +15,7 @@ import {
   EGRESS_LOG_PATH,
   effectiveAllowlist,
   egressProxyEnv,
+  egressTunnelPorts,
   summarizeRefusals,
 } from "./egress.mts";
 import {
@@ -64,7 +65,11 @@ test("the proxy tunnels to an allowed host and refuses and logs any other", asyn
   const upstream = net.createServer((socket) => socket.end());
   const upstreamPort = await listen(upstream);
   const refused: unknown[] = [];
-  const proxy = createEgressProxy({ allow: ["localhost"], log: (e: unknown) => refused.push(e) });
+  const proxy = createEgressProxy({
+    allow: ["localhost"],
+    log: (e: unknown) => refused.push(e),
+    tunnelPorts: [upstreamPort],
+  });
   const proxyPort = await listen(proxy);
   try {
     assert.equal(
@@ -73,6 +78,13 @@ test("the proxy tunnels to an allowed host and refuses and logs any other", asyn
     );
     assert.equal(await connectThrough(proxyPort, "example.com:443"), "HTTP/1.1 403 Forbidden");
     assert.equal(refused.length, 1);
+    // An allowed host on another port is another service, SSH for one.
+    assert.equal(await connectThrough(proxyPort, "localhost:22"), "HTTP/1.1 403 Forbidden");
+    assert.deepEqual(
+      { ...(refused[1] as object), time: undefined },
+      { time: undefined, host: "localhost", port: 22, method: "CONNECT" },
+    );
+    refused.pop();
     assert.deepEqual(
       { ...(refused[0] as object), time: undefined },
       { time: undefined, host: "example.com", port: 443, method: "CONNECT" },
@@ -86,7 +98,11 @@ test("the proxy tunnels to an allowed host and refuses and logs any other", asyn
 test("a client that hangs up on a refused CONNECT leaves the proxy up", async () => {
   const upstream = net.createServer((socket) => socket.end());
   const upstreamPort = await listen(upstream);
-  const proxy = createEgressProxy({ allow: ["localhost"], log: () => {} });
+  const proxy = createEgressProxy({
+    allow: ["localhost"],
+    log: () => {},
+    tunnelPorts: [upstreamPort],
+  });
   const proxyPort = await listen(proxy);
   try {
     for (let i = 0; i < 3; i++) {
@@ -372,4 +388,11 @@ test("host ports go to the proxy container with a host-gateway entry; without th
   const without = runArgs();
   assert.ok(!without.includes("--add-host"));
   assert.ok(!without.some((a) => a.startsWith("EGRESS_HOST_PORTS=")));
+});
+
+test("tunnels reach 443, and the port of an HTTPS telemetry endpoint", () => {
+  assert.deepEqual(egressTunnelPorts(), [443]);
+  assert.deepEqual(egressTunnelPorts("https://otlp.example.com/v1"), [443]);
+  assert.deepEqual(egressTunnelPorts("https://otlp.example.com:4318/v1"), [443, 4318]);
+  assert.deepEqual(egressTunnelPorts("http://otlp.example.com:4318"), [443]);
 });

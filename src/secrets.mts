@@ -109,3 +109,22 @@ export function takeNotifySecrets(
   for (const name of Object.keys(out)) delete env[secretEnvName(name, "notifySecrets")];
   return out;
 }
+
+// Sandcastle passes the agent's environment to `docker run` as arguments, so
+// a failed docker command can quote a secret in its error text. What the
+// supervisor logs, notifies or records of an error goes through redact().
+const remembered = new Set<string>();
+const MIN_REDACTED_LENGTH = 8;
+
+/** Marks a value as secret for redact(); short values are skipped, they would match ordinary text. */
+export function rememberSecret(value: string | undefined): void {
+  if (value && value.length >= MIN_REDACTED_LENGTH) remembered.add(value);
+}
+
+/** `text` with every remembered secret, and `extra` ones, replaced by `[redacted]`. */
+export function redact(text: string, extra: (string | undefined)[] = []): string {
+  let out = text;
+  for (const value of [...remembered, ...extra])
+    if (value && value.length >= MIN_REDACTED_LENGTH) out = out.split(value).join("[redacted]");
+  return out;
+}

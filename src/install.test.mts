@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ import {
   installIsStale,
   latestReleaseVersion,
   pinnedHarnessVersion,
+  releaseCommitOnDefaultBranch,
   releaseListFailure,
 } from "./install.mts";
 
@@ -161,4 +163,40 @@ test("releaseListFailure names git's last error line, the spawn error, or nothin
     releaseListFailure(undefined),
     "Could not list harness releases; staying on the installed version.",
   );
+});
+
+test("a release tag counts only when the default branch contains its commit", () => {
+  const root = mkdtempSync(join(tmpdir(), "release-check-"));
+  const repo = join(root, "harness");
+  const git = (args: string[]) =>
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        ...args,
+      ],
+      { cwd: repo, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } },
+    ).trim();
+  mkdirSync(repo);
+  git(["init", "--quiet", "-b", "main"]);
+  git(["commit", "--quiet", "--allow-empty", "-m", "one"]);
+  git(["tag", "v1.0.0"]);
+  git(["commit", "--quiet", "--allow-empty", "-m", "two"]);
+  git(["tag", "-a", "v1.1.0", "-m", "annotated"]);
+  const onMain = git(["rev-parse", "HEAD"]);
+  git(["checkout", "--quiet", "-b", "side"]);
+  git(["commit", "--quiet", "--allow-empty", "-m", "not merged"]);
+  git(["tag", "v9.0.0"]);
+  git(["checkout", "--quiet", "main"]);
+
+  assert.equal(releaseCommitOnDefaultBranch(repo, "1.1.0"), onMain);
+  assert.equal(releaseCommitOnDefaultBranch(repo, "1.0.0"), git(["rev-parse", "v1.0.0"]));
+  assert.equal(releaseCommitOnDefaultBranch(repo, "9.0.0"), null);
+  assert.equal(releaseCommitOnDefaultBranch(repo, "2.0.0"), null);
+  assert.equal(releaseCommitOnDefaultBranch(join(root, "missing"), "1.0.0"), null);
 });

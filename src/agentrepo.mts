@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 // The container never sees the host repo's .git. Sandcastle bind-mounts the
@@ -21,6 +21,8 @@ export const AGENT_REPO_PATH = ".sandcastle/agent-repo";
 export const HOST_GIT_CONFIG: readonly (readonly [string, string])[] = [
   ["core.hooksPath", "/dev/null"],
   ["core.fsmonitor", "false"],
+  ["log.showSignature", "false"],
+  ["protocol.ext.allow", "never"],
 ];
 
 /**
@@ -85,15 +87,67 @@ export function agentRepoConfig(originUrl: string, objectFormat: string): string
 // git reading whatever git dir the pointer names, so every run starts from a
 // fresh `git worktree add` instead. rmSync removes a symlink itself, never
 // its target.
-const RESET_PATHS = [
+const CONFIG_PATHS = [
   "config",
   "config.worktree",
   "commondir",
   "hooks",
   "info/attributes",
   "objects/info/alternates",
-  "worktrees",
 ];
+const RESET_PATHS = [...CONFIG_PATHS, "worktrees"];
+
+const isLink = (path: string): boolean =>
+  lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+
+/**
+ * Removes `relative` under `base`. The container can turn a directory on the
+ * way into a link to a host directory; the link itself is removed then, and
+ * nothing behind it. rmSync removes a link as the last component, never its
+ * target.
+ */
+function removeInside(base: string, relative: string): void {
+  const parts = relative.split("/");
+  let path = base;
+  for (const part of parts.slice(0, -1)) {
+    path = join(path, part);
+    if (isLink(path)) {
+      rmSync(path, { force: true });
+      return;
+    }
+  }
+  rmSync(join(path, parts.at(-1) as string), { recursive: true, force: true });
+}
+
+/** Loose objects and packs are only read through, and there are many: their files are not walked. */
+const UNWALKED = /^objects\/(?:[0-9a-f]{2}|pack)$/;
+
+/** True when the git dir holds a link (the container can plant one): git would read or write through it. */
+function hasLink(gitDir: string, relative = ""): boolean {
+  for (const entry of readdirSync(join(gitDir, relative), { withFileTypes: true })) {
+    const path = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.isSymbolicLink()) return true;
+    if (entry.isDirectory() && !UNWALKED.test(path) && hasLink(gitDir, path)) return true;
+  }
+  return false;
+}
+
+/** The clone's `.git` is a directory of its own with a HEAD and no link inside. */
+function isOwnGitDir(gitDir: string): boolean {
+  return (
+    lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory() === true &&
+    existsSync(join(gitDir, "HEAD")) &&
+    !hasLink(gitDir)
+  );
+}
+
+/** Written aside and renamed in: a rename replaces a link at the name, a write would follow it. */
+function writeConfig(gitDir: string, content: string): void {
+  const aside = join(gitDir, "config.harness-new");
+  rmSync(aside, { recursive: true, force: true });
+  writeFileSync(aside, content, { flag: "wx" });
+  renameSync(aside, join(gitDir, "config"));
+}
 
 /** Where sandcastle checks worktrees out, relative to the repo it is given. */
 const WORKTREES_PATH = ".sandcastle/worktrees";
@@ -110,20 +164,49 @@ export function prepareAgentRepo(repoRoot: string, mainBranch: string): string {
   const dir = resolve(repoRoot, AGENT_REPO_PATH);
   const originUrl = hostGit(["remote", "get-url", "origin"], repoRoot);
   const objectFormat = hostGit(["rev-parse", "--show-object-format"], repoRoot);
-  if (!existsSync(join(dir, ".git", "HEAD"))) {
-    // A half-made clone from an interrupted start is started over.
+  const gitDir = join(dir, ".git");
+  if (!isOwnGitDir(gitDir)) {
+    // A half-made clone from an interrupted start is started over, and so
+    // is one whose git dir the container replaced or planted a link in.
     rmSync(dir, { recursive: true, force: true });
     // --no-local copies the objects instead of hard-linking them: a
     // hard-linked object file is the host repo's file.
     hostGit(["clone", "--quiet", "--no-local", "--no-checkout", repoRoot, dir], repoRoot);
   }
-  const gitDir = join(dir, ".git");
-  for (const path of RESET_PATHS) rmSync(join(gitDir, path), { recursive: true, force: true });
+  for (const path of RESET_PATHS) removeInside(gitDir, path);
   // The worktrees themselves, `.git` pointer files included: the batch branch
   // lives on origin, so nothing in them is lost.
-  rmSync(join(dir, WORKTREES_PATH), { recursive: true, force: true });
-  writeFileSync(join(gitDir, "config"), agentRepoConfig(originUrl, objectFormat));
+  removeInside(dir, WORKTREES_PATH);
+  writeConfig(gitDir, agentRepoConfig(originUrl, objectFormat));
   hostGit(["fetch", "--quiet", "--prune", "origin"], dir);
   hostGit(["update-ref", "--no-deref", "HEAD", `refs/remotes/origin/${mainBranch}`], dir);
   return dir;
+}
+
+/**
+ * Puts the clone's git config back to what prepareAgentRepo wrote, worktrees
+ * kept. Git runs the commands a repo's config names (gpg.program, a remote's
+ * uploadpack, an ext:: url), so the supervisor calls this before each of its
+ * own git calls in the clone once a container has had it. No clone: nothing.
+ * Throws when the clone's `.git` is no longer a git dir of its own, or holds a link.
+ */
+export function scrubAgentRepo(repoRoot: string): void {
+  const dir = resolve(repoRoot, AGENT_REPO_PATH);
+  const gitDir = join(dir, ".git");
+  if (!existsSync(dir)) return;
+  // A git dir that is a link or a file names another git dir, one without
+  // HEAD sends git to the repo above, and a link inside it takes git's reads
+  // and writes elsewhere: none of them is the clone to run git in.
+  if (!isOwnGitDir(gitDir))
+    throw new Error(
+      `${dir} is not the agent's clone any more (its .git is not a git dir of its own)`,
+    );
+  const originUrl = hostGit(["remote", "get-url", "origin"], repoRoot);
+  const objectFormat = hostGit(["rev-parse", "--show-object-format"], repoRoot);
+  for (const path of CONFIG_PATHS) removeInside(gitDir, path);
+  const admin = join(gitDir, "worktrees");
+  if (isLink(admin)) rmSync(admin, { force: true });
+  else if (existsSync(admin))
+    for (const name of readdirSync(admin)) removeInside(admin, `${name}/config.worktree`);
+  writeConfig(gitDir, agentRepoConfig(originUrl, objectFormat));
 }

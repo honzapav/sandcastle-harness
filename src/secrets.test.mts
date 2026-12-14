@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
 import {
+  redact,
+  rememberSecret,
   secretEnvForAgent,
   secretExportLines,
   secretGuardLines,
@@ -72,4 +74,16 @@ test("notify secrets travel under their own prefix and leave the process environ
   assert.deepEqual(takeNotifySecrets(withNotify, env), { NTFY_TOPIC: "t-1" });
   assert.deepEqual(env, { OTHER: "x" });
   assert.throws(() => takeNotifySecrets(withNotify, {}), /notifySecrets\.NTFY_TOPIC .* is empty/);
+});
+
+test("redact replaces remembered and extra secrets, and leaves short values alone", () => {
+  // Built from parts: a literal that looks like a credential trips the secret scan in CI.
+  const claude = ["first", "remembered", "value"].join("-");
+  const github = ["second", "extra", "value"].join("-");
+  rememberSecret(claude);
+  rememberSecret("short");
+  assert.equal(
+    redact(`docker run -e A=${claude} -e B=${github} short`, [github, undefined]),
+    "docker run -e A=[redacted] -e B=[redacted] short",
+  );
 });

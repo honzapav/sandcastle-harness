@@ -318,7 +318,7 @@ export const KNOWN_KEYS = {
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
   review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
-  githubApp: ["slug", "appId", "installationId", "privateKeyKeychainService"],
+  githubApp: ["slug", "appId", "installationId", "privateKeyKeychainService", "repositories"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
   webhook: ["url", "secretKeychainService"],
   egress: ["enabled", "allow", "hostPorts"],
@@ -573,7 +573,20 @@ function githubApp(value: unknown): GithubAppConfig | undefined {
       value.privateKeyKeychainService,
       "githubApp.privateKeyKeychainService",
     ),
+    ...(value.repositories === undefined
+      ? {}
+      : { repositories: repositoryNames(value.repositories) }),
   };
+}
+
+function repositoryNames(value: unknown): string[] {
+  const names = stringList(value, "githubApp.repositories");
+  for (const name of names)
+    if (!/^[A-Za-z0-9._-]+$/.test(name))
+      throw new ConfigError(
+        `githubApp.repositories holds repo names without the owner (letters, digits, '.', '_', '-'); got ${JSON.stringify(name)}`,
+      );
+  return names;
 }
 
 // One GitHub identity per loop: a token beside an App would leave which one

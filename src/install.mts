@@ -1,5 +1,7 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The repo pins this harness by tag in .sandcastle/package.json; the launcher
@@ -160,4 +162,47 @@ export function releaseListFailure(stderr: string | null | undefined, error?: Er
   const reason = lines.at(-1) ?? error?.message;
   const detail = reason ? ` (${reason})` : "";
   return `Could not list harness releases${detail}; staying on the installed version.`;
+}
+
+const RELEASE_CHECK_TIMEOUT_MS = 60_000;
+
+/**
+ * The commit of release tag `v<version>` when the harness repo's default
+ * branch contains it, otherwise null. A tag can be pushed by whoever can
+ * write to the repo; the default branch moves only through merged pull
+ * requests, so only a release that is part of it is installed. The history
+ * is fetched without trees into a temporary repo.
+ */
+export function releaseCommitOnDefaultBranch(url: string, version: string): string | null {
+  const dir = mkdtempSync(join(tmpdir(), "sandcastle-release-"));
+  const git = (args: string[]): string | null => {
+    const result = spawnSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: RELEASE_CHECK_TIMEOUT_MS,
+    });
+    return result.status === 0 ? result.stdout.trim() : null;
+  };
+  try {
+    if (git(["init", "--quiet", "--bare"]) === null) return null;
+    const tag = `refs/tags/v${version}`;
+    const fetched = git([
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--filter=tree:0",
+      url,
+      "+HEAD:refs/heads/default",
+      `+${tag}:${tag}`,
+    ]);
+    if (fetched === null) return null;
+    const commit = git(["rev-parse", "--verify", "--quiet", `${tag}^{commit}`]);
+    if (!commit) return null;
+    return git(["merge-base", "--is-ancestor", commit, "refs/heads/default"]) === null
+      ? null
+      : commit;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }

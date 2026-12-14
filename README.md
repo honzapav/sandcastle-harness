@@ -47,8 +47,13 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
    .sandcastle/agent-repo/
    .sandcastle/node_modules/
    .sandcastle/prompt.generated.md
+   .sandcastle/prompt.*.generated.md
    .sandcastle/claude-home/
    ```
+
+   The same lines are in `templates/gitignore`. The second prompt line covers
+   the review and fix prompts (`prompt.review.generated.md`,
+   `prompt.fix.generated.md`).
 
 2. GitHub labels: `ready-for-agent`, `ralph-tracking`, `human-only` (names
    configurable). A `ralph-tracking` issue is optional; it defines a theme:
@@ -99,7 +104,11 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
    The value may be the PEM, the PEM without line breaks, base64 of it or
    the hex `security -w` prints for a value with line breaks. The key stays
    in the supervisor: it issues the installation token (one hour) and renews
-   it while the loop runs, and the agent only ever sees the token. PRs,
+   it while the loop runs, and the agent only ever sees the token. The token
+   is issued for the loop's repo only (the name in origin's url), not for
+   every repo of the installation; `"repositories": ["<name>"]` in
+   `githubApp` adds repos of the same owner the agent also needs. When the
+   loop ends the supervisor revokes the token at GitHub. PRs,
    commits and comments carry `<slug>[bot]`. To replace a key, generate a new
    one, store it under the same entry, restart the loop and delete the old
    key in the App's settings.
@@ -820,7 +829,12 @@ entry with `security find-generic-password` into a launcher-private
 variable (`SANDCASTLE_SECRET_<NAME>`), an empty one fails the start naming
 the entry, and the supervisor puts the value into the agent environment
 under `<NAME>` (container env in Docker, process env in host mode). The
-values are never in `config.json`, in argv or in `loop.log`.
+values are never in `config.json`, in the launcher's or the tmux command's
+argv, or in `loop.log`. In Docker mode sandcastle passes the agent
+environment to `docker run` as `-e NAME=value`, so the values are in that
+one command's argv while it runs; an error text that quotes it is logged,
+notified and recorded with every secret the loop holds replaced by
+`[redacted]`.
 
 ### Linux
 
@@ -862,7 +876,16 @@ the container never sees this repo's `.git`:
   sandcastle's own (worktree add, fetch, commit collection), runs with
   `core.hooksPath=/dev/null` and `core.fsmonitor=false` through
   `GIT_CONFIG_COUNT`, so a hook the agent writes into the clone's git dir
-  during a run does not run on the host either.
+  during a run does not run on the host either; `log.showSignature=false` and
+  `protocol.ext.allow=never` travel the same way.
+- Before each git call of its own in the clone (a commit message, the branch
+  tip, the fetch for the batch PR) the supervisor puts the clone's config
+  back as above, worktrees kept: git runs the commands a config names
+  (`gpg.program`, a remote's `uploadpack`, an `ext::` url), and the
+  container could have written one. A clone whose `.git` is no longer a
+  directory of its own, has no `HEAD` or holds a symbolic link gets no git
+  call from the supervisor, and the next run starts it over from a fresh
+  clone.
 
 `check` names the clone. `status` reads the batch branch from it. Host mode is
 unchanged: no container, the agent works in a worktree of this repo and its
@@ -930,6 +953,11 @@ the host ports.
 
 Only HTTP(S) through the proxy leaves the container: a client that ignores the
 proxy variables, SSH remotes (`git@github.com:`) and any other protocol fail.
+A tunnel (CONNECT) reaches port 443 only, plus the port of an HTTPS
+`telemetry.endpoint`; another port on an allowed host is refused and logged.
+The allowed hosts themselves stay a way out for whatever the container
+holds (a gist, an npm publish), so the fence limits where the agent goes, not
+what a token in it can do.
 Claude Code's optional hosts (the Datadog telemetry intake, `downloads.claude.ai`
 for the native auto-updater) are refused and show up in `egress.log`; add them
 to `egress.allow` if a project needs them.
@@ -1139,8 +1167,10 @@ with `#semver:*` and delete `.sandcastle/package-lock.json`. A running
 loop keeps its version until its next `start`. A config with a field the
 running version does not know makes `start` and `check` update first and read
 it again on the newer version; when no release knows the field, the config
-error stands. When the tags cannot be listed
-or the install fails, the loop starts on the version it has. An install
+error stands. Only a release whose tag is on the harness repo's default
+branch is installed, by its commit: a tag pushed without a merged pull
+request is skipped with a log line. When the tags cannot be listed, the tag
+cannot be checked or the install fails, the loop starts on the version it has. An install
 older than 0.13.0 does not look for releases yet: reinstall it once
 (`rm -rf .sandcastle/node_modules && ./.sandcastle/bootstrap.sh check`).
 

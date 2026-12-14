@@ -8,6 +8,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -21,6 +23,7 @@ import {
   HOST_GIT_CONFIG,
   hostGitEnv,
   prepareAgentRepo,
+  scrubAgentRepo,
 } from "./agentrepo.mts";
 
 // Real git in temp dirs: a bare "origin", the host repo cloned from it, and
@@ -236,4 +239,82 @@ test("hostGitEnv appends the hardening after existing entries and is idempotent"
   });
   assert.deepEqual(hostGitEnv(env), env);
   assert.equal(hostGitEnv({}).GIT_CONFIG_COUNT, String(HOST_GIT_CONFIG.length));
+});
+
+test("scrub puts the clone's config back and keeps its worktrees", () => {
+  const { root, origin, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  const gitDir = join(dir, ".git");
+  const tree = join(root, "tree");
+  git(["worktree", "add", "--quiet", "-b", "batch", tree, "HEAD"], dir);
+  const marker = join(root, "gpg-ran");
+  const program = join(root, "gpg.sh");
+  writeFileSync(program, `#!/bin/sh\ntouch '${marker}'\n`);
+  chmodSync(program, 0o755);
+  // What a compromised agent can write from the container.
+  git(["config", "gpg.program", program], dir);
+  git(["config", "log.showSignature", "true"], dir);
+  git(["config", "remote.origin.uploadpack", program], dir);
+  git(["config", "extensions.worktreeConfig", "true"], dir);
+  git(["config", "--worktree", "core.sshCommand", program], tree);
+  plantHook(gitDir, "post-checkout", marker);
+  writeFileSync(join(gitDir, "info", "attributes"), "* filter=evil\n");
+
+  scrubAgentRepo(host);
+
+  assert.equal(readFileSync(join(gitDir, "config"), "utf8"), agentRepoConfig(origin, "sha1"));
+  assert.ok(!existsSync(join(gitDir, "hooks")));
+  assert.ok(!existsSync(join(gitDir, "info", "attributes")));
+  assert.ok(!existsSync(join(gitDir, "worktrees", "tree", "config.worktree")));
+  assert.equal(git(["rev-parse", "--abbrev-ref", "HEAD"], tree), "batch");
+  git(["fetch", "--quiet", "origin"], dir);
+  assert.ok(!existsSync(marker));
+});
+
+test("scrub without a clone does nothing", () => {
+  const { host } = makeHostRepo();
+  scrubAgentRepo(host);
+  assert.ok(!existsSync(join(host, AGENT_REPO_PATH)));
+});
+
+test("scrub refuses a clone whose .git is a link, a file or has no HEAD", () => {
+  for (const damage of ["link", "file", "no-head"] as const) {
+    const { root, host } = makeHostRepo();
+    const dir = prepareAgentRepo(host, "main");
+    const gitDir = join(dir, ".git");
+    if (damage === "no-head") rmSync(join(gitDir, "HEAD"));
+    else {
+      const elsewhere = join(root, "elsewhere");
+      renameSync(gitDir, elsewhere);
+      if (damage === "link") symlinkSync(elsewhere, gitDir);
+      else writeFileSync(gitDir, `gitdir: ${elsewhere}\n`);
+    }
+    assert.throws(() => scrubAgentRepo(host), /not the agent's clone any more/, damage);
+  }
+});
+
+test("a link planted in the git dir stops the scrub, and the next prepare starts the clone over", () => {
+  const { root, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  const gitDir = join(dir, ".git");
+  const outside = join(root, "outside");
+  mkdirSync(join(outside, "wt"), { recursive: true });
+  writeFileSync(join(outside, "attributes"), "keep\n");
+  writeFileSync(join(outside, "config"), "keep\n");
+  writeFileSync(join(outside, "wt", "config.worktree"), "keep\n");
+  rmSync(join(gitDir, "info"), { recursive: true, force: true });
+  symlinkSync(outside, join(gitDir, "info"));
+  symlinkSync(outside, join(gitDir, "worktrees"));
+  rmSync(join(gitDir, "config"));
+  symlinkSync(join(outside, "config"), join(gitDir, "config"));
+  symlinkSync(outside, join(gitDir, "refs", "heads", "elsewhere"));
+
+  assert.throws(() => scrubAgentRepo(host), /not the agent's clone any more/);
+  prepareAgentRepo(host, "main");
+  assert.ok(!lstatSync(join(gitDir, "config")).isSymbolicLink());
+  assert.ok(!existsSync(join(gitDir, "refs", "heads", "elsewhere")));
+  assert.equal(readFileSync(join(outside, "attributes"), "utf8"), "keep\n");
+  assert.equal(readFileSync(join(outside, "config"), "utf8"), "keep\n");
+  assert.ok(existsSync(join(outside, "wt", "config.worktree")));
+  scrubAgentRepo(host);
 });

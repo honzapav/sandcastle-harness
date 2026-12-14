@@ -12,6 +12,7 @@ import {
   ghConfigFiles,
   issueInstallationToken,
   normalizePrivateKey,
+  revokeInstallationToken,
   SANDBOX_GH_CONFIG_DIR,
   startGithubAuth,
   TOKEN_CHECK_EVERY_MS,
@@ -220,6 +221,7 @@ function startApp(h: Harness, sandbox: "docker" | "host" = "docker") {
     {
       env: h.env,
       dir: h.dir,
+      repository: "honzapav/portuni",
       log: (line) => h.lines.push(line),
       fetch: fakeFetch(h.calls, h.answers),
       now: () => h.clock.now,
@@ -333,4 +335,57 @@ test("with an App a refused first token refuses the start", async () => {
   const h = appHarness([() => new Response("{}", { status: 404 })]);
   await assert.rejects(startApp(h), /HTTP 404/);
   assert.equal(h.env.GH_TOKEN, "stale");
+});
+
+test("the App's token is issued for the loop's repo and the configured ones only", async () => {
+  const h = appHarness([issued("ghs_one", NOW + HOUR)]);
+  await startGithubAuth(
+    { project: "p", sandbox: "docker", githubApp: { ...APP, repositories: ["shared", "portuni"] } },
+    {
+      env: h.env,
+      dir: h.dir,
+      repository: "honzapav/portuni",
+      log: (line) => h.lines.push(line),
+      fetch: fakeFetch(h.calls, h.answers),
+      now: () => NOW,
+      every: () => () => {},
+    },
+  );
+  assert.deepEqual(JSON.parse(String(h.calls[0].init.body)), {
+    repositories: ["portuni", "shared"],
+  });
+  assert.match(h.lines[0], /for portuni, shared,/);
+});
+
+test("an App start without a GitHub origin is refused before any token is issued", async () => {
+  const h = appHarness([]);
+  await assert.rejects(
+    startGithubAuth(
+      { project: "p", sandbox: "docker", githubApp: APP },
+      { env: h.env, dir: h.dir, log: () => {}, fetch: fakeFetch(h.calls, h.answers) },
+    ),
+    /cannot be limited/,
+  );
+  assert.equal(h.calls.length, 0);
+});
+
+test("revoke deletes the current token at GitHub and reports a refusal", async () => {
+  const h = appHarness([
+    issued("ghs_one", NOW + HOUR),
+    () => new Response(null, { status: 204 }),
+    () => new Response("{}", { status: 401 }),
+  ]);
+  const auth = await startApp(h);
+  await auth.revoke?.();
+  assert.equal(h.calls[1].url, "https://api.github.com/installation/token");
+  assert.equal(h.calls[1].init.method, "DELETE");
+  assert.equal((h.calls[1].init.headers as Record<string, string>).authorization, "Bearer ghs_one");
+  assert.equal(h.lines.length, 1);
+  await auth.revoke?.();
+  assert.match(h.lines[1], /could not be revoked/);
+});
+
+test("revokeInstallationToken survives a network failure", async () => {
+  const failing = (() => Promise.reject(new Error("offline"))) as unknown as typeof fetch;
+  assert.equal(await revokeInstallationToken("ghs_one", { fetch: failing }), false);
 });
