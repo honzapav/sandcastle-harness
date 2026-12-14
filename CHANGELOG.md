@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.32.0
 
 - `autoCompactWindow` is a size in tokens (default 750000, at least 100000), which is what Claude Code reads the setting as. The harness wrote a percentage (default 25), a value Claude Code does not accept, so the agent compacted at Claude Code's own default. A config that still holds a percentage of 1 to 99 keeps working: it is converted to the size it stood for on a 1M window (`25` becomes `750000`).
 - Security: before each git call of its own in the agent's clone (reading a commit message, the branch tip, the fetch for the batch PR) the supervisor puts the clone's git config back to the one it wrote, worktrees kept. A container could write `gpg.program`, a remote's `uploadpack` or an `ext::` url there, and the supervisor's git ran it on the host. Host git calls also run with `log.showSignature=false` and `protocol.ext.allow=never`.
