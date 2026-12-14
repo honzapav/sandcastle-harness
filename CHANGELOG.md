@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.32.1
 
 - An issue counts as closed only when it is closed. The supervisor read `gh issue close` in the agent's stream and took the issue for closed, though the stream never shows whether the command worked: after a failed gh or a refusal of the close guard the still open issue got the `closed-by-agent` label and a place in the run's closed list, and the agent's second attempt ended the iteration as "new work after the close". The supervisor now asks GitHub for the issue's state; an issue that is still open is not counted, not labelled, and the iteration goes on.
 - `start --review-only`: a clone that cannot be prepared ends the start with a log line and the loop's ordinary end (summary, `hostPostStop`, token revoked) instead of an uncaught error.
