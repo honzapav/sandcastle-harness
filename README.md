@@ -170,7 +170,8 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `dockerContext` | `.sandcastle` | Build context of the image, relative to the repo root; `.` when the Dockerfile copies files from the repo |
 | `keychain.claudeToken` | `sandcastle.claude-code.oauth-token` | Keychain service of the Claude token used when `start` gets no profile |
 | `keychain.claudeTokens` | `{}` | Profile -> Keychain service. `start <profile>` picks the account the loop starts on, the rest are the accounts it switches to on a limit, in this order. An unknown profile is refused, never defaulted |
-| `keychain.githubToken` | required | Keychain service of the GitHub PAT |
+| `keychain.githubToken` | required without `githubApp` | Keychain service of the GitHub PAT; excluded by `githubApp` |
+| `githubApp` | unset | The loop works as a GitHub App instead of a token: `slug`, `appId`, `installationId`, `privateKeyKeychainService`, optional `repositories` (further repos of the same owner the App's token covers) — see Set up a repo, step 3 |
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
 | `keychain.notifySecrets` | `{}` | Secrets of the `notify` command, `ENV_NAME` -> Keychain service (`{ "NTFY_TOPIC": "sandcastle.ntfy.topic" }`). Read like the tokens, handed to the notify command's environment only, never the agent's; `check` lists the names. `SANDCASTLE_*` and the two token names are refused |
 | `model` | `claude-opus-5-5` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
@@ -411,7 +412,7 @@ guard, so changing `autoCompactWindow` needs no image rebuild.
 Every finished iteration logs one line to `.sandcastle/logs/loop.log`:
 
 ```
-[loop 2026-09-19T08:31:02.104Z] Iteration 1/10 issue=#17 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23 subagents=0
+[loop 2026-09-19T08:31:02.104Z] Iteration 1/10 phase=implement issue=#17 duration=18m32s in=1200 cacheWrite=34000 cacheRead=980000 out=8100 total=1023300 cost=$1.23 subagents=0
 [loop 2026-09-19T11:02:41.882Z] Run finished: 4 iterations, 6 commits closing #17, #19, #20, duration=2h31m39s in=... cost=$7.41
 ```
 
@@ -438,7 +439,8 @@ numbers.
 1.25x and cache reads at 0.1x the input price unless `pricing` says otherwise.
 The loop runs on a Claude subscription, so the dollars are not an invoice —
 they are the unit that makes issues, models and projects comparable. A model
-the built-in table does not know logs `cost=n/a` until `pricing` gives it a
+the built-in table does not know (a context window suffix such as `[1m]` is
+ignored for the lookup) logs `cost=n/a` until `pricing` gives it a
 price; `check` prints which price is in use.
 
 ### Review phase
@@ -587,8 +589,10 @@ loops can therefore share one Grafana Cloud stack and still be told apart by
 dashboards. `logUserPrompts` (default false) decides whether prompt text goes
 with the events.
 
-Telemetry never takes the loop down: with the Keychain entry missing the loop
-logs one line and runs without export.
+`start` and `check` refuse a `telemetry` block whose Keychain entry is missing
+or unreadable, like any other entry the config names. Once the loop runs,
+telemetry never takes it down: a header that comes back empty inside the tmux
+session is logged in one line and the loop runs without export.
 
 ### Notifications
 

@@ -65,3 +65,14 @@ test("config overrides win over the built-in table", () => {
 test("an unknown model has no price", () => {
   assert.equal(resolveModelPrice("gpt-of-the-week"), undefined);
 });
+
+test("a context window suffix is not part of the id a price is looked up by", () => {
+  assert.deepEqual(resolveModelPrice("opus[1m]"), DEFAULT_PRICES.opus);
+  assert.deepEqual(resolveModelPrice("claude-sonnet-4-6[1m]"), DEFAULT_PRICES["claude-sonnet-4-6"]);
+  assert.deepEqual(
+    resolveModelPrice("claude-opus-4-5-20251101"),
+    DEFAULT_PRICES["claude-opus-4-5"],
+  );
+  assert.deepEqual(resolveModelPrice("claude-sonnet-4-5"), DEFAULT_PRICES["claude-sonnet-4-5"]);
+  assert.equal(resolveModelPrice("unknown[1m]"), undefined);
+});

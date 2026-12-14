@@ -693,7 +693,8 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2).filter((arg) => arg !== "--review-only");
   const reviewOnly = process.argv.includes("--review-only");
   const command = args[0];
-  const run = command === undefined ? undefined : COMMANDS[command];
+  const run =
+    command !== undefined && Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
   if (!run) usage();
   await run(loadConfigOrUpdate(command), args[1], reviewOnly);
 }

@@ -137,6 +137,33 @@ test("trustedAuthors is optional and holds GitHub logins", () => {
   );
 });
 
+test("a setting that only mentions tokens is not a secret", () => {
+  const env = { MAX_THINKING_TOKENS: "8000", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32000", MONKEY: "1" };
+  assert.deepEqual(normalizeConfig({ ...minimal, sandboxEnv: env }).sandboxEnv, env);
+  for (const key of ["TOKEN_FILE", "apiKey", "DB_PASSWORD", "MY_SECRET_VALUE"])
+    assert.throws(
+      () => normalizeConfig({ ...minimal, sandboxEnv: { [key]: "x" } }),
+      /looks like a secret/,
+      key,
+    );
+});
+
+test("values the prompt puts into shell commands are refused when they would break one", () => {
+  const ok = normalizeConfig({
+    ...minimal,
+    labels: { ready: "ready-for-agent", agent: "team:agent/loop" },
+    commitPrefix: "feat(loop)",
+    mainBranch: "release/1.x",
+  });
+  assert.equal(ok.commitPrefix, "feat(loop)");
+  assert.throws(
+    () => normalizeConfig({ ...minimal, labels: { ready: "ready for agent" } }),
+    /labels\.ready must be one word/,
+  );
+  assert.throws(() => normalizeConfig({ ...minimal, mainBranch: "main; rm -rf ." }), /mainBranch/);
+  assert.throws(() => normalizeConfig({ ...minimal, commitPrefix: 'a"b' }), /commitPrefix/);
+});
+
 test("refuses secrets in sandboxEnv", () => {
   assert.throws(
     () => normalizeConfig({ ...minimal, sandboxEnv: { GH_TOKEN: "abc" } }),
