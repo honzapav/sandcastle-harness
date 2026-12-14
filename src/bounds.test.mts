@@ -3,7 +3,11 @@ import { test } from "node:test";
 import { IterationWatcher, isStuck, nextStuckState, type StreamEvent } from "./bounds.mts";
 import { COMPLETE_SIGNAL, ISSUE_DONE_SIGNAL } from "./prompt.mts";
 
-const bash = (command: string): StreamEvent => ({ type: "toolCall", name: "Bash", formattedArgs: command });
+const bash = (command: string): StreamEvent => ({
+  type: "toolCall",
+  name: "Bash",
+  formattedArgs: command,
+});
 const text = (message: string): StreamEvent => ({ type: "text", message });
 
 test("the watcher names the issue an iteration picked", () => {
@@ -41,7 +45,10 @@ test("a completion signal disarms the watcher: sandcastle ends the iteration its
 });
 
 test("an iteration that closed its issue resets the stuck counter", () => {
-  assert.equal(nextStuckState({ issue: 14, count: 1, iterations: ["a"] }, { issue: 14, closed: true }, "b"), undefined);
+  assert.equal(
+    nextStuckState({ issue: 14, count: 1, iterations: ["a"] }, { issue: 14, closed: true }, "b"),
+    undefined,
+  );
   assert.equal(nextStuckState(undefined, { closed: false }, "b"), undefined);
 });
 
@@ -50,7 +57,11 @@ test("two consecutive iterations on the same unclosed issue mean stuck", () => {
   assert.deepEqual(first, { issue: 14, count: 1, iterations: ["run 1/2 iteration 1"] });
   assert.equal(isStuck(first), false);
   const second = nextStuckState(first, { issue: 14, closed: false }, "run 1/2 iteration 2");
-  assert.deepEqual(second, { issue: 14, count: 2, iterations: ["run 1/2 iteration 1", "run 1/2 iteration 2"] });
+  assert.deepEqual(second, {
+    issue: 14,
+    count: 2,
+    iterations: ["run 1/2 iteration 1", "run 1/2 iteration 2"],
+  });
   assert.equal(isStuck(second), true);
 });
 
@@ -69,9 +80,23 @@ const raw = (line: string): StreamEvent => ({ type: "raw", line });
 test("the raw line of the closing call does not arm the watcher against its own typed event", () => {
   const watcher = new IterationWatcher();
   const close = 'gh issue close 14 --comment "done"';
-  assert.equal(watcher.see(raw(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"${close}"}}]}}`)), false);
+  assert.equal(
+    watcher.see(
+      raw(
+        `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"${close}"}}]}}`,
+      ),
+    ),
+    false,
+  );
   assert.equal(watcher.see(bash(close)), false);
-  assert.equal(watcher.see(raw('{"type":"user","message":{"content":[{"type":"tool_result","content":"Closed issue #14"}]}}')), false);
+  assert.equal(
+    watcher.see(
+      raw(
+        '{"type":"user","message":{"content":[{"type":"tool_result","content":"Closed issue #14"}]}}',
+      ),
+    ),
+    false,
+  );
   assert.equal(watcher.see(text("Issue closed.")), false);
   assert.deepEqual(watcher.outcome, { issue: 14, closed: true });
   assert.equal(watcher.see(bash("gh issue view 15")), true);
@@ -86,9 +111,35 @@ test("prose that mentions the close command does not arm the watcher either", ()
 
 test("a raw line never names the picked issue: only a tool call does", () => {
   const watcher = new IterationWatcher();
-  watcher.see(raw('{"type":"assistant","message":{"content":[{"type":"text","text":"gh issue view 99 is what I would run"}]}}'));
+  watcher.see(
+    raw(
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"gh issue view 99 is what I would run"}]}}',
+    ),
+  );
   watcher.see(text("Closes #98 is in the plan"));
   assert.deepEqual(watcher.outcome, { issue: undefined, closed: false });
   watcher.see(bash("gh issue view 17"));
   assert.deepEqual(watcher.outcome, { issue: 17, closed: false });
+});
+
+test("a predecessor's state check is not the picked issue; a comment or an edit decides", () => {
+  const watcher = new IterationWatcher();
+  watcher.see(bash("gh issue view 40 --json state --jq .state"));
+  assert.equal(watcher.outcome.issue, undefined);
+  watcher.see(bash("gh issue view 50"));
+  assert.equal(watcher.outcome.issue, 50);
+  watcher.see(bash("gh issue view 60"));
+  assert.equal(watcher.outcome.issue, 50);
+  watcher.see(bash("gh issue comment 51 --body blocked"));
+  assert.deepEqual(watcher.outcome, { issue: 51, closed: false });
+  watcher.see(bash("gh issue view 40"));
+  watcher.see(bash('git commit -m "docs: note\n\nCloses #7"'));
+  assert.equal(watcher.outcome.issue, 51);
+});
+
+test("a full view of a predecessor does not outlast the comment on the issue worked on", () => {
+  const watcher = new IterationWatcher();
+  watcher.see(bash("gh issue view 40"));
+  watcher.see(bash("gh issue edit 50 --add-label agent-blocked"));
+  assert.equal(watcher.outcome.issue, 50);
 });

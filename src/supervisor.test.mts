@@ -1802,6 +1802,87 @@ test("findings left after the last fix round hand the PR to the merge pass, read
   );
 });
 
+test("findings left while the theme has issues open do not release its PR to the merge pass", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "issue", events, undefined, 1);
+  const phases: string[] = [];
+  const ghCalls: string[][] = [];
+  const openPrs = JSON.stringify([
+    { number: 9, headRefName: "test/supervisor-batch", headRefOid: "aaa" },
+  ]);
+  let implemented = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      ghOutput: (args) =>
+        args[0] === "pr" && args[1] === "list" && args.includes("number,headRefName,headRefOid")
+          ? openPrs
+          : baseDeps.ghOutput(args),
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return ++implemented === 1 ? issueDoneResult() : okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("9");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  // The first issue's review runs out of fix rounds with the theme still open.
+  assert.deepEqual(phases, ["implement", "review", "fix", "review", "implement"]);
+  assert.ok(!ghCalls.some((c) => c[0] === "pr" && (c[1] === "ready" || c[1] === "comment")));
+  assert.ok(!eventLines(events).some((l) => l.startsWith("needs-human|")));
+});
+
+test("an iteration aborted after its close gets the review of review.when=issue", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "issue", events);
+  const phases: string[] = [];
+  let implemented = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: () => {},
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "review") return reviewDone();
+        if (++implemented > 1) return okResult();
+        emit(options, [
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment done" },
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue view 19" },
+        ]);
+        throw new Error("The operation was aborted");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(phases, ["implement", "review", "implement"]);
+});
+
+test("commits of the call that ends the theme with COMPLETE are reviewed with review.when=issue", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "issue", events);
+  const phases: string[] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: () => {},
+      commitMessage: () => "feat: last",
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        return phase === "review" ? reviewDone() : { ...okResult(), commits: [{ sha: "abc" }] };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(phases, ["implement", "review"]);
+});
+
 test("the hand-over drops a false close from the batch's PR and leaves a human's PR as it is", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");

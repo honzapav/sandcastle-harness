@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { GH_TIMEOUT_MS, SUBPROCESS_MAX_BUFFER } from "./batchpr.mts";
 import { batchBranch, type HarnessConfig } from "./config.mts";
 import { dependencyStatements } from "./predecessors.mts";
 
@@ -33,7 +34,14 @@ export function openPullRequestHeads(config: HarnessConfig, cwd: string = proces
       "--jq",
       ".[].headRefName",
     ],
-    { encoding: "utf8", cwd, stdio: ["ignore", "pipe", "ignore"] },
+    {
+      encoding: "utf8",
+      cwd,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: GH_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      maxBuffer: SUBPROCESS_MAX_BUFFER,
+    },
   );
   if (result.status !== 0) return [];
   return (result.stdout ?? "")

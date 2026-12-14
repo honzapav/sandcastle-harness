@@ -8,6 +8,13 @@
 - Security: the egress proxy tunnels to port 443 only (and to the port of an HTTPS `telemetry.endpoint`); `CONNECT github.com:22` is refused and logged.
 - `.gitignore`: the rule `.sandcastle/prompt.*.generated.md` covers the review and fix prompts the harness writes; before, only `prompt.generated.md` was ignored and `prompt.fix.generated.md` showed up as an untracked file. `templates/gitignore` holds the lines a repo adds (README -> Set up a repo, step 1).
 - Secrets the loop holds (Claude tokens, the GitHub token, `sandboxSecrets`) are replaced by `[redacted]` in `loop.log` and in the error text of notifications and run records. README no longer says the values are never in argv: sandcastle passes them to `docker run` as `-e` arguments.
+- A PR the loop still commits to is no longer released to the merge pass: findings left after the fix rounds while the theme has issues open (`review.when: "issue"`, or a run that is not the theme's last) keep the PR a draft, the theme goes on and a later review reads it again. Before, the PR was marked ready with half a theme and the loop went on committing to it.
+- `review.when: "issue"`: an iteration the harness ended after its close, and the commits of the call that ends a theme with `COMPLETE`, get their review. Before, the theme's last issue could reach a ready PR unreviewed.
+- `prompt/review.md` reads the diff against `origin/<mainBranch>` (the local branch of the agent's clone stays at the commit of the first clone), and says the PRs under review may be someone else's.
+- The stuck-issue counter follows the issue the iteration commented on or edited; a `gh issue view <N> --json state` of a predecessor is not a pick, and a later comment or edit wins over an earlier view. Before, the first `gh issue view` decided, so `agent-blocked` could land on a closed predecessor.
+- Every gh and git call of the supervisor has a time limit (60 s; 10 min for the clone and fetch of the agent's clone) and a 64 MiB output cap. A stalled call no longer stops the heartbeat, `maxHours` and the stop signals, and a backlog over 1 MiB of JSON no longer fails the start.
+- `check` and `start` neither reinstall nor update the harness while the loop's session is alive; the running loop read its prompt templates from the new install with the old code in memory.
+- The loop stops after the seventh consecutive failure without branch movement, as before; the message said "Sixth".
 
 ## 0.31.0
 

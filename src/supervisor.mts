@@ -40,11 +40,13 @@ import {
   createDraftPr,
   dropFalseClosesOfBatchPr,
   findBatchPr,
+  GH_TIMEOUT_MS,
   ghRunner,
   gitRunner,
   localBranchState,
   markBatchPrReady,
   remoteBranchSha,
+  SUBPROCESS_MAX_BUFFER,
   syncCloses,
 } from "./batchpr.mts";
 import {
@@ -193,8 +195,16 @@ function originRepoOf(repoRoot: string): string {
   }
 }
 
+// A synchronous call that never returns stops the heartbeat, maxHours and the
+// stop signals with it, so every gh and git call here has a time limit.
+const BOUNDED = {
+  timeout: GH_TIMEOUT_MS,
+  killSignal: "SIGKILL",
+  maxBuffer: SUBPROCESS_MAX_BUFFER,
+} as const;
+
 function git(args: string[], cwd?: string): string {
-  return execFileSync("git", args, { encoding: "utf8", cwd }).trim();
+  return execFileSync("git", args, { encoding: "utf8", cwd, ...BOUNDED }).trim();
 }
 
 // Progress is measured by movement of the batch branch ref, not by run()'s
@@ -439,7 +449,8 @@ export async function runSupervisor(
     return baseExit(code);
   };
   const wait = deps.sleep ?? ((ms: number) => sleep(ms));
-  const gh = deps.gh ?? ((args: string[]) => void execFileSync("gh", args, { stdio: "ignore" }));
+  const gh =
+    deps.gh ?? ((args: string[]) => void execFileSync("gh", args, { stdio: "ignore", ...BOUNDED }));
   const commitMessage =
     deps.commitMessage ??
     ((sha: string) => {
@@ -456,6 +467,7 @@ export async function runSupervisor(
         cwd: repoRoot,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
+        ...BOUNDED,
       }).trim());
   const now = deps.now ?? Date.now;
   const loopStartedAt = new Date(now());
@@ -1233,10 +1245,12 @@ export async function runSupervisor(
   async function runReviewPhase(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
+    // The theme has issues left: the loop goes on committing to its PR.
+    midTheme = false,
   ): Promise<void> {
     if (!config.review || !reviewPromptFile) return;
     await haltIfEnding();
-    await reviewPhase(runNumber, notify, config.review);
+    await reviewPhase(runNumber, notify, config.review, midTheme);
     reviewBaseline = listOpenPullRequests(ghOutput) ?? reviewBaseline;
   }
 
@@ -1256,9 +1270,15 @@ export async function runSupervisor(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
     review: NonNullable<HarnessConfig["review"]>,
+    midTheme: boolean,
   ): Promise<void> {
     // gh failing now leaves the prompt's own fallback: the batch branch's PR.
     const openNow = listOpenPullRequests(ghOutput);
+    // A PR the loop still commits to is not released to the merge pass:
+    // marked ready with half a theme, it could be merged that way.
+    const stillWorkedOn = (pr: number): boolean =>
+      midTheme &&
+      (batchPr?.number === pr || openNow?.find((open) => open.number === pr)?.head === branch);
     const prs = reviewTargets(reviewBaseline, openNow ?? [], branch);
     // What the review covers: the PRs it was given, or the batch branch's.
     const reviewed = () =>
@@ -1493,7 +1513,15 @@ export async function runSupervisor(
     // The notify event keeps its name, needs-human, for the notify commands
     // and the webhook receiver that already switch on it.
     async function handOver(targets: number[], reason: string): Promise<void> {
-      const handed = targets.filter((pr) => handToMergePass(pr, reason));
+      for (const pr of targets.filter(stillWorkedOn)) {
+        openFixRounds.set(pr, `${reason}; the theme goes on, reviewed again later`);
+        log(
+          `${reason} on PR #${pr}; the theme has issues left, so the PR stays a draft and is reviewed again.`,
+        );
+      }
+      const handed = targets
+        .filter((pr) => !stillWorkedOn(pr))
+        .filter((pr) => handToMergePass(pr, reason));
       for (const pr of handed) {
         handedToMerge.set(pr, reason);
         openFixRounds.delete(pr);
@@ -1992,6 +2020,17 @@ export async function runSupervisor(
       // of a run, so a run is up to that many issues.
       let budget = config.maxIterations;
       let call = 0;
+      // After an issue: the review of `when: "issue"`; true when the theme is over.
+      const issueFinished = async (): Promise<boolean> => {
+        const finished = themeFinished();
+        log(
+          finished
+            ? `Issue done, no workable issue left in theme ${branch}.`
+            : `Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`,
+        );
+        if (config.review?.when === "issue") await runReviewPhase(runNumber, notify, !finished);
+        return finished;
+      };
       while (budget > 0) {
         call++;
         const callStartedAt = Date.now();
@@ -2078,6 +2117,12 @@ export async function runSupervisor(
           noteClosed(watcher.outcome, []);
           labelClosed(watcher.outcome);
           await trackStuck(watcher.outcome, iterationId);
+          // The issue is closed and pushed like one that ended with the
+          // signal: the theme may be over, and its review is due.
+          if (await issueFinished()) {
+            completed = true;
+            break;
+          }
           continue;
         }
         limitWaits = 0;
@@ -2099,18 +2144,14 @@ export async function runSupervisor(
         labelClosed(watcher.outcome);
         await trackStuck(watcher.outcome, iterationId);
         if (result.completionSignal === COMPLETE_SIGNAL) {
+          // Commits of the call that ended the theme have had no review yet.
+          if (config.review?.when === "issue" && result.commits.length > 0)
+            await runReviewPhase(runNumber, notify);
           completed = true;
           break;
         }
         if (result.completionSignal === ISSUE_DONE_SIGNAL) {
-          const finished = themeFinished();
-          log(
-            finished
-              ? `Issue done, no workable issue left in theme ${branch}.`
-              : `Issue done, next iteration (${budget} of ${config.maxIterations} left in this run).`,
-          );
-          if (config.review?.when === "issue") await runReviewPhase(runNumber, notify);
-          if (finished) {
+          if (await issueFinished()) {
             completed = true;
             break;
           }
@@ -2141,7 +2182,8 @@ export async function runSupervisor(
         costUsd: costOf(runUsage, price),
       });
       await notify("run-finished", finishMessage);
-      if (config.review?.when === "run") await runReviewPhase(runNumber, notify);
+      if (config.review?.when === "run")
+        await runReviewPhase(runNumber, notify, !completed && runNumber < lastRun);
     } catch (e) {
       if (exiting) throw e;
       failed = e instanceof Error ? e : new Error(String(e));
@@ -2227,10 +2269,10 @@ export async function runSupervisor(
       otherFailures = tipOf(branch) !== tipBefore ? 1 : otherFailures + 1;
       if (otherFailures > FAILURE_BACKOFFS_MIN.length) {
         const message =
-          "Sixth consecutive failure without branch movement: stopping, needs manual intervention.";
+          "Seventh consecutive failure without branch movement: stopping, needs manual intervention.";
         log(message);
         await notify("stopped", message);
-        await finishLoop("stopped after six failures without branch movement", runId);
+        await finishLoop("stopped after seven failures without branch movement", runId);
         exit(1);
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];
