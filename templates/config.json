@@ -18,7 +18,7 @@
   "maxRuns": 24,
   "maxHours": 12,
   "idleTimeoutSeconds": 1200,
-  "autoCompactWindow": 25,
+  "autoCompactWindow": 750000,
   "sandboxSetup": ["npm ci"],
   "sandboxEnv": {},
   "egress": { "enabled": true, "allow": [] },

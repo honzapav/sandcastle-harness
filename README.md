@@ -181,7 +181,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `switchAccountAt` | `{ "fiveHour": 85, "sevenDay": 95 }` | Percent of a subscription window at which an account gets no new agent call: the loop moves to the next account before the window runs out mid-call. The 5-hour window resets within hours and gets the wider margin; a 7-day one parked early keeps the account off for days. A number sets both. Integers 1-100 |
 | `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (limit waits and backoffs count). The loop stops with a `stopped` notification before a run or a wait that would end past the deadline. `SANDCASTLE_MAX_HOURS` overrides |
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
-| `autoCompactWindow` | `25` | Percentage of the context window left when Claude Code compacts, written into the agent's settings.json — see Context budget |
+| `autoCompactWindow` | `750000` | Context size in tokens at which Claude Code compacts (at least 100000; the model's window when that is smaller), written into the agent's settings.json. A value of 1 to 99 from an older config is read as the percentage of a 1M window left and converted (`25` is `750000`) — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git`, one after another; the first failure stops the run (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true`. They run with the same throwaway Docker config as the image build (no credential helper) |
@@ -394,9 +394,10 @@ of the window is the most expensive thing that can happen in it (the Portuni
 loop peaked at 967k tokens with two compactions in one iteration; 87 % of its
 token cost was cache reads of that context). Three things keep it bounded:
 
-- `autoCompactWindow` (default 25) goes into the agent's `settings.json`, so
-  Claude Code compacts with a quarter of the window left instead of at the
-  edge.
+- `autoCompactWindow` (default 750000 tokens) goes into the agent's
+  `settings.json`, so with a 1M window Claude Code compacts with a quarter of
+  it left instead of at the edge. A model with a smaller window compacts at
+  its own limit.
 - The prompt tells the agent to read a file once, to run the gate once per
   issue, and to send long command output to a file and print the summary.
 - `bashOutputMaxChars` stays at Claude Code's default of 30 000 characters.

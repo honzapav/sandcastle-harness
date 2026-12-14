@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `autoCompactWindow` is a size in tokens (default 750000, at least 100000), which is what Claude Code reads the setting as. The harness wrote a percentage (default 25), a value Claude Code does not accept, so the agent compacted at Claude Code's own default. A config that still holds a percentage of 1 to 99 keeps working: it is converted to the size it stood for on a 1M window (`25` becomes `750000`).
 - Security: before each git call of its own in the agent's clone (reading a commit message, the branch tip, the fetch for the batch PR) the supervisor puts the clone's git config back to the one it wrote, worktrees kept. A container could write `gpg.program`, a remote's `uploadpack` or an `ext::` url there, and the supervisor's git ran it on the host. Host git calls also run with `log.showSignature=false` and `protocol.ext.allow=never`.
 - Security: the GitHub App's installation token is issued for the loop's repo only, instead of every repo of the installation. `githubApp.repositories` (optional, repo names of the same owner) adds repos the agent also needs. A loop whose origin is not a GitHub url does not start as an App. The supervisor revokes the token when the loop ends.
 - Security: `harnessUpdates: "latest"` installs a release only when its tag is on the harness repo's default branch, and installs the checked commit instead of the tag. A tag outside the default branch is skipped with a log line.

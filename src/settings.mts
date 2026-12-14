@@ -26,8 +26,8 @@ export function closeGuardScript(): string {
   return readFileSync(HOOK_SOURCE, "utf8");
 }
 
-/** Percentage of the context window at which Claude Code compacts by itself. */
-export const DEFAULT_AUTO_COMPACT_WINDOW = 25;
+/** Context size in tokens at which Claude Code compacts by itself. */
+export const DEFAULT_AUTO_COMPACT_WINDOW = 750_000;
 
 /** Branch the deny rules protect when the config names none. */
 export const DEFAULT_MAIN_BRANCH = "main";
@@ -67,9 +67,10 @@ function shellQuote(value: string): string {
 /**
  * settings.json content. `hookPath` is what the shell running the hook sees,
  * so `$HOME`-relative in the container and absolute in host mode.
- * `autoCompactWindow` is the share of the context window left when compaction
- * starts: with a 1M window, the default 25 compacts around 750k instead of
- * near the top, where a compaction costs a full re-read of the context.
+ * `autoCompactWindow` is the context size in tokens at which Claude Code
+ * compacts (the model's window when that is smaller): with a 1M window, the
+ * default 750 000 compacts well before the top, where a compaction costs a
+ * full re-read of the context.
  */
 export function claudeSettings(
   hookPath: string,
