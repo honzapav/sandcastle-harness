@@ -55,12 +55,14 @@ export function resolveModelPrice(
   model: string,
   overrides: Record<string, ModelPrice> = {},
 ): ModelPrice | undefined {
+  // `opus[1m]`, `claude-sonnet-5[1m]`: the context window suffix is not part of the price's id.
+  return priceOf(model, overrides) ?? priceOf(model.replace(/\[[^\]]*\]$/, ""), overrides);
+}
+
+function priceOf(model: string, overrides: Record<string, ModelPrice>): ModelPrice | undefined {
   for (const table of [overrides, DEFAULT_PRICES]) {
     if (table[model]) return table[model];
   }
-  // `opus[1m]`, `claude-sonnet-5[1m]`: the context window suffix is not part of the price's id.
-  const bare = model.replace(/\[[^\]]*\]$/, "");
-  if (bare !== model) return resolveModelPrice(bare, overrides);
   let best: { key: string; price: ModelPrice } | undefined;
   for (const table of [overrides, DEFAULT_PRICES]) {
     for (const [key, price] of Object.entries(table)) {
