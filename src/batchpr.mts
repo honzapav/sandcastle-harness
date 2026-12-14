@@ -26,8 +26,10 @@ export interface BatchPrSpec {
 type Gh = (args: string[]) => string;
 type Git = (args: string[]) => string;
 
-/** Every gh and git call of the batch PR stops after this long. */
-const GH_TIMEOUT_MS = 60_000;
+/** One gh or git call: longer means a stalled connection, and a synchronous call that never returns stops the whole loop. */
+export const GH_TIMEOUT_MS = 60_000;
+/** Output cap of one gh or git call; node's default of 1 MiB is under a backlog of a few hundred issue bodies. */
+export const SUBPROCESS_MAX_BUFFER = 64 * 1024 * 1024;
 
 const BATCH_PR_BODY =
   "Autonomous implementation by Sandcastle. A human reviews and merges.\n\n" +
@@ -190,6 +192,7 @@ function runner(command: "gh" | "git", cwd: string, timeoutMs: number): Gh {
         stdio: ["ignore", "pipe", "pipe"],
         timeout: timeoutMs,
         killSignal: "SIGKILL",
+        maxBuffer: SUBPROCESS_MAX_BUFFER,
       }).trim();
     } catch (e) {
       const stderr = String((e as { stderr?: unknown }).stderr ?? "").trim();

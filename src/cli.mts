@@ -241,6 +241,15 @@ function checkHostGit(): void {
 // lockfile that still resolves the old sha leaves the install stale after
 // `npm ci`; that needs the regenerate step from README/Upgrade.
 function syncHarnessInstall(config: HarnessConfig, pulled: boolean): void {
+  // The running loop reads its prompt templates from the install at every
+  // theme, review and fix round: a reinstall under it would pair them with
+  // the older code it holds in memory.
+  if (sessionAlive(config)) {
+    console.log(
+      `Loop ${socket(config)} is running: the harness stays at v${installedHarnessVersion()} until it ends.`,
+    );
+    return;
+  }
   const state = harnessInstallState(process.cwd());
   if (state === null || !installIsStale(state, config.harnessUpdates)) {
     if (pulled && !process.env[REEXEC_ENV]) handOver(BIN, "Pulled new commits");

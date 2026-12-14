@@ -211,7 +211,7 @@ test("the review prompt is the packaged one plus this repo's project section", (
   });
   const root = repoWithProjectSection("## Gate\n\n`npm test`\n");
   const prompt = assembleReviewPrompt(withReview, root, TRUSTED);
-  assert.match(prompt, /git diff develop\.\.\.HEAD/);
+  assert.match(prompt, /git diff origin\/develop\.\.\.HEAD/);
   assert.match(prompt, /gh issue view "\$n" [^\n]*--jq 'def trusted: [^']*"honzapav"/);
   assert.doesNotMatch(prompt, /--label closed-by-agent/);
   assert.match(prompt, /# Project\n\n## Gate\n\n`npm test`\n\n# Done/);

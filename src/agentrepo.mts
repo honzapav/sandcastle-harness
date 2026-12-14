@@ -53,12 +53,18 @@ function lastValue(env: NodeJS.ProcessEnv, count: number, key: string): string |
   return value;
 }
 
+const HOST_GIT_TIMEOUT_MS = 10 * 60_000;
+
 function hostGit(args: string[], cwd: string): string {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
     env: hostGitEnv(),
     stdio: ["ignore", "pipe", "pipe"],
+    // A clone or a fetch of a large repo takes minutes; a stalled one must
+    // still end, since this call blocks the whole supervisor.
+    timeout: HOST_GIT_TIMEOUT_MS,
+    killSignal: "SIGKILL",
   }).trim();
 }
 

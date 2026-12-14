@@ -530,7 +530,11 @@ the next review checks. Then the PRs are reviewed again. After
 or one whose fix round failed, is handed to the merge pass: the harness marks
 it ready for review (`gh pr ready`, a no-op on a PR that is ready) and posts a
 comment with the reason, `left to the merge pass`, and its last review quoted,
-and the loop leaves it alone. The merge pass (the AI queue runner that merges
+and the loop leaves it alone. A PR the loop still commits to is the
+exception: while its theme has issues left (a review after an issue with
+`when: "issue"`, or after a run that is not the theme's last), the PR stays a
+draft with its findings, the theme goes on and a later review reads it again;
+the batch summary lists it until a review confirms it. The merge pass (the AI queue runner that merges
 ready PRs) reviews it again and runs its own fix rounds before it goes to a
 human. The harness adds no label: `labels.needsHuman` stops the merge pass,
 and only a human adds it. `fix-started`, `fix-finished`, `fix-failed` and
@@ -1164,7 +1168,8 @@ installs the newest release too (`bootstrap.sh`, `npm install
 version. A repo that still carries a version tag and a lockfile from before
 0.17 treats the tag as the floor a fresh `npm ci` installs; replace the tag
 with `#semver:*` and delete `.sandcastle/package-lock.json`. A running
-loop keeps its version until its next `start`. A config with a field the
+loop keeps its version until its next `start`: `check` and `start` neither
+reinstall nor update the harness while the loop's session is alive. A config with a field the
 running version does not know makes `start` and `check` update first and read
 it again on the newer version; when no release knows the field, the config
 error stands. Only a release whose tag is on the harness repo's default

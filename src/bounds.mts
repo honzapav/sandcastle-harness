@@ -12,9 +12,13 @@ export type StreamEvent =
   | { readonly type: "raw"; readonly line: string };
 
 const CLOSE_RE = /gh\s+issue\s+close\s+#?(\d+)/;
-// The first thing an iteration does with its issue is read it; `Closes #N` in
-// a commit message is the fallback for an iteration that never did.
-const PICK_RE = /gh\s+issue\s+(?:view|edit|comment)\s+#?(\d+)/;
+// An iteration reads its issue, and it also reads others: the prompt has it
+// check a predecessor with `gh issue view <N> --json state`. A view only
+// suggests the issue; a comment or an edit is work on it and decides, the
+// last one winning. `Closes #N` in a commit message is the fallback for an
+// iteration that did neither.
+const VIEW_RE = /gh\s+issue\s+view\s+#?(\d+)(?![^\n;&|]*--json\s+state\b)/;
+const WORK_RE = /gh\s+issue\s+(?:edit|comment)\s+#?(\d+)/;
 const CLOSES_RE = /Closes #(\d+)/;
 
 export interface IterationOutcome {
@@ -35,6 +39,8 @@ export interface IterationOutcome {
 export class IterationWatcher {
   #armed = false;
   #issue: number | undefined;
+  /** A comment or an edit named the issue: a view or a commit message no longer changes it. */
+  #worked = false;
   #closed = false;
 
   get outcome(): IterationOutcome {
@@ -50,7 +56,10 @@ export class IterationWatcher {
     // closes or picks an issue, text is read for the signal alone.
     if (event.type === "raw") return false;
     if (event.type === "text") {
-      if (this.#armed && (event.message.includes(ISSUE_DONE_SIGNAL) || event.message.includes(COMPLETE_SIGNAL))) {
+      if (
+        this.#armed &&
+        (event.message.includes(ISSUE_DONE_SIGNAL) || event.message.includes(COMPLETE_SIGNAL))
+      ) {
         this.#armed = false;
       }
       return false;
@@ -67,8 +76,15 @@ export class IterationWatcher {
       this.#armed = true;
       return false;
     }
-    if (this.#issue === undefined) {
-      const picked = PICK_RE.exec(command) ?? CLOSES_RE.exec(command);
+    const worked = WORK_RE.exec(command);
+    if (worked) {
+      this.#issue = Number(worked[1]);
+      this.#worked = true;
+      return false;
+    }
+    if (!this.#worked) {
+      const picked =
+        CLOSES_RE.exec(command) ?? (this.#issue === undefined ? VIEW_RE.exec(command) : null);
       if (picked) this.#issue = Number(picked[1]);
     }
     return false;
@@ -97,7 +113,11 @@ export function nextStuckState(
 ): StuckState | undefined {
   if (outcome.issue === undefined || outcome.closed) return undefined;
   if (previous?.issue === outcome.issue) {
-    return { issue: outcome.issue, count: previous.count + 1, iterations: [...previous.iterations, iteration] };
+    return {
+      issue: outcome.issue,
+      count: previous.count + 1,
+      iterations: [...previous.iterations, iteration],
+    };
   }
   return { issue: outcome.issue, count: 1, iterations: [iteration] };
 }
