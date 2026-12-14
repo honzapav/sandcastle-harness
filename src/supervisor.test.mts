@@ -1145,6 +1145,45 @@ test("an agent that keeps working after closing its issue is aborted, and the lo
   ]);
 });
 
+test("a close command that left the issue open is not a close: no abort, no label, not counted", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 1);
+  const labelled: string[][] = [];
+  let aborted: boolean | undefined;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args: string[]) => {
+        labelled.push(args);
+      },
+      // GitHub still shows the issue open: gh failed, or the close guard refused the command.
+      ghOutput: (args: string[]) =>
+        args.slice(0, 3).join(" ") === "issue view 17" && args.includes(".state")
+          ? "OPEN\n"
+          : baseDeps.ghOutput(args),
+      runAgent: async (options) => {
+        emit(options, [
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment done" },
+          { type: "toolCall", name: "Bash", formattedArgs: "gh issue close 17 --comment again" },
+        ]);
+        aborted = options.signal?.aborted;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.equal(aborted, false);
+  assert.deepEqual(
+    labelled.filter((args) => args.includes("closed-by-agent")),
+    [],
+  );
+  // Neither a session nor the run record counts #17 as closed.
+  for (const record of runRecords(root)) {
+    assert.notEqual(record.closed, true);
+    if (Array.isArray(record.closed)) assert.deepEqual(record.closed, []);
+  }
+});
+
 test("a failure that is not our abort is still a failed run", async () => {
   const root = makeRepoRoot();
   const { config, events } = makeConfig(root, 1);

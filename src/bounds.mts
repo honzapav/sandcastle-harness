@@ -24,7 +24,7 @@ const CLOSES_RE = /Closes #(\d+)/;
 export interface IterationOutcome {
   /** Issue the iteration worked on, as far as its stream showed. */
   issue?: number;
-  /** Whether `gh issue close` ran in this iteration. */
+  /** Whether `gh issue close` ran in this iteration and the supervisor has not found the issue still open. */
   closed: boolean;
 }
 
@@ -45,6 +45,16 @@ export class IterationWatcher {
 
   get outcome(): IterationOutcome {
     return { issue: this.#issue, closed: this.#closed };
+  }
+
+  /**
+   * The close command did not close the issue (gh failed, or the guard hook
+   * refused it): the stream shows the command, never its result, so the
+   * supervisor asks GitHub and takes the claim back here.
+   */
+  closeFailed(): void {
+    this.#closed = false;
+    this.#armed = false;
   }
 
   see(event: StreamEvent): boolean {
