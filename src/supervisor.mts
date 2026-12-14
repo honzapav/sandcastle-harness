@@ -1115,6 +1115,29 @@ export async function runSupervisor(
     }
   }
 
+  // The stream shows that `gh issue close` ran, not that it worked: a failed
+  // gh or a refusal of the close guard leaves the issue open. Only GitHub's
+  // answer "OPEN" takes the close back; a failed lookup leaves the stream's word.
+  function issueStillOpen(issue: number): boolean {
+    try {
+      return (
+        ghOutput(["issue", "view", String(issue), "--json", "state", "--jq", ".state"]).trim() ===
+        "OPEN"
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function confirmClose(watcher: IterationWatcher): void {
+    const { issue, closed } = watcher.outcome;
+    if (!closed || issue === undefined || !issueStillOpen(issue)) return;
+    log(
+      `The agent ran gh issue close ${issue}, but issue #${issue} is still open; not counted as closed.`,
+    );
+    watcher.closeFailed();
+  }
+
   // The prompt asks the agent to label the issue it closes; the harness does
   // it too, because a metric that depends on the model remembering is not a
   // metric. Adding a label twice is a no-op for gh.
@@ -1866,7 +1889,15 @@ export async function runSupervisor(
   summaryReady = true;
 
   if (reviewOnly) {
-    if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
+    try {
+      if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
+    } catch (e) {
+      log(
+        `Could not prepare the agent's clone for the review: ${secretFree((e as Error).message)}`,
+      );
+      await finishLoop("stopped before the review", "review");
+      exit(1);
+    }
     await runReviewPhase(1, (event, message) => notifier.send(event, message, "review"));
     await finishLoop("review-only start finished", "review", true);
     exit(0);
@@ -2063,6 +2094,10 @@ export async function runSupervisor(
               onAgentStreamEvent: (event) => {
                 limitWatch(event);
                 if (guard.tripped || !watcher.see(event)) return;
+                // The agent went on after its close command: new work when the
+                // issue is closed, a second attempt when the close failed.
+                confirmClose(watcher);
+                if (!watcher.outcome.closed) return;
                 log(
                   `Issue #${watcher.outcome.issue ?? "?"} is closed and the agent started new work; ending the iteration.`,
                 );
@@ -2101,6 +2136,7 @@ export async function runSupervisor(
           log(
             `Iteration aborted after the issue was closed (${iterationId}); no usage reported for it.`,
           );
+          confirmClose(watcher);
           recordSession(undefined, {
             run: runNumber,
             phase: "implement",
@@ -2131,6 +2167,7 @@ export async function runSupervisor(
         // A call that somehow reports no iteration still costs one, otherwise
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);
+        confirmClose(watcher);
         // Closed first, so the issue-done event carries the progress.
         noteClosed(watcher.outcome, result.commits);
         runUsage = addUsage(

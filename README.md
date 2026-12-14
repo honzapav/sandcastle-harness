@@ -1088,7 +1088,9 @@ alone (see Themes).
 The loop labels what it produces, so its output can be counted without anyone
 classifying pull requests by hand: every PR it opens carries `labels.agent`,
 every issue it closes carries `labels.closedByAgent` (the agent does it, the
-supervisor repeats it) and the close comment names the PR. Create the three
+supervisor repeats it) and the close comment names the PR. The supervisor
+labels an issue only after GitHub confirms it is closed: `gh issue close` in
+the agent's stream does not show whether the command worked. Create the three
 labels once per repo:
 
 ```bash

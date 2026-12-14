@@ -143,3 +143,20 @@ test("a full view of a predecessor does not outlast the comment on the issue wor
   watcher.see(bash("gh issue edit 50 --add-label agent-blocked"));
   assert.equal(watcher.outcome.issue, 50);
 });
+
+test("a close the supervisor found failed is taken back, and a later close counts again", () => {
+  const watcher = new IterationWatcher();
+  const call = (formattedArgs: string): StreamEvent => ({
+    type: "toolCall",
+    name: "Bash",
+    formattedArgs,
+  });
+  assert.equal(watcher.see(call("gh issue close 17")), false);
+  assert.equal(watcher.see(call("gh issue close 17")), true);
+  watcher.closeFailed();
+  assert.deepEqual(watcher.outcome, { issue: 17, closed: false });
+  // The retry is the close now; the call after it is the new work.
+  assert.equal(watcher.see(call("gh issue close 17")), false);
+  assert.equal(watcher.outcome.closed, true);
+  assert.equal(watcher.see(call("gh issue view 19")), true);
+});
