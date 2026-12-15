@@ -162,6 +162,7 @@ interface OpenPr {
   headRefName?: unknown;
   headRefOid?: string;
   labels?: unknown;
+  isCrossRepository?: unknown;
 }
 
 /** What one open PR waits on; empty when it is not the loop's business or waits on nothing. */
@@ -173,8 +174,10 @@ function waitingReasons(input: SummaryInput, pr: OpenPr): string[] {
   const needsHuman = names.includes(labels.needsHuman);
   const fixRound = input.openFixRounds.get(pr.number);
   const handed = input.handedToMerge.get(pr.number);
-  // Only the loop's PRs: its label, its branch, or a fix round it ran.
-  const own = names.includes(labels.agent) || pr.headRefName === input.branch;
+  // Only the loop's PRs: its label, its branch, or a fix round it ran. A fork
+  // can name its branch like the loop's, so the branch counts only in this repo.
+  const ownBranch = pr.headRefName === input.branch && pr.isCrossRepository === false;
+  const own = names.includes(labels.agent) || ownBranch;
   if (!needsHuman && !own && fixRound === undefined && handed === undefined) return [];
   const reasons: string[] = [];
   if (needsHuman) {
@@ -203,7 +206,7 @@ export function collectBatchSummary(input: SummaryInput): BatchSummary {
       "--limit",
       "100",
       "--json",
-      "number,title,headRefName,headRefOid,labels",
+      "number,title,headRefName,headRefOid,labels,isCrossRepository",
     ]),
   );
   if (!Array.isArray(openRaw)) return { merged, waiting: undefined };

@@ -245,14 +245,16 @@ export function listClosingReferences(
         "--limit",
         "100",
         "--json",
-        "number,headRefName,closingIssuesReferences",
+        "number,headRefName,closingIssuesReferences,isCrossRepository",
       ]),
     );
   } catch {
     return undefined;
   }
   if (!Array.isArray(parsed)) return undefined;
+  // A PR from a fork is anyone's: its closing keywords must not hold a theme back.
   return parsed
+    .filter((pr) => pr?.isCrossRepository === false)
     .filter((pr) => typeof pr?.number === "number" && typeof pr?.headRefName === "string")
     .map((pr) => ({
       number: pr.number as number,

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Security: a PR from a fork no longer counts as the loop's in the batch summary by its branch name, and its closing keywords no longer hold a theme back as an open PR for the issue.
+
 ## 0.33.0
 
 - Batch plan: before every theme choice the harness orders all workable themes anew. Dependencies and the new `labels.priority` label (default `priority`) are hard conditions; then a theme with an open PR, the order a model proposes from the issue texts (`plan.model`, default `sonnet`, its own session with `phase=plan`; `"plan": false` turns it off), what unblocks the most issues, and the lowest number. A label or an issue added while a theme runs decides the next choice. The plan and its reason go to `loop.log` and to the webhook (`plan`, `plan_duvod`).
