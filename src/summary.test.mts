@@ -34,7 +34,20 @@ function fakeGh(answers: Record<string, string | undefined>, calls: string[] = [
 }
 
 const openPrs = JSON.stringify([
-  { number: 30, title: "feat(a): the batch", headRefName: "backlog/2026-09-26", labels: [] },
+  {
+    number: 30,
+    title: "feat(a): the batch",
+    headRefName: "backlog/2026-09-26",
+    labels: [],
+    isCrossRepository: false,
+  },
+  {
+    number: 34,
+    title: "a fork's PR named like the batch",
+    headRefName: "backlog/2026-09-26",
+    labels: [],
+    isCrossRepository: true,
+  },
   {
     number: 31,
     title: "fix(b): side branch",
@@ -180,6 +193,7 @@ test("checks a fine-grained PAT cannot read come from the head commit's Actions 
       number: 5,
       title: "b",
       headRefName: "backlog/2026-09-26",
+      isCrossRepository: false,
       headRefOid: "abc1234",
       labels: [],
     },
@@ -211,6 +225,7 @@ test("checks nobody can read say so instead of reading as green", () => {
       number: 5,
       title: "b",
       headRefName: "backlog/2026-09-26",
+      isCrossRepository: false,
       headRefOid: "abc1234",
       labels: [],
     },
