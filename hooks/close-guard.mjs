@@ -1,10 +1,16 @@
 #!/usr/bin/env node
-// PreToolUse hook the harness installs in the sandbox. One iteration is one
-// issue: once `gh issue close` has run in a Claude Code session, the work of
-// that iteration is over, and everything that could produce more of it is
-// denied until the session ends. The supervisor aborts such an iteration from
-// the outside as well; this is the backstop for the window in between and for
-// tools whose calls never reach the stream (Edit, Write).
+// PreToolUse and PostToolUse hook the harness installs in the sandbox. One
+// iteration is one issue: once `gh issue close` has closed the issue in a
+// Claude Code session, the work of that iteration is over, and everything that
+// could produce more of it is denied until the session ends. The supervisor
+// aborts such an iteration from the outside as well; this is the backstop for
+// the window in between and for tools whose calls never reach the stream
+// (Edit, Write).
+//
+// The guard arms after the close command has run (PostToolUse) and only when
+// GitHub reports the issue closed: a close that failed (`gh issue edit … &&
+// gh issue close …` with a missing label, a refused token, a typo) leaves the
+// agent free to fix the cause and close again.
 //
 // Independently of the close, what only the human does is denied for the
 // whole session: merging a PR, tagging, releases, force pushes and pushes to
@@ -19,6 +25,7 @@
 // JSON on stdout. State is a marker file per session id, because every tool
 // call runs the hook in a fresh process.
 
+import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -277,7 +284,7 @@ class Reader {
 
 // --- Judging the commands ---------------------------------------------------
 
-const NONE = Object.freeze({ human: false, close: false, work: false });
+const NONE = Object.freeze({ human: false, close: false, work: false, closes: [] });
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const KEYWORDS = new Set([
   "!",
@@ -319,6 +326,8 @@ const GIT_VALUE_OPTIONS = new Set([
   "--config-env",
 ]);
 const GH_VALUE_OPTIONS = new Set(["-R", "--repo"]);
+// `gh issue close` options that take a value, so their value is no issue number.
+const GH_CLOSE_VALUE_OPTIONS = new Set(["-R", "--repo", "-c", "--comment", "-r", "--reason"]);
 const PUSH_VALUE_OPTIONS = new Set(["--push-option", "--repo", "--receive-pack", "--exec"]);
 // Long push options that overwrite remote history or push every branch, main included.
 const PUSH_HUMAN_OPTIONS = /^--(?:force(?!-if-includes)|mirror|all|branches)(?:$|[-=])/;
@@ -327,7 +336,7 @@ const basename = (path) => path.slice(path.lastIndexOf("/") + 1);
 
 /** Everything a script would run, judged. */
 function inspect(script, depth = 0) {
-  const found = { ...NONE };
+  const found = { ...NONE, closes: [] };
   if (depth > 8) throw new Error("nested too deep");
   const commands = [];
   new Reader(script, commands).run(false);
@@ -336,6 +345,7 @@ function inspect(script, depth = 0) {
     found.human ||= verdict.human;
     found.close ||= verdict.close;
     found.work ||= verdict.work;
+    found.closes = [...found.closes, ...(verdict.closes ?? [])];
   }
   return found;
 }
@@ -398,11 +408,51 @@ function inspectGit(args) {
 
 function inspectGh(args) {
   const [group, action] = positionals(args, GH_VALUE_OPTIONS);
+  const close = group === "issue" && action === "close";
   return {
     ...NONE,
     human: (group === "pr" && action === "merge") || group === "release",
-    close: group === "issue" && action === "close",
+    close,
+    closes: close ? [closeTarget(args)] : [],
   };
+}
+
+/**
+ * The issue and repo of a `gh issue close`, or `{ unclear: true }` when the
+ * guard cannot be sure which issue gh closes: then the guard arms anyway.
+ */
+function closeTarget(args) {
+  const words = positionals(args, GH_CLOSE_VALUE_OPTIONS);
+  const repos = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "-R" || args[i] === "--repo") repos.push(args[i + 1]);
+    else if (/^(?:--repo=|-R.)/.test(args[i])) return { unclear: true };
+  }
+  // `issue close <target>`: exactly one target, at most one repo.
+  if (words.length !== 3 || repos.length > 1 || (repos[0] === undefined && repos.length === 1))
+    return { unclear: true };
+  return { target: words[2], repo: repos[0] };
+}
+
+/**
+ * Whether GitHub may have closed one of the issues. Only a lookup that
+ * succeeds and reports OPEN counts as not closed: an unclear target, a failed
+ * lookup or any other answer arms the guard.
+ */
+function anyClosed(closes, cwd) {
+  for (const { target, repo, unclear } of closes) {
+    if (unclear) return true;
+    const args = ["issue", "view", target, "--json", "state", "--jq", ".state"];
+    if (repo !== undefined) args.push("--repo", repo);
+    const result = spawnSync("gh", args, {
+      encoding: "utf8",
+      timeout: 20_000,
+      ...(cwd ? { cwd } : {}),
+    });
+    if (result.status !== 0 || result.error) return true;
+    if (result.stdout.trim() !== "OPEN") return true;
+  }
+  return false;
 }
 
 const TOOLS = { git: inspectGit, gh: inspectGh };
@@ -487,6 +537,7 @@ try {
 const session = String(payload.session_id ?? "unknown").replace(/[^A-Za-z0-9_-]/g, "") || "unknown";
 const marker = join(tmpdir(), `sandcastle-issue-closed-${session}`);
 const tool = String(payload.tool_name ?? "");
+const event = String(payload.hook_event_name ?? "PreToolUse");
 const command = String(payload.tool_input?.command ?? "");
 const closed = existsSync(marker);
 
@@ -495,15 +546,22 @@ if (tool === "Bash") {
   try {
     found = inspect(command);
   } catch {
+    // After the command has run there is nothing left to refuse.
+    if (event === "PostToolUse") allow();
     deny(UNREADABLE_REASON);
   }
 }
 
-if (found.human) deny(HUMAN_REASON);
-
-if (!closed) {
-  // The close itself is allowed, and it arms the guard for the rest of the session.
-  if (found.close) {
+if (event === "PostToolUse") {
+  // The close has run: it arms the guard for the rest of the session, once
+  // GitHub confirms it. A close without an issue number closed nothing.
+  // A repo or host chosen through the environment (GH_REPO, GH_HOST, GITHUB_*,
+  // an `env` wrapper) is one the lookup cannot see: the guard arms. The lookup
+  // runs where the session stands after the command; a `cd` into another
+  // clone is left to the supervisor, which asks GitHub for the issue itself.
+  const viaEnv = /\b(?:GH|GITHUB)_[A-Z_]*=|(?:^|[\s;&|(])env\s/.test(command);
+  const cwd = typeof payload.cwd === "string" && existsSync(payload.cwd) ? payload.cwd : undefined;
+  if (!closed && found.close && (viaEnv || anyClosed(found.closes, cwd))) {
     try {
       writeFileSync(marker, new Date().toISOString());
     } catch {
@@ -512,6 +570,11 @@ if (!closed) {
   }
   allow();
 }
+
+if (found.human) deny(HUMAN_REASON);
+
+// Before the close everything else is allowed, the close itself included.
+if (!closed) allow();
 
 if (EDIT_TOOLS.has(tool) || found.close || found.work) deny();
 allow();

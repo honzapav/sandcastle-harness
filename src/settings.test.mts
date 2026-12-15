@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -22,19 +22,33 @@ import {
 
 const HOOK_PATH = fileURLToPath(new URL("../hooks/close-guard.mjs", import.meta.url));
 
+// A fake gh on the PATH answers the guard's state lookup after a close:
+// FAKE_GH_STATE is what it prints, FAKE_GH_EXIT its exit code.
 function hookDir(): string {
-  return mkdtempSync(join(tmpdir(), "settings-"));
+  const dir = mkdtempSync(join(tmpdir(), "settings-"));
+  mkdirSync(join(dir, "bin"));
+  const gh = join(dir, "bin", "gh");
+  writeFileSync(gh, '#!/bin/sh\necho "$FAKE_GH_STATE"\nexit "$FAKE_GH_EXIT"\n');
+  chmodSync(gh, 0o755);
+  return dir;
 }
 
 function runHook(
   dir: string,
   payload: unknown,
   args: string[] = [],
+  ghState: { state?: string; exit?: number } = {},
 ): { stdout: string; status: number | null } {
   const result = spawnSync(process.execPath, [HOOK_PATH, ...args], {
     input: JSON.stringify(payload),
     encoding: "utf8",
-    env: { ...process.env, TMPDIR: dir },
+    env: {
+      ...process.env,
+      TMPDIR: dir,
+      PATH: `${join(dir, "bin")}:${process.env.PATH ?? ""}`,
+      FAKE_GH_STATE: ghState.state ?? "CLOSED",
+      FAKE_GH_EXIT: String(ghState.exit ?? 0),
+    },
   });
   return { stdout: result.stdout.trim(), status: result.status };
 }
@@ -45,6 +59,22 @@ const call = (session: string, tool: string, input: Record<string, unknown> = {}
   tool_name: tool,
   tool_input: input,
 });
+
+const after = (session: string, tool: string, input: Record<string, unknown> = {}) => ({
+  ...call(session, tool, input),
+  hook_event_name: "PostToolUse",
+});
+
+/** A Bash command as Claude Code runs it: the guard before it, then after it. */
+function ran(
+  dir: string,
+  session: string,
+  command: string,
+  ghState: { state?: string; exit?: number } = {},
+): void {
+  runHook(dir, call(session, "Bash", { command }), [], ghState);
+  runHook(dir, after(session, "Bash", { command }), [], ghState);
+}
 
 function denial(stdout: string): { permissionDecision: string; permissionDecisionReason: string } {
   return JSON.parse(stdout).hookSpecificOutput;
@@ -68,7 +98,7 @@ test("before the close the guard allows everything, including the close itself",
 
 test("after the close the guard denies edits, commits, pushes and a second close", () => {
   const dir = hookDir();
-  runHook(dir, call("s2", "Bash", { command: "gh issue close 14 --comment done" }));
+  ran(dir, "s2", "gh issue close 14 --comment done");
   for (const [tool, input] of [
     ["Edit", { file_path: "a.ts" }],
     ["Write", { file_path: "a.ts" }],
@@ -85,16 +115,71 @@ test("after the close the guard denies edits, commits, pushes and a second close
   }
 });
 
+test("the close arms the guard only after it has run, not before", () => {
+  const dir = hookDir();
+  runHook(dir, call("s6", "Bash", { command: "gh issue close 14" }));
+  assert.equal(runHook(dir, call("s6", "Edit", { file_path: "a.ts" })).stdout, "");
+  assert.equal(reason(dir, "s6", "gh issue close 14"), "allow");
+});
+
+test("a close GitHub reports still open leaves the guard off, so the agent can close again", () => {
+  const dir = hookDir();
+  // `gh issue edit … && gh issue close …` with a missing label: the close never ran.
+  ran(dir, "s7", "gh issue edit 2 --add-label closed-by-agent && gh issue close 2", {
+    state: "OPEN",
+  });
+  assert.equal(reason(dir, "s7", "gh issue close 2 --comment done"), "allow");
+  assert.equal(runHook(dir, call("s7", "Edit", { file_path: "a.ts" })).stdout, "");
+  ran(dir, "s7", "gh issue close 2 --comment done");
+  assert.match(reason(dir, "s7", "git commit -m x"), /ISSUE_DONE/);
+});
+
+test("a state lookup that fails after the close arms the guard all the same", () => {
+  const dir = hookDir();
+  ran(dir, "s8", "gh issue close 14 -R owner/repo", { state: "", exit: 1 });
+  assert.match(reason(dir, "s8", "git commit -m x"), /ISSUE_DONE/);
+});
+
+test("a close whose issue or repo the guard cannot pin down arms it without asking", () => {
+  for (const [session, command] of [
+    ["u1", "gh issue close 14 -R a/b -R c/d"],
+    ["u2", "gh issue close 14 -Ra/b"],
+    ["u3", "gh issue close 14 --repo=a/b"],
+    ["u4", "GH_REPO=a/b gh issue close 14"],
+    ["u4h", "GH_HOST=example.com gh issue close 14"],
+    ["u4e", "env GITHUB_TOKEN=x gh issue close 14"],
+    ["u5", "gh issue close"],
+    ["u6", "gh issue close 14 15"],
+  ] as const) {
+    const dir = hookDir();
+    ran(dir, session, command, { state: "OPEN" });
+    assert.match(reason(dir, session, "git commit -m x"), /ISSUE_DONE/, command);
+  }
+});
+
+test("the comment and reason values of a close are no issue numbers", () => {
+  const dir = hookDir();
+  ran(dir, "u7", "gh issue close -c hotovo -r completed 14 -R a/b", { state: "OPEN" });
+  assert.equal(reason(dir, "u7", "git commit -m x"), "allow");
+});
+
+test("after the command has run the guard never refuses, not even an unreadable one", () => {
+  const dir = hookDir();
+  const nested = `${"eval ".repeat(12)}true`;
+  assert.equal(runHook(dir, after("s9", "Bash", { command: nested })).stdout, "");
+  assert.equal(runHook(dir, after("s9", "Bash", { command: "gh pr merge 3" })).stdout, "");
+});
+
 test("after the close, reading and running the gate stay allowed", () => {
   const dir = hookDir();
-  runHook(dir, call("s3", "Bash", { command: "gh issue close 14" }));
+  ran(dir, "s3", "gh issue close 14");
   assert.equal(runHook(dir, call("s3", "Bash", { command: "npm test" })).stdout, "");
   assert.equal(runHook(dir, call("s3", "Read", { file_path: "a.ts" })).stdout, "");
 });
 
 test("another session is not affected, and a payload the guard cannot read allows", () => {
   const dir = hookDir();
-  runHook(dir, call("s4", "Bash", { command: "gh issue close 14" }));
+  ran(dir, "s4", "gh issue close 14");
   assert.equal(runHook(dir, call("s5", "Edit", { file_path: "a.ts" })).stdout, "");
   const broken = spawnSync(process.execPath, [HOOK_PATH], {
     input: "not json",
@@ -120,6 +205,10 @@ test("settings register the guard as a PreToolUse hook for the tools it decides 
   assert.deepEqual(entry.hooks, [
     { type: "command", command: `node "/home/agent/.claude/close-guard.mjs" 'main'` },
   ]);
+  const post = (settings as unknown as { hooks: { PostToolUse: (typeof entry)[] } }).hooks
+    .PostToolUse[0];
+  assert.equal(post.matcher, "Bash");
+  assert.deepEqual(post.hooks, entry.hooks);
 });
 
 test("settings deny merging, tagging, releases, force pushes and pushes to the main branch", () => {
@@ -284,10 +373,10 @@ test("a mention in quotes, a heredoc body or a comment is data, not a command", 
 
 test("only a close that runs arms the guard, wherever in the command it is", () => {
   const dir = hookDir();
-  runHook(dir, call("q3", "Bash", { command: "echo 'gh issue close 3'" }));
-  runHook(dir, call("q3", "Bash", { command: 'git commit -m "then gh issue close 3"' }));
+  ran(dir, "q3", "echo 'gh issue close 3'");
+  ran(dir, "q3", 'git commit -m "then gh issue close 3"');
   assert.equal(reason(dir, "q3", "git push origin feature"), "allow");
-  runHook(dir, call("q3", "Bash", { command: "npm test && bash -c 'gh issue close 3'" }));
+  ran(dir, "q3", "npm test && bash -c 'gh issue close 3'");
   assert.match(reason(dir, "q3", "echo $(git commit -m x)"), /ISSUE_DONE/);
   assert.equal(reason(dir, "q3", 'echo "git commit"'), "allow");
 });

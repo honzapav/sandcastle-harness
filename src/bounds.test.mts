@@ -152,11 +152,25 @@ test("a close the supervisor found failed is taken back, and a later close count
     formattedArgs,
   });
   assert.equal(watcher.see(call("gh issue close 17")), false);
+  // The retry fires the watcher; the supervisor finds #17 open and takes the close back.
   assert.equal(watcher.see(call("gh issue close 17")), true);
   watcher.closeFailed();
-  assert.deepEqual(watcher.outcome, { issue: 17, closed: false });
-  // The retry is the close now; the call after it is the new work.
-  assert.equal(watcher.see(call("gh issue close 17")), false);
-  assert.equal(watcher.outcome.closed, true);
+  // The retry that fired it is the close now; the call after it is the new work.
+  assert.deepEqual(watcher.outcome, { issue: 17, closed: true });
   assert.equal(watcher.see(call("gh issue view 19")), true);
+});
+
+test("a failed close followed by other work is no close at all", () => {
+  const watcher = new IterationWatcher();
+  const call = (formattedArgs: string): StreamEvent => ({
+    type: "toolCall",
+    name: "Bash",
+    formattedArgs,
+  });
+  watcher.see(call("gh issue edit 2 --add-label closed-by-agent && gh issue close 2"));
+  assert.equal(watcher.see(call("gh label list")), true);
+  watcher.closeFailed();
+  assert.deepEqual(watcher.outcome, { issue: 2, closed: false });
+  assert.equal(watcher.see(call("gh issue close 2")), false);
+  assert.equal(watcher.outcome.closed, true);
 });

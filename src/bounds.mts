@@ -42,6 +42,8 @@ export class IterationWatcher {
   /** A comment or an edit named the issue: a view or a commit message no longer changes it. */
   #worked = false;
   #closed = false;
+  /** The tool call that fired the watcher: a retry of the close when the close failed. */
+  #pending: StreamEvent | undefined;
 
   get outcome(): IterationOutcome {
     return { issue: this.#issue, closed: this.#closed };
@@ -50,11 +52,16 @@ export class IterationWatcher {
   /**
    * The close command did not close the issue (gh failed, or the guard hook
    * refused it): the stream shows the command, never its result, so the
-   * supervisor asks GitHub and takes the claim back here.
+   * supervisor asks GitHub and takes the claim back here. The tool call that
+   * fired the watcher is then read as an ordinary call: when it is the retry
+   * of the close, the retry is the close now.
    */
   closeFailed(): void {
     this.#closed = false;
     this.#armed = false;
+    const pending = this.#pending;
+    this.#pending = undefined;
+    if (pending !== undefined) this.see(pending);
   }
 
   see(event: StreamEvent): boolean {
@@ -76,8 +83,10 @@ export class IterationWatcher {
     }
     if (this.#armed) {
       this.#armed = false;
+      this.#pending = event;
       return true;
     }
+    this.#pending = undefined;
     const command = event.formattedArgs;
     const closed = CLOSE_RE.exec(command);
     if (closed) {
