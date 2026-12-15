@@ -1,10 +1,16 @@
 #!/usr/bin/env node
-// PreToolUse hook the harness installs in the sandbox. One iteration is one
-// issue: once `gh issue close` has run in a Claude Code session, the work of
-// that iteration is over, and everything that could produce more of it is
-// denied until the session ends. The supervisor aborts such an iteration from
-// the outside as well; this is the backstop for the window in between and for
-// tools whose calls never reach the stream (Edit, Write).
+// PreToolUse and PostToolUse hook the harness installs in the sandbox. One
+// iteration is one issue: once `gh issue close` has closed the issue in a
+// Claude Code session, the work of that iteration is over, and everything that
+// could produce more of it is denied until the session ends. The supervisor
+// aborts such an iteration from the outside as well; this is the backstop for
+// the window in between and for tools whose calls never reach the stream
+// (Edit, Write).
+//
+// The guard arms after the close command has run (PostToolUse) and only when
+// GitHub reports the issue closed: a close that failed (`gh issue edit … &&
+// gh issue close …` with a missing label, a refused token, a typo) leaves the
+// agent free to fix the cause and close again.
 //
 // Independently of the close, what only the human does is denied for the
 // whole session: merging a PR, tagging, releases, force pushes and pushes to
@@ -19,6 +25,7 @@
 // JSON on stdout. State is a marker file per session id, because every tool
 // call runs the hook in a fresh process.
 
+import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -277,7 +284,7 @@ class Reader {
 
 // --- Judging the commands ---------------------------------------------------
 
-const NONE = Object.freeze({ human: false, close: false, work: false });
+const NONE = Object.freeze({ human: false, close: false, work: false, closes: [] });
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const KEYWORDS = new Set([
   "!",
@@ -327,7 +334,7 @@ const basename = (path) => path.slice(path.lastIndexOf("/") + 1);
 
 /** Everything a script would run, judged. */
 function inspect(script, depth = 0) {
-  const found = { ...NONE };
+  const found = { ...NONE, closes: [] };
   if (depth > 8) throw new Error("nested too deep");
   const commands = [];
   new Reader(script, commands).run(false);
@@ -336,6 +343,7 @@ function inspect(script, depth = 0) {
     found.human ||= verdict.human;
     found.close ||= verdict.close;
     found.work ||= verdict.work;
+    found.closes = [...found.closes, ...(verdict.closes ?? [])];
   }
   return found;
 }
@@ -397,12 +405,40 @@ function inspectGit(args) {
 }
 
 function inspectGh(args) {
-  const [group, action] = positionals(args, GH_VALUE_OPTIONS);
+  const [group, action, target] = positionals(args, GH_VALUE_OPTIONS);
+  const close = group === "issue" && action === "close";
   return {
     ...NONE,
     human: (group === "pr" && action === "merge") || group === "release",
-    close: group === "issue" && action === "close",
+    close,
+    closes: close && target !== undefined ? [{ target, repo: repoOption(args) }] : [],
   };
+}
+
+/** The value of `-R`/`--repo`, in either spelling. */
+function repoOption(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    if (GH_VALUE_OPTIONS.has(args[i])) return args[i + 1];
+    const joined = /^--repo=(.+)$/.exec(args[i]);
+    if (joined) return joined[1];
+  }
+  return undefined;
+}
+
+/**
+ * Whether GitHub reports one of the closed issues closed. A lookup that fails
+ * counts as closed: the command itself succeeded, and the guard must not stay
+ * off because the network hiccupped.
+ */
+function anyClosed(closes) {
+  for (const { target, repo } of closes) {
+    const args = ["issue", "view", target, "--json", "state", "--jq", ".state"];
+    if (repo !== undefined) args.push("--repo", repo);
+    const result = spawnSync("gh", args, { encoding: "utf8", timeout: 20_000 });
+    if (result.status !== 0 || result.error) return true;
+    if (result.stdout.trim() !== "OPEN") return true;
+  }
+  return false;
 }
 
 const TOOLS = { git: inspectGit, gh: inspectGh };
@@ -487,6 +523,7 @@ try {
 const session = String(payload.session_id ?? "unknown").replace(/[^A-Za-z0-9_-]/g, "") || "unknown";
 const marker = join(tmpdir(), `sandcastle-issue-closed-${session}`);
 const tool = String(payload.tool_name ?? "");
+const event = String(payload.hook_event_name ?? "PreToolUse");
 const command = String(payload.tool_input?.command ?? "");
 const closed = existsSync(marker);
 
@@ -495,15 +532,16 @@ if (tool === "Bash") {
   try {
     found = inspect(command);
   } catch {
+    // After the command has run there is nothing left to refuse.
+    if (event === "PostToolUse") allow();
     deny(UNREADABLE_REASON);
   }
 }
 
-if (found.human) deny(HUMAN_REASON);
-
-if (!closed) {
-  // The close itself is allowed, and it arms the guard for the rest of the session.
-  if (found.close) {
+if (event === "PostToolUse") {
+  // The close has run: it arms the guard for the rest of the session, once
+  // GitHub confirms it. A close without an issue number closed nothing.
+  if (!closed && found.close && found.closes.length > 0 && anyClosed(found.closes)) {
     try {
       writeFileSync(marker, new Date().toISOString());
     } catch {
@@ -512,6 +550,11 @@ if (!closed) {
   }
   allow();
 }
+
+if (found.human) deny(HUMAN_REASON);
+
+// Before the close everything else is allowed, the close itself included.
+if (!closed) allow();
 
 if (EDIT_TOOLS.has(tool) || found.close || found.work) deny();
 allow();

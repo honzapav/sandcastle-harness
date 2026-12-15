@@ -87,6 +87,13 @@ export function claudeSettings(
           hooks: [{ type: "command", command: `node "${hookPath}" ${shellQuote(mainBranch)}` }],
         },
       ],
+      // The close arms the guard only once it has run and GitHub reports the issue closed.
+      PostToolUse: [
+        {
+          matcher: "Bash",
+          hooks: [{ type: "command", command: `node "${hookPath}" ${shellQuote(mainBranch)}` }],
+        },
+      ],
     },
   };
 }

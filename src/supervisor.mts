@@ -1252,13 +1252,15 @@ export async function runSupervisor(
     }
   }
 
-  function confirmClose(watcher: IterationWatcher): void {
+  /** Takes back a close GitHub does not confirm; true when it did. */
+  function confirmClose(watcher: IterationWatcher): boolean {
     const { issue, closed } = watcher.outcome;
-    if (!closed || issue === undefined || !issueStillOpen(issue)) return;
+    if (!closed || issue === undefined || !issueStillOpen(issue)) return false;
     log(
       `The agent ran gh issue close ${issue}, but issue #${issue} is still open; not counted as closed.`,
     );
     watcher.closeFailed();
+    return true;
   }
 
   // The prompt asks the agent to label the issue it closes; the harness does
@@ -2421,9 +2423,10 @@ export async function runSupervisor(
                 limitWatch(event);
                 if (guard.tripped || !watcher.see(event)) return;
                 // The agent went on after its close command: new work when the
-                // issue is closed, a second attempt when the close failed.
-                confirmClose(watcher);
-                if (!watcher.outcome.closed) return;
+                // issue is closed, a second attempt when the close failed. The
+                // call after a failed close is never aborted: it may be the retry,
+                // and GitHub can only answer for it after it has run.
+                if (confirmClose(watcher) || !watcher.outcome.closed) return;
                 log(
                   `Issue #${watcher.outcome.issue ?? "?"} is closed and the agent started new work; ending the iteration.`,
                 );
