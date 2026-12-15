@@ -140,6 +140,27 @@ test("a state lookup that fails after the close arms the guard all the same", ()
   assert.match(reason(dir, "s8", "git commit -m x"), /ISSUE_DONE/);
 });
 
+test("a close whose issue or repo the guard cannot pin down arms it without asking", () => {
+  for (const [session, command] of [
+    ["u1", "gh issue close 14 -R a/b -R c/d"],
+    ["u2", "gh issue close 14 -Ra/b"],
+    ["u3", "gh issue close 14 --repo=a/b"],
+    ["u4", "GH_REPO=a/b gh issue close 14"],
+    ["u5", "gh issue close"],
+    ["u6", "gh issue close 14 15"],
+  ] as const) {
+    const dir = hookDir();
+    ran(dir, session, command, { state: "OPEN" });
+    assert.match(reason(dir, session, "git commit -m x"), /ISSUE_DONE/, command);
+  }
+});
+
+test("the comment and reason values of a close are no issue numbers", () => {
+  const dir = hookDir();
+  ran(dir, "u7", "gh issue close -c hotovo -r completed 14 -R a/b", { state: "OPEN" });
+  assert.equal(reason(dir, "u7", "git commit -m x"), "allow");
+});
+
 test("after the command has run the guard never refuses, not even an unreadable one", () => {
   const dir = hookDir();
   const nested = `${"eval ".repeat(12)}true`;

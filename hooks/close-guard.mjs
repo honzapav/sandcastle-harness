@@ -326,6 +326,8 @@ const GIT_VALUE_OPTIONS = new Set([
   "--config-env",
 ]);
 const GH_VALUE_OPTIONS = new Set(["-R", "--repo"]);
+// `gh issue close` options that take a value, so their value is no issue number.
+const GH_CLOSE_VALUE_OPTIONS = new Set(["-R", "--repo", "-c", "--comment", "-r", "--reason"]);
 const PUSH_VALUE_OPTIONS = new Set(["--push-option", "--repo", "--receive-pack", "--exec"]);
 // Long push options that overwrite remote history or push every branch, main included.
 const PUSH_HUMAN_OPTIONS = /^--(?:force(?!-if-includes)|mirror|all|branches)(?:$|[-=])/;
@@ -405,33 +407,41 @@ function inspectGit(args) {
 }
 
 function inspectGh(args) {
-  const [group, action, target] = positionals(args, GH_VALUE_OPTIONS);
+  const [group, action] = positionals(args, GH_VALUE_OPTIONS);
   const close = group === "issue" && action === "close";
   return {
     ...NONE,
     human: (group === "pr" && action === "merge") || group === "release",
     close,
-    closes: close && target !== undefined ? [{ target, repo: repoOption(args) }] : [],
+    closes: close ? [closeTarget(args)] : [],
   };
 }
 
-/** The value of `-R`/`--repo`, in either spelling. */
-function repoOption(args) {
+/**
+ * The issue and repo of a `gh issue close`, or `{ unclear: true }` when the
+ * guard cannot be sure which issue gh closes: then the guard arms anyway.
+ */
+function closeTarget(args) {
+  const words = positionals(args, GH_CLOSE_VALUE_OPTIONS);
+  const repos = [];
   for (let i = 0; i < args.length; i += 1) {
-    if (GH_VALUE_OPTIONS.has(args[i])) return args[i + 1];
-    const joined = /^--repo=(.+)$/.exec(args[i]);
-    if (joined) return joined[1];
+    if (args[i] === "-R" || args[i] === "--repo") repos.push(args[i + 1]);
+    else if (/^(?:--repo=|-R.)/.test(args[i])) return { unclear: true };
   }
-  return undefined;
+  // `issue close <target>`: exactly one target, at most one repo.
+  if (words.length !== 3 || repos.length > 1 || (repos[0] === undefined && repos.length === 1))
+    return { unclear: true };
+  return { target: words[2], repo: repos[0] };
 }
 
 /**
- * Whether GitHub reports one of the closed issues closed. A lookup that fails
- * counts as closed: the command itself succeeded, and the guard must not stay
- * off because the network hiccupped.
+ * Whether GitHub may have closed one of the issues. Only a lookup that
+ * succeeds and reports OPEN counts as not closed: an unclear target, a failed
+ * lookup or any other answer arms the guard.
  */
 function anyClosed(closes) {
-  for (const { target, repo } of closes) {
+  for (const { target, repo, unclear } of closes) {
+    if (unclear) return true;
     const args = ["issue", "view", target, "--json", "state", "--jq", ".state"];
     if (repo !== undefined) args.push("--repo", repo);
     const result = spawnSync("gh", args, { encoding: "utf8", timeout: 20_000 });
@@ -541,7 +551,9 @@ if (tool === "Bash") {
 if (event === "PostToolUse") {
   // The close has run: it arms the guard for the rest of the session, once
   // GitHub confirms it. A close without an issue number closed nothing.
-  if (!closed && found.close && found.closes.length > 0 && anyClosed(found.closes)) {
+  // A repo chosen through GH_REPO is one the guard cannot see: it arms.
+  const viaEnv = /\bGH_REPO=/.test(command);
+  if (!closed && found.close && (viaEnv || anyClosed(found.closes))) {
     try {
       writeFileSync(marker, new Date().toISOString());
     } catch {
