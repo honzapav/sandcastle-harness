@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.33.2
+
+- Fix: the close guard arms only once the close has run and GitHub reports the issue closed. A close that failed (`gh issue edit … && gh issue close …` with a missing label) no longer blocks the retry, which left the loop repeating an iteration on an issue that was done. When the guard cannot tell which issue or repo the close is about (`GH_REPO`, `GH_HOST`, `GITHUB_*`, `env`, a repeated or attached `-R`, no or several issue numbers) or the lookup fails, it arms as before.
+- Fix: the supervisor no longer aborts the call after a failed close; when that call is the retry, it counts as the close.
+
 ## 0.33.1
 
 - Security: a PR from a fork no longer counts as the loop's in the batch summary by its branch name, and its closing keywords no longer hold a theme back as an open PR for the issue.
