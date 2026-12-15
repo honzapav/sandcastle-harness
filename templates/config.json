@@ -31,7 +31,9 @@
     "blocked": "agent-blocked",
     "agent": "agent",
     "closedByAgent": "closed-by-agent",
-    "needsHuman": "needs-human"
+    "needsHuman": "needs-human",
+    "priority": "priority",
+    "needsTriage": "needs-triage"
   },
   "pricing": {},
   "commitPrefix": "RALPH",

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   type Backlog,
   isBatchBranch,
+  isLoopPr,
   isThemeBranch,
   listOpenPullRequests,
   type OpenPullRequest,
@@ -107,7 +108,7 @@ const pr = (number: number, head: string, headOid: string): OpenPullRequest => (
   headOid,
 });
 
-test("the review covers the batch PR and every PR opened or pushed to during the run", () => {
+test("the review covers the batch PR and the loop's own side PRs, nobody else's", () => {
   const before = [
     pr(10, "backlog/2026-09-14", "a1"),
     pr(11, "feature/human", "b1"),
@@ -118,17 +119,40 @@ test("the review covers the batch PR and every PR opened or pushed to during the
     pr(11, "feature/human", "b1"),
     pr(12, "feature/pushed", "c2"),
     pr(520, "agent/central-migration-462", "d1"),
+    pr(521, "feature/opened-by-someone", "e1"),
   ];
-  assert.deepEqual(reviewTargets(before, now, "backlog/2026-09-14"), [10, 12, 520]);
+  const asked: number[] = [];
+  const own = (candidate: { number: number }) => {
+    asked.push(candidate.number);
+    return candidate.number === 520;
+  };
+  assert.deepEqual(reviewTargets(before, now, "backlog/2026-09-14", own), [10, 520]);
+  // Only a PR opened or pushed to since the snapshot is a candidate at all.
+  assert.deepEqual(asked, [12, 520, 521]);
 });
 
 test("without a start snapshot the review covers the batch PR only", () => {
   const now = [pr(10, "backlog/2026-09-14", "a1"), pr(520, "agent/side", "d1")];
-  assert.deepEqual(reviewTargets(undefined, now, "backlog/2026-09-14"), [10]);
+  assert.deepEqual(
+    reviewTargets(undefined, now, "backlog/2026-09-14", () => true),
+    [10],
+  );
 });
 
 test("a closed or merged PR is not reviewed", () => {
-  assert.deepEqual(reviewTargets([], [], "backlog/2026-09-14"), []);
+  assert.deepEqual(
+    reviewTargets([], [], "backlog/2026-09-14", () => true),
+    [],
+  );
+});
+
+test("a side PR is the loop's own by the agent label and its commits, not by who opened it", () => {
+  const own = (labels: string[], commits: string[]) => isLoopPr(labels, commits, "agent", "RALPH");
+  assert.equal(own(["agent"], ["RALPH: add the migration", "Merge branch 'main' into x"]), true);
+  assert.equal(own([], ["RALPH: add the migration"]), false);
+  assert.equal(own(["agent"], ["RALPH: one", "fix: by another agent"]), false);
+  assert.equal(own(["agent"], ["RALPHY: not the prefix"]), false);
+  assert.equal(own(["agent"], []), false);
 });
 
 test("open PRs come from gh as JSON; a gh failure is no list", () => {
@@ -284,7 +308,13 @@ test("the backlog is read from gh; untrusted text decides nothing", () => {
             { number: 21, author: { login: "mallory" }, body: "#4" },
           ])
         : JSON.stringify([
-            { number: 3, author: { login: "honzapav" }, body: "plain" },
+            {
+              number: 3,
+              author: { login: "honzapav" },
+              body: "plain",
+              labels: [{ name: "agent-ready" }, { name: "priority" }],
+              updatedAt: "2026-12-11T08:00:00Z",
+            },
             { number: 4, author: { login: "honzapav" }, body: "Regression of #40\n\ntext" },
             { number: 5, author: { login: "mallory" }, body: "Scope cut of #40" },
             { number: 6, author: null, body: "see\nRegression of #40" },
@@ -297,7 +327,7 @@ test("the backlog is read from gh; untrusted text decides nothing", () => {
   );
   assert.deepEqual(read, {
     ready: [
-      { number: 3 },
+      { number: 3, priority: true, stamp: "2026-12-11T08:00:00Z" },
       { number: 4, followsPr: 40 },
       { number: 5 },
       { number: 6 },

@@ -33,11 +33,20 @@ function preflightLine(config: HarnessConfig, ctx: CheckContext): string {
 function reviewLine(config: HarnessConfig, profile: string | undefined): string {
   const review = config.review;
   if (!review) return 'Review phase: off ("review": false in the config).';
+  const second =
+    review.maxFixRounds > 1 ? " (after the first only for a blocking finding or a red check)" : "";
   const findings =
-    review.fixRounds > 0
-      ? `blocking and major findings get up to ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"} on ${config.model}, then the PR is left to the merge pass.`
-      : "blocking findings become issues (fixRounds 0).";
+    review.maxFixRounds > 0
+      ? `blocking and major findings get up to ${review.maxFixRounds} fix round${review.maxFixRounds === 1 ? "" : "s"} on ${config.model}${second}, then the PR is left to the merge pass.`
+      : "blocking findings become issues (maxFixRounds 0).";
   return `Review phase: on, ${review.model} on the account the loop is on (start: ${profile ?? "default"}), after every ${review.when}; ${findings}`;
+}
+
+function planLine(config: HarnessConfig): string {
+  const rules = `issues labelled ${config.labels.priority} and dependencies first`;
+  return config.plan
+    ? `Batch plan: on, ${rules}, then the order ${config.plan.model} proposes from the issue texts (asked only when the rules leave a choice).`
+    : `Batch plan: by the rules alone ("plan": false in the config): ${rules}, then what unblocks most, then age.`;
 }
 
 function issueTextLine(config: HarnessConfig): string {
@@ -104,6 +113,7 @@ export function checkLines(config: HarnessConfig, ctx: CheckContext): string[] {
   return [
     preflightLine(config, ctx),
     reviewLine(config, ctx.profile),
+    planLine(config),
     issueTextLine(config),
     telemetryLine(config),
     egressLine(config),

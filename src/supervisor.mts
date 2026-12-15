@@ -21,8 +21,10 @@ import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo, scrubAgentRepo } from ".
 import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
+  isLoopPr,
   isThemeBranch,
   listOpenPullRequests,
+  type OpenPullRequest,
   openPullRequestHeads,
   planThemes,
   READY_ISSUE_LIMIT,
@@ -77,24 +79,39 @@ import { closedIssues, formatIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
 import {
+  formatPlan,
+  openChoice,
+  type PlanInputs,
+  type PlanProposal,
+  planBatch,
+  planInputs,
+  proposalHolds,
+} from "./plan.mts";
+import {
   describeSkip,
   describeWait,
   ghPredecessorFacts,
   type PredecessorFacts,
   predecessorMap,
+  type ThemeChoice,
   type Wait,
   waitOf,
   workableThemes,
 } from "./predecessors.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
 import {
+  blockingTargetsIn,
   COMPLETE_SIGNAL,
   FIX_DONE_SIGNAL,
   FIX_NEEDED_SIGNAL,
   fixTargetsIn,
   ISSUE_DONE_SIGNAL,
+  outsideFindingsIn,
+  PLAN_DONE_SIGNAL,
+  planProposalIn,
   REVIEW_DONE_SIGNAL,
   writeFixPrompt,
+  writePlanPrompt,
   writePrompt,
   writeReviewPrompt,
 } from "./prompt.mts";
@@ -104,6 +121,7 @@ import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { sequentialSetup } from "./setup.mts";
 import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
+import { fileOutsideFindings } from "./triage.mts";
 import {
   addUsage,
   costOf,
@@ -295,8 +313,14 @@ const prList = (numbers: number[]) => numbers.map((pr) => `#${pr}`).join(" ");
  * review that asks for a fix round must not end as done because it also
  * echoed the done signal.
  */
-function reviewSignalsFor(fixRounds: number): string | string[] {
-  return fixRounds > 0 ? [FIX_NEEDED_SIGNAL, REVIEW_DONE_SIGNAL] : REVIEW_DONE_SIGNAL;
+function reviewSignalsFor(maxFixRounds: number): string | string[] {
+  return maxFixRounds > 0 ? [FIX_NEEDED_SIGNAL, REVIEW_DONE_SIGNAL] : REVIEW_DONE_SIGNAL;
+}
+
+/** `#419 #420`: the open PRs whose merge the skipped themes wait for, ascending. */
+function unmergedPrsOf(skipped: ThemeChoice["skipped"]): number[] {
+  const prs = skipped.flatMap((skip) => skip.waits.flatMap((w) => (w.pr ? [w.pr] : [])));
+  return [...new Set(prs)].sort((a, b) => a - b);
 }
 
 /** Every PR has a review whose time `reviewedAt` gives (ISO, "" for none) at or after `since`. */
@@ -573,27 +597,53 @@ export async function runSupervisor(
   // wait for a predecessor (predecessors.mts), so no branch, draft or agent
   // call is spent on them. Their issues stay ready for a later start.
   let waitingThemes: string[] = [];
+  let waitingSkips: ThemeChoice["skipped"] = [];
+  // The batch plan (plan.mts), made again at every theme choice: what the
+  // choice read, the model's last proposal with what it was made from, and
+  // the plan as the log and the webhook show it.
+  let planRead:
+    | { themes: Theme[]; backlog: Backlog; predecessors: Map<number, number[]> }
+    | undefined;
+  let proposal: { made: PlanInputs; value: PlanProposal } | undefined;
+  let planText: string | undefined;
+  let planReason: string | undefined;
+  // The themes of the last read in plan order; a proposal counts while no
+  // issue it ordered changed and none was added.
+  const orderThemes = (): Theme[] => {
+    if (!planRead) return [];
+    const { themes, backlog, predecessors } = planRead;
+    const holds = proposal && proposalHolds(proposal.made, planInputs(themes, backlog));
+    const plan = planBatch(themes, backlog, predecessors, holds ? proposal?.value : undefined);
+    planText = formatPlan(plan);
+    planReason = plan.reason;
+    if (plan.themes.length > 0) log(`Batch plan: ${planText}. Order: ${planReason}.`);
+    return plan.themes.map((entry) => entry.theme);
+  };
   // The themes `narrow` leaves (scope, pin), without those that only wait.
   const planNow = (narrow: (themes: Theme[]) => Theme[]): Theme[] | undefined => {
     const backlog = backlogNow();
     const prs = listOpenPullRequests(ghOutput);
     if (!backlog || !prs) return undefined;
+    const predecessors = predecessorMap(backlog);
     const choice = workableThemes(
       narrow(planThemes(config, backlog, prs)),
-      predecessorMap(backlog),
+      predecessors,
       factsOf(backlog),
     );
     for (const skip of choice.skipped) log(describeSkip(skip));
+    waitingSkips = choice.skipped;
     waitingThemes = choice.skipped.map(
       (skip) => `${skip.theme.branch}: ${skip.waits.map(describeWait).join("; ")}`,
     );
-    return choice.workable;
+    planRead = { themes: choice.workable, backlog, predecessors };
+    return orderThemes();
   };
-  // "backlog empty", or what the themes left in it wait for.
-  const nothingLeft = (): string =>
-    waitingThemes.length === 0
-      ? "backlog empty"
-      : `no workable theme, the rest waits for predecessors (${waitingThemes.join(" | ")})`;
+  // What the themes left in the backlog wait for, when the loop ends on them:
+  // a human has to merge (or unblock), so the end is no "backlog empty".
+  const waitingFor = (): string => {
+    const prs = unmergedPrsOf(waitingSkips);
+    return prs.length > 0 ? `unmerged PRs ${prList(prs)}` : "open issues";
+  };
   const planned = themed
     ? planNow((themes) =>
         pinned ? themes.filter((t) => t.branch === pinned) : themesInScope(themes, scope),
@@ -625,6 +675,8 @@ export async function runSupervisor(
   let batchOk: boolean | undefined;
   // Why the batch ended empty, for the batch-summary event (closeEmptyDraft).
   let batchReason: string | undefined;
+  // Set when the loop ends with themes left that wait for a merge: the PRs.
+  let batchWaitingPrs: number[] | undefined;
   let openAtStart: number | undefined;
   const addCost = (usd: number | undefined): void => {
     if (usd !== undefined) batchCostUsd = (batchCostUsd ?? 0) + usd;
@@ -705,6 +757,9 @@ export async function runSupervisor(
           prUrl: batchPr?.url,
           progress: progress(),
           costUsd: batchCostUsd === undefined ? undefined : Math.round(batchCostUsd * 1e4) / 1e4,
+          plan: planText,
+          planReason,
+          waitingPrs: batchWaitingPrs,
         },
         new Date(now()),
       ),
@@ -1211,10 +1266,9 @@ export async function runSupervisor(
   // Bookkeeping like markBlocked: a gh failure is logged, never thrown.
   // `gh pr ready` on a PR that is already ready changes nothing.
   function handToMergePass(pr: number, reason: string): boolean {
-    // The PRs handed over are the ones this start reviewed, a human's among
-    // them; only a PR of the batch loses the closing keywords of open issues.
-    // A PR whose keywords could not be checked stays where it is: its merge
-    // could close an open issue.
+    // Only the batch's own PR loses the closing keywords of open issues. A PR
+    // whose keywords could not be checked stays where it is: its merge could
+    // close an open issue.
     try {
       const own = openedDraft && batchPr?.number === pr;
       dropFalseClosesOfBatchPr(ghBatch, pr, { label: config.labels.agent, branch, own });
@@ -1263,8 +1317,10 @@ export async function runSupervisor(
   // account, once; a limit of the account moves the review to the next one.
   // Blocking and major findings and red checks start a fix
   // round on the implementation model, on the same branch, and a new review
-  // after it, review.fixRounds times at most; a PR with findings left after
-  // that is handed to the merge pass.
+  // after it, review.maxFixRounds times at most and after the first round
+  // only for a blocking finding or a red check; a PR with findings left after
+  // that is handed to the merge pass. The review reads the loop's own PRs
+  // only; what it finds in code they do not change becomes an issue.
   async function runReviewPhase(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
@@ -1289,6 +1345,49 @@ export async function runSupervisor(
       `${trustedJqDef(trusted.logins)} [.reviews[] | select(trusted) | .submittedAt] | max // ""`,
     ]) ?? "";
 
+  // A PR from a side branch is reviewed only when it is the loop's own
+  // (isLoopPr); a PR gh cannot describe is not.
+  function madeByLoop(pr: OpenPullRequest): boolean {
+    const raw = lookup([
+      "pr",
+      "view",
+      String(pr.number),
+      "--json",
+      "labels,commits",
+      "--jq",
+      "{labels: [.labels[].name], commits: [.commits[].messageHeadline]}",
+    ]);
+    try {
+      const { labels, commits } = JSON.parse(raw ?? "") as { labels: string[]; commits: string[] };
+      return isLoopPr(labels, commits, config.labels.agent, config.commitPrefix);
+    } catch {
+      return false;
+    }
+  }
+
+  // Findings outside a PR's diff, filed once each (triage.mts). Bookkeeping
+  // like markBlocked: a gh failure is logged and the review goes on.
+  const filedFindings = new Set<string>();
+  function fileFindingsOutsideDiff(result: AgentRunResult, reviewed: number[]): void {
+    const findings = outsideFindingsIn(result.stdout);
+    if (findings.length === 0) return;
+    const out = fileOutsideFindings(ghBatch, findings, {
+      label: config.labels.needsTriage,
+      reviewed,
+      alreadyFiled: filedFindings,
+    });
+    if (out.filed.length > 0)
+      log(
+        `Review findings outside the change filed as ${config.labels.needsTriage} issues: ${out.filed.join(", ")}.`,
+      );
+    if (out.known > 0)
+      log(`${out.known} review finding(s) outside the change already have an issue; not filed.`);
+    if (out.failed)
+      log(
+        `Could not file a review finding outside the change (${secretFree(out.failed).slice(0, 300)}); it stays in the review.`,
+      );
+  }
+
   async function reviewPhase(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
@@ -1302,7 +1401,7 @@ export async function runSupervisor(
     const stillWorkedOn = (pr: number): boolean =>
       midTheme &&
       (batchPr?.number === pr || openNow?.find((open) => open.number === pr)?.head === branch);
-    const prs = reviewTargets(reviewBaseline, openNow ?? [], branch);
+    const prs = reviewTargets(reviewBaseline, openNow ?? [], branch, madeByLoop);
     // What the review covers: the PRs it was given, or the batch branch's.
     const reviewed = () =>
       prs.length > 0
@@ -1313,7 +1412,7 @@ export async function runSupervisor(
     const promptFile = writeReviewPrompt(config, repoRoot, trusted.logins, prs);
     const reviewPromptHash = runLog.archivePrompt(promptFile);
     const covered = prs.length > 0 ? `, PRs ${prList(prs)}` : "";
-    const reviewSignals = reviewSignalsFor(review.fixRounds);
+    const reviewSignals = reviewSignalsFor(review.maxFixRounds);
 
     // A review is done when it is posted: a worktree cleanup failing after
     // that does not make it a failed review. The signal comes from the
@@ -1411,7 +1510,7 @@ export async function runSupervisor(
       const startMessage =
         round === 0
           ? `Review phase starting (model=${review.model}, account=${pool.current.name}, branch=${branch}${covered}).`
-          : `Review after fix round ${round}/${review.fixRounds} starting (model=${review.model}, branch=${branch}${covered}).`;
+          : `Review after fix round ${round}/${review.maxFixRounds} starting (model=${review.model}, branch=${branch}${covered}).`;
       log(startMessage);
       await notify("review-started", startMessage);
       // A limit the error text reports may be the review model's own: the
@@ -1442,7 +1541,7 @@ export async function runSupervisor(
       const name = `fix-${runNumber}-${round}`;
       const fixPromptFile = writeFixPrompt(config, repoRoot, trusted.logins, targets, round);
       const fixPromptHash = runLog.archivePrompt(fixPromptFile);
-      const startMessage = `Fix round ${round}/${review.fixRounds} starting (model=${config.model}, branch=${branch}, PRs ${prList(targets)}).`;
+      const startMessage = `Fix round ${round}/${review.maxFixRounds} starting (model=${config.model}, branch=${branch}, PRs ${prList(targets)}).`;
       log(startMessage);
       await notify("fix-started", startMessage);
       try {
@@ -1499,7 +1598,7 @@ export async function runSupervisor(
         const fixMs = Date.now() - startedAt;
         const line = formatIterationLine({
           iteration: round,
-          iterations: review.fixRounds,
+          iterations: review.maxFixRounds,
           phase: "fix",
           durationMs: fixMs,
           usage,
@@ -1542,8 +1641,9 @@ export async function runSupervisor(
           `${reason} on PR #${pr}; the theme has issues left, so the PR stays a draft and is reviewed again.`,
         );
       }
+      // A PR handed over earlier in this start is the merge pass's already.
       const handed = targets
-        .filter((pr) => !stillWorkedOn(pr))
+        .filter((pr) => !stillWorkedOn(pr) && !handedToMerge.has(pr))
         .filter((pr) => handToMergePass(pr, reason));
       for (const pr of handed) {
         handedToMerge.set(pr, reason);
@@ -1563,19 +1663,35 @@ export async function runSupervisor(
       return targets;
     }
 
-    const leftAfterRounds = `Blocking or major review findings left after ${review.fixRounds} fix round${review.fixRounds === 1 ? "" : "s"}`;
+    const roundsText = (rounds: number) => `${rounds} fix round${rounds === 1 ? "" : "s"}`;
     for (let round = 0; ; round++) {
       const result = await reviewRound(round);
       // A review that asks for nothing confirms the fix rounds before it; a
       // failed one leaves them open for the batch summary.
       if (result === undefined) return;
+      fileFindingsOutsideDiff(result, reviewed());
       if (result.completionSignal !== FIX_NEEDED_SIGNAL) return openFixRounds.clear();
       const targets = fixTargetsOf(result);
-      if (round >= review.fixRounds) return handOver(targets, leftAfterRounds);
-      const pending = `fix round ${round + 1}/${review.fixRounds} not confirmed by a review`;
-      for (const pr of targets) openFixRounds.set(pr, pending);
-      if (!(await fixRound(round + 1, targets)))
-        return handOver(targets, `Fix round ${round + 1} failed with review findings open`);
+      if (round >= review.maxFixRounds)
+        return handOver(
+          targets,
+          `Blocking or major review findings left after ${roundsText(review.maxFixRounds)}`,
+        );
+      // The first round takes blocking and major findings; a later one runs
+      // only for a PR with a blocking finding or a red check left.
+      const blocking = blockingTargetsIn(result.stdout);
+      const next = round === 0 ? targets : targets.filter((pr) => blocking.includes(pr));
+      const rest = targets.filter((pr) => !next.includes(pr));
+      if (rest.length > 0)
+        await handOver(
+          rest,
+          `Major review findings left after ${roundsText(round)}, none of them blocking`,
+        );
+      if (next.length === 0) return;
+      const pending = `fix round ${round + 1}/${review.maxFixRounds} not confirmed by a review`;
+      for (const pr of next) openFixRounds.set(pr, pending);
+      if (!(await fixRound(round + 1, next)))
+        return handOver(next, `Fix round ${round + 1} failed with review findings open`);
     }
   }
 
@@ -1763,7 +1879,9 @@ export async function runSupervisor(
     runLog.append({ type: "loop-end", outcome });
     batchReason = closeEmptyDraft();
     if (ok && !batchReason) readyBatchPr();
-    batchOk = ok;
+    // Themes left waiting for a merge are no finished backlog, whatever the
+    // last theme's own end was.
+    batchOk = ok && batchWaitingPrs === undefined;
     const summary = collectBatchSummary({
       gh: ghRead,
       mainBranch: config.mainBranch,
@@ -1874,6 +1992,114 @@ export async function runSupervisor(
     }
   }
 
+  // The model's proposal for the batch plan: one read-only agent session
+  // over the issue texts, on the account the loop is on. A plan is never
+  // worth a failed loop: any failure leaves the order to the rules.
+  let planCalls = 0;
+  async function proposeOrder(themes: Theme[], run: number): Promise<PlanProposal | undefined> {
+    const plan = config.plan;
+    if (!plan) return undefined;
+    await haltIfEnding();
+    const name = `plan-${++planCalls}`;
+    const notify: Notify = (event, message) => notifier.send(event, message, lastRunId);
+    try {
+      if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
+      const planPromptFile = writePlanPrompt(
+        config,
+        repoRoot,
+        trusted.logins,
+        themes.flatMap((t) => t.issues),
+      );
+      const planPromptHash = runLog.archivePrompt(planPromptFile);
+      log(`Batch plan: asking ${plan.model} for the order of ${themes.length} themes.`);
+      const startedAt = Date.now();
+      const result = await onAccount(notify, (guard) => {
+        const controller = new AbortController();
+        const limitWatch = guard.watch(controller, (reason) =>
+          log(`Batch plan on account ${guard.account.name} aborted: ${reason}.`),
+        );
+        return runAgent({
+          name,
+          cwd: agentRepo,
+          signal: controller.signal,
+          sandbox: makeSandbox(
+            telemetryEnv(config.telemetry, {
+              project: config.project,
+              run,
+              iteration: 1,
+              profile: guard.account.name,
+              phase: "plan",
+              header: otlpHeader,
+            }),
+          ),
+          agent: loopAgent(plan.model),
+          promptFile: planPromptFile,
+          maxIterations: 1,
+          idleTimeoutSeconds: config.idleTimeoutSeconds,
+          completionSignal: PLAN_DONE_SIGNAL,
+          // No theme is chosen yet, and a theme's branch must not exist
+          // before its draft PR: the session gets a branch of its own.
+          branchStrategy: { type: "branch", branch: `${config.branchPrefix}/plan` },
+          logging: {
+            type: "file",
+            path: agentLogPath(repoRoot, branch, loopStartedAt, name),
+            onAgentStreamEvent: limitWatch,
+          },
+          hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
+        });
+      });
+      const planMs = Date.now() - startedAt;
+      const usage = usageOfRun(result);
+      const costUsd = costOf(usage, resolveModelPrice(plan.model, config.pricing));
+      addCost(costUsd);
+      recordCall(result, {
+        run,
+        phase: "plan",
+        name,
+        iteration: 1,
+        model: plan.model,
+        prompt: planPromptHash,
+        callMs: planMs,
+      });
+      log(
+        `${formatIterationLine({ iteration: 1, iterations: 1, phase: "plan", durationMs: planMs, usage, costUsd })} model=${plan.model}`,
+      );
+      const value = planProposalIn(result.stdout);
+      if (!value) log("Batch plan: the model named no order; ordering by the rules alone.");
+      return value;
+    } catch (e) {
+      if (exiting) throw e;
+      log(
+        `Batch plan: the model's proposal failed (${secretFree((e as Error).message).slice(0, 300)}); ordering by the rules alone.`,
+      );
+      return undefined;
+    }
+  }
+
+  // `themes` (the last theme choice, in plan order) with a model's proposal
+  // applied. The model is asked only when the hard conditions leave the first
+  // place open and no proposal made from the same issues is at hand.
+  async function withProposal(themes: Theme[], run: number): Promise<Theme[]> {
+    if (!config.plan || !planRead || themes.length < 2) return themes;
+    const made = planInputs(themes, planRead.backlog);
+    if (proposal && proposalHolds(proposal.made, made)) return themes;
+    if (openChoice(themes, planRead.backlog, planRead.predecessors).length < 2) return themes;
+    const value = await proposeOrder(themes, run);
+    if (!value) return themes;
+    proposal = { made, value };
+    return orderThemes();
+  }
+
+  // The loop ends with themes left that wait for a merge or an open issue: a
+  // human has to act, and both the event and the summary say on what.
+  async function endWaiting(prefix: string, runId: string, tail = ""): Promise<void> {
+    batchWaitingPrs = unmergedPrsOf(waitingSkips);
+    const message = `${prefix}. Needs a human: the remaining themes wait for ${waitingFor()} (${waitingThemes.join(" | ")}).${tail}`;
+    log(message);
+    await notifier.send("needs-human", message, runId);
+    await finishLoop(`needs a human, the remaining themes wait for ${waitingFor()}`, runId, true);
+  }
+
   // The webhook hears from a running loop at least every 10 minutes, limit
   // waits and backoffs included; the notify command never does.
   if (webhookOn)
@@ -1935,11 +2161,37 @@ export async function runSupervisor(
       await finishLoop("stopped, backlog unreadable", lastRunId);
       exit(1);
     }
-    const message = `No workable issue, ${nothingLeft()}.`;
+    if (waitingThemes.length > 0) {
+      await endWaiting("No workable issue", lastRunId);
+      exit(0);
+    }
+    const message = "No workable issue, backlog empty.";
     log(message);
     await notifier.send("complete", message, lastRunId);
     await finishLoop("complete, backlog empty", lastRunId, true);
     exit(0);
+  }
+
+  // The start chose its theme by the rules, before an agent could be asked;
+  // a model's proposal may still put another theme first. The main working
+  // tree's branch stays out of it (see the check above).
+  if (themed && theme && planned) {
+    const first = (await withProposal(planned, 0))[0];
+    if (first && first.branch !== branch && first.branch !== checkedOut) {
+      log(`Batch plan: starting with ${first.branch} instead of ${branch}.`);
+      // The log pairs every loop-start with an end; this theme never ran.
+      runLog.append({
+        type: "loop-end",
+        outcome: `not started, the batch plan starts with ${first.branch}`,
+      });
+      theme = first;
+      branch = first.branch;
+      eventContext.branch = branch;
+      notifyContext.branch = branch;
+      promptFile = writePrompt(config, repoRoot, trusted.logins, undefined, first.issues);
+      promptHash = runLog.archivePrompt(promptFile);
+      recordLoopStart(first.resumed);
+    }
   }
 
   openBatchPr();
@@ -1949,12 +2201,14 @@ export async function runSupervisor(
   const attempted = new Set<number>();
   // The theme after this one; "unreadable" when gh cannot read the issues or
   // PRs, which is not an empty backlog: themes may be left.
-  const nextTheme = (): Theme | "unreadable" | undefined => {
+  const nextTheme = async (run: number): Promise<Theme | "unreadable" | undefined> => {
     if (!theme || pinned) return undefined;
     for (const issue of theme.issues) attempted.add(issue);
-    const themes = planNow((all) => themesInScope(all, scope));
+    const themes = planNow((all) =>
+      themesInScope(all, scope).filter((t) => t.issues.some((issue) => !attempted.has(issue))),
+    );
     if (!themes) return "unreadable";
-    return themes.find((t) => t.issues.some((issue) => !attempted.has(issue)));
+    return (await withProposal(themes, run))[0];
   };
   function enterTheme(next: Theme): void {
     theme = next;
@@ -2243,7 +2497,7 @@ export async function runSupervisor(
 
     if (completed) {
       await haltIfEnding();
-      const next = nextTheme();
+      const next = await nextTheme(runNumber);
       const done = theme ? `Theme ${branch} done` : "Agent reported COMPLETE";
       if (next === "unreadable") {
         const message = `${done}, but the issues and PRs could not be read from GitHub, so the next theme is unknown; stopping, the next start goes on. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
@@ -2252,7 +2506,12 @@ export async function runSupervisor(
         await finishLoop("theme done, backlog unreadable", runId, true);
         exit(1);
       }
-      const completeMessage = `${done}, ${next ? `next ${next.branch}` : nothingLeft()}. ${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
+      const totals = `${formatUsage(runUsage)} ${formatCost(costOf(runUsage, price))}`;
+      if (!next && waitingThemes.length > 0) {
+        await endWaiting(done, runId, ` ${totals}`);
+        exit(0);
+      }
+      const completeMessage = `${done}, ${next ? `next ${next.branch}` : "backlog empty"}. ${totals}`;
       log(completeMessage);
       await notify("complete", completeMessage);
       if (!next) {

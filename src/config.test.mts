@@ -24,8 +24,9 @@ test("fills defaults from a minimal config", () => {
     model: "fable",
     fallbackModel: "opus",
     when: "run",
-    fixRounds: 2,
+    maxFixRounds: 1,
   });
+  assert.deepEqual(c.plan, { model: "sonnet" });
   assert.equal(c.maxIterations, 10);
   assert.equal(c.maxRuns, 24);
   assert.deepEqual(c.labels, {
@@ -36,6 +37,8 @@ test("fills defaults from a minimal config", () => {
     agent: "agent",
     closedByAgent: "closed-by-agent",
     needsHuman: "needs-human",
+    priority: "priority",
+    needsTriage: "needs-triage",
   });
   assert.equal(c.commitPrefix, "RALPH");
   assert.equal(c.instructionsFile, "CLAUDE.md");
@@ -424,7 +427,7 @@ test("review.profile is refused by name: the review runs on the start profile", 
   assert.deepEqual(normalizeConfig({ ...withProfiles, review: { model: "m" } }).review, {
     model: "m",
     when: "run",
-    fixRounds: 2,
+    maxFixRounds: 1,
   });
 });
 
@@ -435,7 +438,7 @@ test("review: false turns the review phase off; a block replaces the default", (
     {
       model: "claude-opus-5-5",
       when: "issue",
-      fixRounds: 2,
+      maxFixRounds: 1,
     },
   );
   assert.throws(
@@ -444,21 +447,46 @@ test("review: false turns the review phase off; a block replaces the default", (
   );
 });
 
-test("review.fixRounds: 0 to 2 fix rounds per review, 2 by default", () => {
-  assert.equal(
-    normalizeConfig({ ...minimal, review: { model: "m", fixRounds: 0 } }).review?.fixRounds,
-    0,
-  );
-  assert.equal(
-    normalizeConfig({ ...minimal, review: { model: "m", fixRounds: 1 } }).review?.fixRounds,
-    1,
-  );
-  for (const fixRounds of [3, -1, 1.5, "2"]) {
+test("review.maxFixRounds: 0 to 2 fix rounds per review, 1 by default", () => {
+  assert.equal(normalizeConfig({ ...minimal, review: { model: "m" } }).review?.maxFixRounds, 1);
+  for (const maxFixRounds of [0, 1, 2])
+    assert.equal(
+      normalizeConfig({ ...minimal, review: { model: "m", maxFixRounds } }).review?.maxFixRounds,
+      maxFixRounds,
+    );
+  for (const maxFixRounds of [3, -1, 1.5, "2"]) {
     assert.throws(
-      () => normalizeConfig({ ...minimal, review: { model: "m", fixRounds } }),
-      /review\.fixRounds must be an integer from 0 to 2/,
+      () => normalizeConfig({ ...minimal, review: { model: "m", maxFixRounds } }),
+      /review\.maxFixRounds must be an integer from 0 to 2/,
     );
   }
+});
+
+test("review.fixRounds, the key's name before 0.33, still sets the cap", () => {
+  assert.equal(
+    normalizeConfig({ ...minimal, review: { model: "m", fixRounds: 2 } }).review?.maxFixRounds,
+    2,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, review: { model: "m", fixRounds: 3 } }),
+    /review\.fixRounds must be an integer from 0 to 2/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, review: { model: "m", fixRounds: 2, maxFixRounds: 1 } }),
+    /review\.fixRounds is the old name of review\.maxFixRounds/,
+  );
+});
+
+test("plan: a model by default, false orders by the rules alone", () => {
+  assert.deepEqual(normalizeConfig({ ...minimal, plan: { model: "haiku" } }).plan, {
+    model: "haiku",
+  });
+  assert.equal(normalizeConfig({ ...minimal, plan: false }).plan, undefined);
+  assert.throws(() => normalizeConfig({ ...minimal, plan: true }), /plan must be an object/);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, plan: { model: "haiku", when: "always" } }),
+    /when/,
+  );
 });
 
 test("a config this version cannot load still says whether to follow releases", () => {
