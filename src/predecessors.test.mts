@@ -268,7 +268,9 @@ test("gh facts: ready issues are open, others asked once, PRs read once", () => 
     asked.map((a) => a.slice(0, 3).join(" ")),
     ["issue view 5", "issue view 6", "issue view 7", "pr list --state"],
   );
-  assert.deepEqual(asked.at(-1)?.slice(-1), ["number,headRefName,closingIssuesReferences,isCrossRepository"]);
+  assert.deepEqual(asked.at(-1)?.slice(-1), [
+    "number,headRefName,closingIssuesReferences,isCrossRepository",
+  ]);
 });
 
 test("gh facts: a failing gh is unknown, never a wait", () => {
