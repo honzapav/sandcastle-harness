@@ -41,7 +41,11 @@ function prFromUrl(url: string): BatchPr {
   return { number: Number(match[1]), url: url.trim() };
 }
 
-/** The open PR of `branch`; undefined when there is none or gh gave no list. */
+/**
+ * The open PR of `branch` in this repo; undefined when there is none or gh
+ * gave no list. `--head` matches a fork's branch of the same name too, so a
+ * PR from another repo is passed over.
+ */
 export function findBatchPr(gh: Gh, branch: string): BatchPr | undefined {
   let parsed: unknown;
   try {
@@ -54,15 +58,17 @@ export function findBatchPr(gh: Gh, branch: string): BatchPr | undefined {
         "--state",
         "open",
         "--limit",
-        "1",
+        "100",
         "--json",
-        "number,url",
+        "number,url,isCrossRepository",
       ]),
     );
   } catch {
     return undefined;
   }
-  const pr = Array.isArray(parsed) ? parsed[0] : undefined;
+  const pr = Array.isArray(parsed)
+    ? parsed.find((candidate) => candidate?.isCrossRepository === false)
+    : undefined;
   if (typeof pr?.number !== "number" || typeof pr?.url !== "string") return undefined;
   return { number: pr.number, url: pr.url };
 }

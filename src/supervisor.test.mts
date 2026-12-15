@@ -480,7 +480,9 @@ test("a theme that gained an issue during the start is taken again", async () =>
     assert.rejects(
       runSupervisor(config, root, {
         ...baseDeps,
-        ghOutput: ghWithPrs([{ number: 40, headRefName: "backlog/issue-3", headRefOid: "a" }]),
+        ghOutput: ghWithPrs([
+          { number: 40, headRefName: "backlog/issue-3", headRefOid: "a", isCrossRepository: false },
+        ]),
         backlog: () => ({ ready, tracking: [] }),
         runAgent: async (options) => {
           branches.push((options.branchStrategy as { branch: string }).branch);
@@ -524,7 +526,9 @@ test("a stop leaves the theme: no next theme, a restart resumes it", async () =>
     assert.rejects(
       runSupervisor(config, root, {
         ...baseDeps,
-        ghOutput: ghWithPrs([{ number: 40, headRefName: "backlog/issue-4", headRefOid: "a" }]),
+        ghOutput: ghWithPrs([
+          { number: 40, headRefName: "backlog/issue-4", headRefOid: "a", isCrossRepository: false },
+        ]),
         backlog: () => ({ ready: [{ number: 3 }, { number: 4 }], tracking: [] }),
         runAgent: async () => incompleteResult(),
       }),
@@ -546,8 +550,13 @@ test("an open dated PR gets no new work and its draft stays a draft", async () =
         ...baseDeps,
         ghOutput: ghWithPrs(
           [
-            { number: 40, headRefName: "backlog/2000-01-01", headRefOid: "a" },
-            { number: 41, headRefName: "feature/x", headRefOid: "b" },
+            {
+              number: 40,
+              headRefName: "backlog/2000-01-01",
+              headRefOid: "a",
+              isCrossRepository: false,
+            },
+            { number: 41, headRefName: "feature/x", headRefOid: "b", isCrossRepository: false },
           ],
           calls,
         ),
@@ -1527,17 +1536,28 @@ test("the review covers the loop's own PRs only: nobody else's PR is read, fixed
         if (args[1] !== "list") return baseDeps.ghOutput(args);
         listed += 1;
         const open = [
-          { number: 3, headRefName: "feature/human", headRefOid: "h1" },
+          { number: 3, headRefName: "feature/human", headRefOid: "h1", isCrossRepository: false },
           {
             number: 4,
             headRefName: "feature/human-pushed",
             headRefOid: listed === 1 ? "p1" : "p2",
+            isCrossRepository: false,
           },
         ];
         if (listed > 1) {
-          open.push({ number: 9, headRefName: branch, headRefOid: "b1" });
-          open.push({ number: 12, headRefName: "agent/side-462", headRefOid: "s1" });
-          open.push({ number: 13, headRefName: "aiq/task-77", headRefOid: "q1" });
+          open.push({ number: 9, headRefName: branch, headRefOid: "b1", isCrossRepository: false });
+          open.push({
+            number: 12,
+            headRefName: "agent/side-462",
+            headRefOid: "s1",
+            isCrossRepository: false,
+          });
+          open.push({
+            number: 13,
+            headRefName: "aiq/task-77",
+            headRefOid: "q1",
+            isCrossRepository: false,
+          });
         }
         return JSON.stringify(open);
       },
@@ -1888,7 +1908,12 @@ test("findings left while the theme has issues open do not release its PR to the
   const phases: string[] = [];
   const ghCalls: string[][] = [];
   const openPrs = JSON.stringify([
-    { number: 9, headRefName: "test/supervisor-batch", headRefOid: "aaa" },
+    {
+      number: 9,
+      headRefName: "test/supervisor-batch",
+      headRefOid: "aaa",
+      isCrossRepository: false,
+    },
   ]);
   let implemented = 0;
   await assert.rejects(
@@ -1896,7 +1921,9 @@ test("findings left while the theme has issues open do not release its PR to the
       ...baseDeps,
       gh: (args) => void ghCalls.push(args),
       ghOutput: (args) =>
-        args[0] === "pr" && args[1] === "list" && args.includes("number,headRefName,headRefOid")
+        args[0] === "pr" &&
+        args[1] === "list" &&
+        args.includes("number,headRefName,headRefOid,isCrossRepository")
           ? openPrs
           : baseDeps.ghOutput(args),
       runAgent: async (options) => {
@@ -2091,9 +2118,17 @@ test("the loop ends with one batch summary: what merged, what waits and on what"
           title: "feat(y): this batch",
           headRefName: "test/supervisor-batch",
           headRefOid: "a",
+          isCrossRepository: false,
           labels: [{ name: "agent" }],
         },
-        { number: 12, title: "docs: by a human", headRefName: "docs", headRefOid: "b", labels: [] },
+        {
+          number: 12,
+          title: "docs: by a human",
+          headRefName: "docs",
+          headRefOid: "b",
+          isCrossRepository: false,
+          labels: [],
+        },
       ]);
     if (call.startsWith("pr checks 9"))
       throw Object.assign(new Error("exit 1"), {
@@ -2296,7 +2331,12 @@ function stream(options: RunOptions, message: string): void {
 
 const batchPrList = (prs: { number: number; head: string; oid: string }[]) =>
   JSON.stringify(
-    prs.map((pr) => ({ number: pr.number, headRefName: pr.head, headRefOid: pr.oid })),
+    prs.map((pr) => ({
+      number: pr.number,
+      headRefName: pr.head,
+      headRefOid: pr.oid,
+      isCrossRepository: false,
+    })),
   );
 
 test("a posted review whose worktree cleanup fails counts as finished, not failed", async () => {
@@ -3554,7 +3594,7 @@ test("an open PR of the batch branch is reused, gets its Closes lines, and witho
         ghOutput: (args) => {
           if (!args.join(" ").startsWith("pr list --head")) return base(args);
           ghCalls.push(args);
-          return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]';
+          return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isCrossRepository":false}]';
         },
         commitMessage: () => "RALPH: x\n\nCloses #3",
         runAgent: async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
@@ -3587,7 +3627,7 @@ test("a resumed batch PR with the agent label is marked ready after a good end",
           const joined = args.join(" ");
           if (joined.startsWith("pr list --head")) {
             ghCalls.push(args);
-            return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]';
+            return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isCrossRepository":false}]';
           }
           if (joined.startsWith("pr view 9 --json isDraft,body,labels")) {
             ghCalls.push(args);
@@ -3632,6 +3672,7 @@ const UNMERGED_PREDECESSOR: [string, string][] = [
         number: 419,
         headRefName: "backlog/issue-413",
         headRefOid: "a",
+        isCrossRepository: false,
         closingIssuesReferences: [{ number: 413 }],
       },
     ]),
@@ -3803,7 +3844,10 @@ test("an empty resumed batch PR, not opened by this start, is left alone", async
     [{ number: 3 }],
     [
       ["pr list --state open", "[]"],
-      ["pr list --head", '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]'],
+      [
+        "pr list --head",
+        '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isCrossRepository":false}]',
+      ],
       [COMPARE_ISSUE_3, "0"],
     ],
   );
@@ -4671,7 +4715,13 @@ test("a finding outside the PR's diff becomes one needs-triage issue: no fix rou
     if (verb === "pr list")
       return batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]);
     if (verb === "issue list" && args.includes("needs-triage"))
-      return JSON.stringify(filedBodies.map((body, at) => ({ number: 70 + at, body })));
+      return JSON.stringify(
+        filedBodies.map((body, at) => ({
+          number: 70 + at,
+          body,
+          author: { login: "sandcastle-bot" },
+        })),
+      );
     if (verb === "issue create") {
       created.push(args);
       filedBodies.push(args[args.indexOf("--body") + 1]);
@@ -4740,4 +4790,88 @@ test("a finding outside the diff next to findings in it: the issue is filed, the
     fixPrompts[0],
     /A finding about code the PR's diff does not change[^\n]*change no code for it/,
   );
+});
+
+// Model text that leaves the machine (#138): secrets out before it is cut or signed.
+const LEAKED = "ghs_leakedInstallationToken123";
+
+async function withGhToken<T>(token: string, body: () => Promise<T>): Promise<T> {
+  const before = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = token;
+  try {
+    return await body();
+  } finally {
+    process.env.GH_TOKEN = before;
+  }
+}
+
+test("an issue filed for a finding outside the diff carries no secret the loop holds", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"));
+  const created: string[][] = [];
+  const ghOutput = (args: string[]): string => {
+    const verb = args.slice(0, 2).join(" ");
+    if (verb === "issue list" && args.includes("needs-triage")) return "[]";
+    if (verb === "issue create") {
+      created.push(args);
+      return "https://github.com/o/r/issues/70";
+    }
+    return baseDeps.ghOutput(args);
+  };
+  // The token sits where a cut to length would split it: at the end of a long title.
+  const stdout = [
+    `<outside-diff pr="9" file="src/${LEAKED}.ts" title="${"x".repeat(100)} ${LEAKED}">`,
+    `curl -H "Authorization: Bearer ${LEAKED}" fails with 500.`,
+    "</outside-diff>",
+    REVIEW_DONE_SIGNAL,
+  ].join("\n");
+  await withGhToken(LEAKED, () =>
+    reviewedRun(config, root, () => ({ ...reviewDone(), stdout }), ghOutput),
+  );
+  assert.equal(created.length, 1);
+  const sent = created[0].join("\n");
+  assert.doesNotMatch(sent, /ghs_/);
+  assert.match(sent, /Authorization: Bearer \[redacted\]/);
+});
+
+test("the webhook body carries no secret: the model's plan reason and every other text are redacted before signing", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    plan: { model: "sonnet" },
+    project: "hookproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+  });
+  const posted: Posted[] = [];
+  // The token ends past the 500 characters the reason is cut to.
+  const reason = `${"because ".repeat(61)}${LEAKED}`;
+  await withGhToken(LEAKED, () =>
+    withHookSecret(() =>
+      unpinned(() =>
+        assert.rejects(
+          runSupervisor(config, root, {
+            ...baseDeps,
+            ...hookDeps,
+            fetch: captureFetch(posted),
+            gh: () => {},
+            ghOutput: batchGhWith([], [["pr list --state open", "[]"]]),
+            backlog: () => ({ ready: [{ number: 3 }, { number: 5 }], tracking: [] }),
+            commitMessage: () => `feat: ${LEAKED}`,
+            runAgent: async (options) =>
+              (options.branchStrategy as { branch: string }).branch === PLAN_BRANCH
+                ? planResult("5 3", reason)
+                : okResult(),
+          }),
+          (e: unknown) => e instanceof ExitError,
+        ),
+      ),
+    ),
+  );
+  const started = posted.find((p) => p.body.typ === "run-started");
+  assert.ok(started);
+  assert.match(String(started.body.plan_duvod), /^because because /);
+  assert.ok(posted.length > 1);
+  for (const p of posted) assert.doesNotMatch(p.raw, /ghs_/, String(p.body.typ));
 });

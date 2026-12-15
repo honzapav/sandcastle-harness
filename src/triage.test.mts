@@ -12,13 +12,20 @@ const finding = (extra: Partial<OutsideFinding> = {}): OutsideFinding => ({
 });
 
 /** A gh fake: `existing` are the bodies of the issues the label already has. */
-function fakeGh(existing: string[], calls: string[][], fail?: "list" | "create") {
+type Existing = string | { body: string; author: { login: string } };
+function fakeGh(existing: Existing[], calls: string[][], fail?: "list" | "create") {
   return (args: string[]): string => {
     calls.push(args);
     const verb = args.slice(0, 2).join(" ");
     if (verb === "issue list") {
       if (fail === "list") throw new Error("gh: offline");
-      return JSON.stringify(existing.map((body, at) => ({ number: at + 1, body })));
+      return JSON.stringify(
+        existing.map((entry, at) =>
+          typeof entry === "string"
+            ? { number: at + 1, body: entry, author: { login: "Sandcastle-Bot" } }
+            : { number: at + 1, ...entry },
+        ),
+      );
     }
     if (verb === "label create") throw new Error("label already exists");
     if (verb === "issue create") {
@@ -33,6 +40,7 @@ const options = (reviewed: number[] = [9]) => ({
   label: "needs-triage",
   reviewed,
   alreadyFiled: new Set<string>(),
+  trusted: ["honzapav", "sandcastle-bot"],
 });
 
 test("a finding outside the diff becomes one needs-triage issue that links the PR", () => {
@@ -112,4 +120,24 @@ test("when the issues cannot be listed nothing is filed: a duplicate is worse th
   const failing = fileOutsideFindings(fakeGh([], [], "create"), [finding()], options());
   assert.deepEqual(failing, { filed: [], known: 0, failed: "HTTP 502" });
   assert.deepEqual(fileOutsideFindings(fakeGh([], calls), [], options()), { filed: [], known: 0 });
+});
+
+test("only an issue by a trusted author, with the key as the harness wrote it, keeps a finding from being filed", () => {
+  const key = findingKey(finding());
+  const filedBy = (existing: Existing[]) => {
+    const calls: string[][] = [];
+    return fileOutsideFindings(fakeGh(existing, calls), [finding()], options()).filed.length;
+  };
+  // Anyone may file an issue: a stranger's copy of the key suppresses nothing.
+  assert.equal(
+    filedBy([{ body: findingIssueBody(finding(), 4), author: { login: "mallory" } }]),
+    1,
+  );
+  assert.equal(filedBy([{ body: findingIssueBody(finding(), 4), author: { login: "" } }]), 1);
+  // A key quoted in the middle of a trusted author's issue is not the harness's line.
+  assert.equal(filedBy([`Finding key: \`${key}\`\n\nsee the discussion below`]), 1);
+  assert.equal(filedBy([`as mallory wrote: Finding key: \`${key}\``]), 1);
+  // The harness's own issue: the key is the last line.
+  assert.equal(filedBy([findingIssueBody(finding(), 4)]), 0);
+  assert.equal(filedBy([`${findingIssueBody(finding(), 4)}\n`]), 0);
 });

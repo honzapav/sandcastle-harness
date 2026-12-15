@@ -2,6 +2,7 @@ import { createPrivateKey, sign } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { rememberSecret } from "./secrets.mts";
 
 // The loop's GitHub identity is either a token from the Keychain
 // (`keychain.githubToken`) or the GitHub App of the repo's world
@@ -277,6 +278,9 @@ export async function startGithubAuth(
   const apply = (): void => {
     writeGhConfig(dir, current.token);
     env.GH_TOKEN = current.token;
+    // A renewed token leaves the one before valid until it expires, and the
+    // agent may still print it: every token issued stays redacted.
+    rememberSecret(current.token);
   };
   apply();
   options.log(

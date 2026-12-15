@@ -6,6 +6,8 @@
 - Review: only the loop's own PRs are under review: the theme's PR, and a side PR that carries `labels.agent` and only commits with the loop's `commitPrefix`. Before, every PR opened or pushed to during the run was reviewed, fixed and handed over, a human's included.
 - Review: the prompt states the review standard (a finding blocks only when the PR caused it, with evidence) and shows the repo's `docs/standard-review.md` and `REVIEW.md` from `mainBranch`. A finding in code the diff does not change is fixed by nobody; the harness files it once as an issue labelled `labels.needsTriage` (default `needs-triage`), with a link to the PR.
 - `review.fixRounds` is now `review.maxFixRounds`, default `1` (was `2`). With `2`, the second round runs only for a PR with a blocking finding or a failed check. The old key is still read.
+- Security: a PR from a fork is never taken for the loop's by its branch name. The open PRs, the batch PR lookup and the resumed branch are read with `isCrossRepository` and PRs from another repo are left out before any comparison, so a fork's branch named like a theme branch is not reviewed, resumed or given a follow-up.
+- Security: text a model wrote is redacted before it leaves the machine: the issues filed for findings outside a diff, the batch plan's reason, and every string of a webhook body before it is signed. Every GitHub App token issued stays redacted, the one before a renewal included. Only an issue by a trusted author, with the finding key as its last line, keeps a finding from being filed again.
 - A loop that ends because the remaining themes wait for an unmerged PR sends `needs-human` with the PRs instead of `complete ... backlog empty`; its `batch-summary` carries `ok: false` and `ceka_na_pr`.
 
 ## 0.32.1

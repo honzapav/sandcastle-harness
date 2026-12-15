@@ -17,6 +17,13 @@ export interface BatchBranchChoice {
 }
 
 /** Head branches of open PRs into mainBranch, via gh; empty when gh fails (offline, no auth). */
+/**
+ * Head branches of the PRs whose head is in this repo. A PR from a fork can
+ * carry any branch name, a batch branch's included, so a branch name tells
+ * whose a PR is only after the forks are out.
+ */
+export const OWN_HEADS_JQ = ".[] | select(.isCrossRepository | not) | .headRefName";
+
 export function openPullRequestHeads(config: HarnessConfig, cwd: string = process.cwd()): string[] {
   const result = spawnSync(
     "gh",
@@ -30,9 +37,9 @@ export function openPullRequestHeads(config: HarnessConfig, cwd: string = proces
       "--limit",
       "100",
       "--json",
-      "headRefName",
+      "headRefName,isCrossRepository",
       "--jq",
-      ".[].headRefName",
+      OWN_HEADS_JQ,
     ],
     {
       encoding: "utf8",
@@ -317,7 +324,12 @@ export interface OpenPullRequest {
   headOid: string;
 }
 
-/** Open PRs into any base, from `gh pr list`; undefined when gh fails or prints no JSON array. */
+/**
+ * Open PRs from branches of this repo into any base, from `gh pr list`;
+ * undefined when gh fails or prints no JSON array. A PR from a fork is left
+ * out before anything is compared by branch name: its head can be named like
+ * a batch branch, and it is never the loop's.
+ */
 export function listOpenPullRequests(
   ghOutput: (args: string[]) => string,
 ): OpenPullRequest[] | undefined {
@@ -332,7 +344,7 @@ export function listOpenPullRequests(
         "--limit",
         "100",
         "--json",
-        "number,headRefName,headRefOid",
+        "number,headRefName,headRefOid,isCrossRepository",
       ]),
     );
   } catch {
@@ -342,7 +354,9 @@ export function listOpenPullRequests(
   return parsed
     .filter(
       (pr): pr is { number: number; headRefName: string; headRefOid: string } =>
-        typeof pr?.number === "number" && typeof pr?.headRefName === "string",
+        typeof pr?.number === "number" &&
+        typeof pr?.headRefName === "string" &&
+        pr.isCrossRepository === false,
     )
     .map((pr) => ({
       number: pr.number,

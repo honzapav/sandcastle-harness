@@ -168,6 +168,16 @@ function secretFree(text: string): string {
   return redact(text, [process.env.GH_TOKEN]);
 }
 
+/** `body` with every string value made secretFree. */
+function secretFreeStrings(body: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(body).map(([key, value]) => [
+      key,
+      typeof value === "string" ? secretFree(value) : value,
+    ]),
+  );
+}
+
 /**
  * The loop writes to a pipe into `tee` (loopCommand in cli.mts), and the
  * signal that stops the loop (Ctrl-C in the pane, the SIGHUP of `stop`)
@@ -743,25 +753,29 @@ export async function runSupervisor(
     );
     openAtStart = Number.isInteger(count) ? count : undefined;
   }
+  // Every text of an event leaves the machine: secrets out of all of them,
+  // here, before the body is signed.
   const postEvent = (event: LoopEvent, message: string, run: string): Promise<void> =>
     webhook.post(
-      loopEventBody(
-        {
-          event,
-          message,
-          run,
-          ...(event === "batch-summary" ? { ok: batchOk, reason: batchReason } : {}),
-        },
-        eventContext,
-        {
-          prUrl: batchPr?.url,
-          progress: progress(),
-          costUsd: batchCostUsd === undefined ? undefined : Math.round(batchCostUsd * 1e4) / 1e4,
-          plan: planText,
-          planReason,
-          waitingPrs: batchWaitingPrs,
-        },
-        new Date(now()),
+      secretFreeStrings(
+        loopEventBody(
+          {
+            event,
+            message,
+            run,
+            ...(event === "batch-summary" ? { ok: batchOk, reason: batchReason } : {}),
+          },
+          eventContext,
+          {
+            prUrl: batchPr?.url,
+            progress: progress(),
+            costUsd: batchCostUsd === undefined ? undefined : Math.round(batchCostUsd * 1e4) / 1e4,
+            plan: planText,
+            planReason,
+            waitingPrs: batchWaitingPrs,
+          },
+          new Date(now()),
+        ),
       ),
     );
   const notifyContext = { project: config.project, branch };
@@ -1369,12 +1383,15 @@ export async function runSupervisor(
   // like markBlocked: a gh failure is logged and the review goes on.
   const filedFindings = new Set<string>();
   function fileFindingsOutsideDiff(result: AgentRunResult, reviewed: number[]): void {
-    const findings = outsideFindingsIn(result.stdout);
+    // The text is the model's and goes to GitHub: secrets out first, before
+    // anything is cut to length (a cut secret would no longer match).
+    const findings = outsideFindingsIn(secretFree(result.stdout));
     if (findings.length === 0) return;
     const out = fileOutsideFindings(ghBatch, findings, {
       label: config.labels.needsTriage,
       reviewed,
       alreadyFiled: filedFindings,
+      trusted: trusted.logins,
     });
     if (out.filed.length > 0)
       log(
@@ -2064,7 +2081,9 @@ export async function runSupervisor(
       log(
         `${formatIterationLine({ iteration: 1, iterations: 1, phase: "plan", durationMs: planMs, usage, costUsd })} model=${plan.model}`,
       );
-      const value = planProposalIn(result.stdout);
+      // The reason is the model's text and leaves with the webhook: secrets
+      // out before it is cut to length.
+      const value = planProposalIn(secretFree(result.stdout));
       if (!value) log("Batch plan: the model named no order; ordering by the rules alone.");
       return value;
     } catch (e) {

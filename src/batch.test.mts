@@ -7,6 +7,7 @@ import {
   isThemeBranch,
   listOpenPullRequests,
   type OpenPullRequest,
+  OWN_HEADS_JQ,
   planThemes,
   readBacklog,
   resolveBatchBranch,
@@ -159,10 +160,16 @@ test("open PRs come from gh as JSON; a gh failure is no list", () => {
   let asked: string[] = [];
   const list = listOpenPullRequests((args) => {
     asked = args;
-    return JSON.stringify([{ number: 7, headRefName: "x", headRefOid: "abc" }]);
+    return JSON.stringify([
+      { number: 7, headRefName: "x", headRefOid: "abc", isCrossRepository: false },
+      // From a fork, named like a batch branch: never the loop's, so not in the list.
+      { number: 8, headRefName: "backlog/issue-3", headRefOid: "f", isCrossRepository: true },
+      // gh did not say where the head lives: not taken for the repo's own.
+      { number: 9, headRefName: "backlog/issue-4", headRefOid: "g" },
+    ]);
   });
   assert.deepEqual(list, [pr(7, "x", "abc")]);
-  assert.ok(asked.includes("number,headRefName,headRefOid"));
+  assert.ok(asked.includes("number,headRefName,headRefOid,isCrossRepository"));
   assert.ok(!asked.includes("--base"), "side-branch PRs may target any base");
   assert.equal(
     listOpenPullRequests(() => {
@@ -381,4 +388,31 @@ test("the note names the branch, the issues and the tracking issue", () => {
     themeNote({ branch: "backlog/issue-9", issues: [9], resumed: false }),
     /tracking issue/,
   );
+});
+
+test("a fork's PR named like a theme branch neither resumes the theme nor takes a follow-up nor gets reviewed", () => {
+  const forkPrs = JSON.stringify([
+    { number: 40, headRefName: "backlog/issue-3", headRefOid: "f1", isCrossRepository: true },
+  ]);
+  const open = listOpenPullRequests(() => forkPrs) ?? [];
+  const themes = planThemes(
+    config,
+    { ready: [{ number: 3 }, { number: 6, followsPr: 40 }], tracking: [] },
+    open,
+  );
+  assert.deepEqual(
+    themes.map((t) => [t.branch, t.resumed]),
+    [
+      ["backlog/issue-3", false],
+      ["backlog/issue-6", false],
+    ],
+  );
+  assert.deepEqual(
+    reviewTargets([], open, "backlog/issue-3", () => true),
+    [],
+  );
+});
+
+test("the resumed batch branch is looked up among the repo's own PRs", () => {
+  assert.equal(OWN_HEADS_JQ, ".[] | select(.isCrossRepository | not) | .headRefName");
 });

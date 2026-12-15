@@ -8,7 +8,8 @@ import type { OutsideFinding } from "./prompt.mts";
 
 type GhOutput = (args: string[]) => string;
 
-const KEY_RE = /Finding key: `(od-[0-9a-f]{12})`/g;
+// The key is the last line of a body the harness wrote (findingIssueBody).
+const KEY_RE = /(?:^|\n)Finding key: `(od-[0-9a-f]{12})`\s*$/;
 /** Open and closed: a finding a human closed as not worth fixing is not filed again. */
 const KNOWN_ISSUE_LIMIT = 500;
 
@@ -21,8 +22,18 @@ export function findingKey(finding: Pick<OutsideFinding, "file" | "title">): str
   return `od-${createHash("sha256").update(text).digest("hex").slice(0, 12)}`;
 }
 
-/** Keys of the findings already filed under `label`; undefined when gh cannot list them. */
-export function filedFindingKeys(gh: GhOutput, label: string): Set<string> | undefined {
+/**
+ * Keys of the findings already filed under `label`; undefined when gh cannot
+ * list them. Only an issue by one of `trusted` (the loop's own login among
+ * them) counts: anyone may file an issue, and a key in a stranger's body
+ * would keep a finding from ever being filed.
+ */
+export function filedFindingKeys(
+  gh: GhOutput,
+  label: string,
+  trusted: string[],
+): Set<string> | undefined {
+  const known = new Set(trusted.map((login) => login.toLowerCase()));
   try {
     const issues: unknown = JSON.parse(
       gh([
@@ -35,14 +46,19 @@ export function filedFindingKeys(gh: GhOutput, label: string): Set<string> | und
         "--limit",
         String(KNOWN_ISSUE_LIMIT),
         "--json",
-        "number,body",
+        "number,body,author",
       ]),
     );
     if (!Array.isArray(issues)) return undefined;
     return new Set(
-      issues.flatMap((issue: { body?: unknown }) =>
-        [...String(issue?.body ?? "").matchAll(KEY_RE)].map((match) => match[1]),
-      ),
+      issues
+        .filter((issue: { author?: { login?: unknown } }) =>
+          known.has(String(issue?.author?.login ?? "").toLowerCase()),
+        )
+        .flatMap((issue: { body?: unknown }) => {
+          const key = KEY_RE.exec(String(issue?.body ?? ""))?.[1];
+          return key ? [key] : [];
+        }),
     );
   } catch {
     return undefined;
@@ -80,11 +96,11 @@ export interface FiledFindings {
 export function fileOutsideFindings(
   gh: GhOutput,
   findings: OutsideFinding[],
-  options: { label: string; reviewed: number[]; alreadyFiled: Set<string> },
+  options: { label: string; reviewed: number[]; alreadyFiled: Set<string>; trusted: string[] },
 ): FiledFindings {
   const out: FiledFindings = { filed: [], known: 0 };
   if (findings.length === 0) return out;
-  const existing = filedFindingKeys(gh, options.label);
+  const existing = filedFindingKeys(gh, options.label, options.trusted);
   if (!existing) {
     out.failed = `could not list the ${options.label} issues`;
     return out;

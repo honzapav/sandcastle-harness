@@ -284,7 +284,7 @@ export function assemblePrompt(
 /** Shell words for the PRs under review; without a list, the open PR of the checked-out batch branch. */
 function reviewPrWords(prs: number[]): string {
   if (prs.length > 0) return prs.join(" ");
-  return `$(gh pr list --head "$(git rev-parse --abbrev-ref HEAD)" --state open --json number --jq '.[].number')`;
+  return `$(gh pr list --head "$(git rev-parse --abbrev-ref HEAD)" --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .number')`;
 }
 
 /**

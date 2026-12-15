@@ -456,7 +456,7 @@ test("the review reads every PR it was given, or the batch branch's PR without a
   );
   assert.match(
     assembleReviewPrompt(withReview, root, TRUSTED),
-    /!`for pr in \$\(gh pr list --head "\$\(git rev-parse --abbrev-ref HEAD\)" --state open --json number --jq '\.\[\]\.number'\); do gh pr view/,
+    /!`for pr in \$\(gh pr list --head "\$\(git rev-parse --abbrev-ref HEAD\)" --state open --json number,isCrossRepository --jq '\.\[\] \| select\(\.isCrossRepository \| not\) \| \.number'\); do gh pr view/,
   );
 });
 

@@ -18,6 +18,7 @@ import {
   TOKEN_CHECK_EVERY_MS,
   writeGhConfig,
 } from "./githubapp.mts";
+import { redact } from "./secrets.mts";
 
 // GitHub hands out PKCS#1 keys ("BEGIN RSA PRIVATE KEY").
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -388,4 +389,17 @@ test("revoke deletes the current token at GitHub and reports a refusal", async (
 test("revokeInstallationToken survives a network failure", async () => {
   const failing = (() => Promise.reject(new Error("offline"))) as unknown as typeof fetch;
   assert.equal(await revokeInstallationToken("ghs_one", { fetch: failing }), false);
+});
+
+test("every installation token issued stays redacted, the one before a renewal included", async () => {
+  const first = "ghs_firstInstallationToken";
+  const second = "ghs_secondInstallationToken";
+  const h = appHarness([issued(first, NOW + HOUR), issued(second, NOW + 2 * HOUR)]);
+  await startApp(h);
+  h.clock.now = NOW + 45 * 60_000;
+  h.tick();
+  await settle();
+  assert.equal(h.env.GH_TOKEN, second);
+  // The first token is valid until it expires and may still be in the agent's output.
+  assert.equal(redact(`old ${first}, new ${second}`), "old [redacted], new [redacted]");
 });
