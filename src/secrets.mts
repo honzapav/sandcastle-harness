@@ -122,20 +122,41 @@ export function rememberSecret(value: string | undefined): void {
   if (value && value.length >= MIN_REDACTED_LENGTH) remembered.add(value);
 }
 
+function percentDecoded(text: string): string | undefined {
+  try {
+    const decoded = decodeURIComponent(text);
+    return decoded === text ? undefined : decoded;
+  } catch {
+    return undefined;
+  }
+}
+
+// Between the scheme and its credential: a space, or how an OTLP header
+// value writes one (`Basic%20abc`, `Basic+abc`).
+const SCHEME_RE = /^(?:Basic|Bearer)(?:\s|%20|\+)+(\S+)$/i;
+
 /**
  * Marks a header line as secret (`Authorization=Basic abc`, several joined by
  * commas, or `Authorization: Bearer abc`): the whole line, each header's
  * value and the credential after its scheme, so a quote of only a part of the
- * line is redacted too.
+ * line is redacted too. OTLP header values are percent-encoded
+ * (`Authorization=Basic%20abc%3D%3D`), so each of these is remembered as
+ * written and decoded.
  */
 export function rememberHeader(header: string | undefined): void {
   if (!header) return;
-  rememberSecret(header);
+  const both = (text: string | undefined): void => {
+    if (!text) return;
+    rememberSecret(text);
+    rememberSecret(percentDecoded(text));
+  };
+  both(header);
   for (const part of header.split(",")) {
     const value = /^[^=:]*[=:]\s*(.+)$/.exec(part.trim())?.[1]?.trim();
     if (!value) continue;
-    rememberSecret(value);
-    rememberSecret(/^(?:Basic|Bearer)\s+(\S+)$/i.exec(value)?.[1]);
+    both(value);
+    both(SCHEME_RE.exec(value)?.[1]);
+    both(SCHEME_RE.exec(percentDecoded(value) ?? "")?.[1]);
   }
 }
 

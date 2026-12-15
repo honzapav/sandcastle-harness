@@ -115,3 +115,21 @@ test("the notify command's secrets are redacted once the loop holds them", () =>
   takeNotifySecrets(withNotify, { SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC: "sandcastle-4f2a9c1e77aa" });
   assert.equal(redact("curl ntfy.sh/sandcastle-4f2a9c1e77aa"), "curl ntfy.sh/[redacted]");
 });
+
+test("a percent-encoded header is redacted as written and decoded, down to the credential", () => {
+  const credential = "cGVyY2VudC11c2VyOnBlcmNlbnQtcGFzcw==";
+  const encoded = "cGVyY2VudC11c2VyOnBlcmNlbnQtcGFzcw%3D%3D";
+  rememberHeader(`Authorization=Basic%20${encoded}`);
+  assert.equal(redact(`env Authorization=Basic%20${encoded}`), "env [redacted]");
+  // The decoded header, the decoded credential alone and the encoded one alone.
+  assert.equal(redact(`sent Authorization=Basic ${credential}`), "sent [redacted]");
+  assert.equal(redact(`curl -u ${credential}`), "curl -u [redacted]");
+  assert.equal(redact(`raw ${encoded}`), "raw [redacted]");
+  assert.equal(redact(`-H 'Authorization: Basic ${credential}'`), "-H 'Authorization: [redacted]'");
+  const plus = "cGx1cy11c2VyOnBsdXMtcGFzcw";
+  rememberHeader(`Authorization=Bearer+${plus}`);
+  assert.equal(redact(`token ${plus}`), "token [redacted]");
+  // A value that is no valid percent-encoding is kept as written.
+  rememberHeader("X-Key=100%-secret-value");
+  assert.equal(redact("key 100%-secret-value"), "key [redacted]");
+});
