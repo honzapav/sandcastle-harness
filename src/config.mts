@@ -4,6 +4,8 @@ import { isLogin } from "./authors.mts";
 import { EGRESS_PORT, type EgressConfig, isEgressHost } from "./egress.mts";
 import type { GithubAppConfig } from "./githubapp.mts";
 import type { HarnessUpdates } from "./install.mts";
+import type { NotifyEvent } from "./notify.mts";
+import { ALL_NOTIFY_EVENTS, isNotifyEvent } from "./notifygate.mts";
 import type { ModelPrice } from "./pricing.mts";
 import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
 import { DEFAULT_MAIN_BRANCH } from "./settings.mts";
@@ -207,6 +209,12 @@ export interface HarnessConfig {
    */
   notify?: string;
   /**
+   * The events the `notify` command gets, replacing the default selection
+   * (the loop's start, one message at its end, and what needs a human and
+   * reaches no webhook). Unset: the default.
+   */
+  notifyEvents?: NotifyEvent[];
+  /**
    * Second event target next to `notify`: every lifecycle event and a
    * heartbeat every 10 minutes, POSTed as JSON to `url` and signed with
    * HMAC-SHA256 (`X-Sandcastle-Signature`). The secret comes from the
@@ -332,6 +340,7 @@ export const KNOWN_KEYS = {
     "githubApp",
     "telemetry",
     "notify",
+    "notifyEvents",
     "webhook",
     "egress",
   ],
@@ -609,6 +618,17 @@ function plan(value: unknown): HarnessConfig["plan"] {
     );
   rejectUnknownKeys(value, KNOWN_KEYS.plan, "plan");
   return { model: nonEmptyString(value.model, "plan.model") };
+}
+
+function notifyEvents(value: unknown): NotifyEvent[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new ConfigError("notifyEvents must be an array of event names");
+  const unknown = value.filter((name) => !isNotifyEvent(name));
+  if (unknown.length > 0)
+    throw new ConfigError(
+      `notifyEvents: unknown event ${unknown.map((name) => JSON.stringify(name)).join(", ")}; the events are ${ALL_NOTIFY_EVENTS.join(", ")}`,
+    );
+  return [...new Set(value as NotifyEvent[])];
 }
 
 function webhook(value: unknown): WebhookConfig | undefined {
@@ -943,6 +963,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     githubApp: app,
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
+    notifyEvents: notifyEvents(raw.notifyEvents),
     webhook: webhook(raw.webhook),
     egress: egress(raw.egress),
   };

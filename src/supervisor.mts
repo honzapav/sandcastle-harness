@@ -78,6 +78,7 @@ import { installedHarnessVersion } from "./install.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { createNotifier } from "./notify.mts";
+import { createNotifyGate } from "./notifygate.mts";
 import {
   formatPlan,
   openChoice,
@@ -152,7 +153,6 @@ import {
   repoFromRemoteUrl,
   startHeartbeat,
   takeWebhookSecret,
-  withWebhook,
 } from "./webhook.mts";
 
 // Supervisor: run() in a limit-survival loop. The loop never runs on extra
@@ -468,10 +468,35 @@ export interface SupervisorDeps {
   startGithubAuth?: typeof startGithubAuth;
 }
 
+/** Set by the loop once its notifier exists; reports nothing for the loop's own exit. */
+interface CrashReport {
+  report?: (error: unknown) => Promise<void>;
+}
+
+/**
+ * The loop as the launcher runs it. An error that leaves the supervisor
+ * outside its own end is in no webhook event and no summary, so the notify
+ * command hears of it before the process fails.
+ */
+export async function runSupervisorReportingCrash(
+  baseConfig: HarnessConfig,
+  repoRoot: string = process.cwd(),
+  deps: SupervisorDeps = {},
+): Promise<never> {
+  const crash: CrashReport = {};
+  try {
+    return await runSupervisor(baseConfig, repoRoot, deps, crash);
+  } catch (e) {
+    await crash.report?.(e);
+    throw e;
+  }
+}
+
 export async function runSupervisor(
   baseConfig: HarnessConfig,
   repoRoot: string = process.cwd(),
   deps: SupervisorDeps = {},
+  crash: CrashReport = {},
 ): Promise<never> {
   const baseRunAgent = deps.runAgent ?? run;
   const baseExit: (code: number) => never = deps.exit ?? process.exit;
@@ -761,7 +786,7 @@ export async function runSupervisor(
   }
   // Every text of an event leaves the machine: secrets out of all of them,
   // here, before the body is signed.
-  const postEvent = (event: LoopEvent, message: string, run: string): Promise<void> =>
+  const postEvent = (event: LoopEvent, message: string, run: string): Promise<boolean> =>
     webhook.post(
       secretFreeStrings(
         loopEventBody(
@@ -785,9 +810,9 @@ export async function runSupervisor(
       ),
     );
   const notifyContext = { project: config.project, branch };
-  const notifier = withWebhook(
+  const notifier = createNotifyGate(
     createNotifier(config.notify, notifyContext, { warn: log, env: takeNotifySecrets(config) }),
-    webhookOn ? postEvent : async () => {},
+    { events: config.notifyEvents, post: webhookOn ? postEvent : undefined },
   );
   notifierReady = true;
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
@@ -796,6 +821,20 @@ export async function runSupervisor(
   // maxRuns caps the runs of one theme; a new theme gets its own.
   let lastRun = config.maxRuns;
   let lastRunId = `0/${lastRun}`;
+  crash.report = async (error) => {
+    if (exiting) return;
+    const reason = error instanceof Error ? error.message : String(error);
+    const message = `The supervisor crashed: ${secretFree(reason).slice(0, 300)}`;
+    log(message);
+    await notifier.crashed(message, lastRunId);
+  };
+  if (config.webhook && !webhookOn) {
+    await notifier.webhookOff(
+      "The webhook is configured but its secret is empty; the loop runs, but the service that mirrors it does not see it.",
+      lastRunId,
+    );
+    await haltIfEnding();
+  }
   const deadlineReached = async (afterMs = 0): Promise<boolean> => {
     if (now() + afterMs < deadline) return false;
     const message =
@@ -1781,6 +1820,9 @@ export async function runSupervisor(
 
   async function endLoop(outcome: string, runId: string, ok: boolean): Promise<void> {
     if (summaryReady) await sendBatchSummary(outcome, runId, ok);
+    // Themes left waiting for a merge: the phone's end message is a stop that
+    // needs a human, not a finished backlog.
+    if (notifierReady) await notifier.end(outcome, runId, ok && batchWaitingPrs === undefined);
     if (config.hostPostStop.length === 0) return;
     const notifyEnd = (event: "host-post-stop-failed", message: string): Promise<void> =>
       notifierReady ? notifier.send(event, message, runId) : Promise.resolve();
@@ -2131,7 +2173,7 @@ export async function runSupervisor(
   // The webhook hears from a running loop at least every 10 minutes, limit
   // waits and backoffs included; the notify command never does.
   if (webhookOn)
-    stopHeartbeat = startHeartbeat(() => void postEvent("heartbeat", "", lastRunId), {
+    stopHeartbeat = startHeartbeat(() => void notifier.heartbeat(lastRunId), {
       every: deps.every,
     });
 

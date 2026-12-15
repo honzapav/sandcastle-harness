@@ -79,6 +79,10 @@ test("check warns about an ntfy topic in plain text, not about one from the Keyc
   );
   assert.equal(
     kept,
-    "Notify: on with NTFY_TOPIC from the Keychain (keychain.notifySecrets, values never printed).",
+    "Notify: on with NTFY_TOPIC from the Keychain (keychain.notifySecrets, values never printed), default events (the loop's start, its end, and what needs a human and reaches no webhook).",
+  );
+  assert.equal(
+    notifyLine(normalizeConfig({ ...base, notify: "true", notifyEvents: ["complete", "stopped"] })),
+    "Notify: on, events complete, stopped (notifyEvents).",
   );
 });
