@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { HarnessConfig } from "./config.mts";
 import type { Notifier, NotifyEvent } from "./notify.mts";
+import { rememberSecret } from "./secrets.mts";
 import { type SecretPlatform, secretPlatform, secretReadShell } from "./secretstore.mts";
 
 // Loop events as signed JSON POSTs, the second target next to the notify
@@ -202,6 +203,7 @@ export function startHeartbeat(beat: () => void, options: HeartbeatOptions = {})
 export function takeWebhookSecret(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const secret = env[WEBHOOK_SECRET_ENV];
   delete env[WEBHOOK_SECRET_ENV];
+  rememberSecret(secret);
   return secret || undefined;
 }
 

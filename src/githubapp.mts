@@ -250,7 +250,11 @@ function takeKey(env: NodeJS.ProcessEnv, app: GithubAppConfig): string {
     throw new Error(
       `${GITHUB_APP_KEY_ENV} is not set; the launcher reads the private key of App ${app.slug} from ${app.privateKeyKeychainService} inside the tmux command`,
     );
-  return normalizePrivateKey(raw);
+  const key = normalizePrivateKey(raw);
+  // No agent gets the key, but an error text of the signing may quote it.
+  rememberSecret(raw);
+  rememberSecret(key);
+  return key;
 }
 
 /**

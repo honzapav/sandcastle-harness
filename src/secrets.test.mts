@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
 import {
   redact,
+  rememberHeader,
   rememberSecret,
   secretEnvForAgent,
   secretExportLines,
@@ -86,4 +87,31 @@ test("redact replaces remembered and extra secrets, and leaves short values alon
     redact(`docker run -e A=${claude} -e B=${github} short`, [github, undefined]),
     "docker run -e A=[redacted] -e B=[redacted] short",
   );
+});
+
+test("a header is redacted whole and in parts: its value and the credential after the scheme", () => {
+  rememberHeader("Authorization=Basic dXNlcjpwYXNzd29yZA==,X-Scope-OrgID=tenant-4711");
+  assert.equal(
+    redact("env: Authorization=Basic dXNlcjpwYXNzd29yZA==,X-Scope-OrgID=tenant-4711"),
+    "env: [redacted]",
+  );
+  // A partial quote: only the value, only the credential, the second header's value.
+  assert.equal(
+    redact("curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"),
+    "curl -H 'Authorization: [redacted]'",
+  );
+  assert.equal(redact("token dXNlcjpwYXNzd29yZA== leaked"), "token [redacted] leaked");
+  assert.equal(redact("org tenant-4711"), "org [redacted]");
+  rememberHeader("Authorization: Bearer glc_eyJvIjoiMTIzNDU2");
+  assert.equal(redact("got glc_eyJvIjoiMTIzNDU2"), "got [redacted]");
+  rememberHeader(undefined);
+});
+
+test("the notify command's secrets are redacted once the loop holds them", () => {
+  const withNotify = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g", notifySecrets: { NTFY_TOPIC: "ntfy.topic" } },
+  });
+  takeNotifySecrets(withNotify, { SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC: "sandcastle-4f2a9c1e77aa" });
+  assert.equal(redact("curl ntfy.sh/sandcastle-4f2a9c1e77aa"), "curl ntfy.sh/[redacted]");
 });

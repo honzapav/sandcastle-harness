@@ -4875,3 +4875,37 @@ test("the webhook body carries no secret: the model's plan reason and every othe
   assert.ok(posted.length > 1);
   for (const p of posted) assert.doesNotMatch(p.raw, /ghs_/, String(p.body.typ));
 });
+
+test("an OTLP header the agent quotes in a finding does not reach the issue, whole or in part", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"));
+  const created: string[][] = [];
+  const ghOutput = (args: string[]): string => {
+    const verb = args.slice(0, 2).join(" ");
+    if (verb === "issue list" && args.includes("needs-triage")) return "[]";
+    if (verb === "issue create") {
+      created.push(args);
+      return "https://github.com/o/r/issues/70";
+    }
+    return baseDeps.ghOutput(args);
+  };
+  const credential = "b3RscC11c2VyOm90bHAtcGFzcw==";
+  const stdout = [
+    '<outside-diff pr="9" file="src/otel.ts" title="exporter logs its headers">',
+    `The log shows Authorization=Basic ${credential} and, decoded for curl, "Authorization: Basic ${credential}".`,
+    "</outside-diff>",
+    REVIEW_DONE_SIGNAL,
+  ].join("\n");
+  const before = process.env.SANDCASTLE_OTLP_HEADER;
+  process.env.SANDCASTLE_OTLP_HEADER = `Authorization=Basic ${credential}`;
+  try {
+    await reviewedRun(config, root, () => ({ ...reviewDone(), stdout }), ghOutput);
+  } finally {
+    if (before === undefined) delete process.env.SANDCASTLE_OTLP_HEADER;
+    else process.env.SANDCASTLE_OTLP_HEADER = before;
+  }
+  assert.equal(created.length, 1);
+  const sent = created[0].join("\n");
+  assert.ok(!sent.includes(credential), sent);
+  assert.match(sent, /The log shows \[redacted\] and/);
+});

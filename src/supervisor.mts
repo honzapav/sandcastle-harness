@@ -116,7 +116,13 @@ import {
   writeReviewPrompt,
 } from "./prompt.mts";
 import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
-import { redact, rememberSecret, secretEnvForAgent, takeNotifySecrets } from "./secrets.mts";
+import {
+  redact,
+  rememberHeader,
+  rememberSecret,
+  secretEnvForAgent,
+  takeNotifySecrets,
+} from "./secrets.mts";
 import { provisionSettingsCommand, writeSettings } from "./settings.mts";
 import { sequentialSetup } from "./setup.mts";
 import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
@@ -854,6 +860,9 @@ export async function runSupervisor(
   // says so. The header comes from the Keychain through the launcher, never
   // from config, and a missing one turns telemetry off instead of the loop.
   const otlpHeader = process.env[HEADER_ENV];
+  // The agent gets the header in its environment and may print it, whole or
+  // only the credential in it.
+  rememberHeader(otlpHeader);
   const profile = process.env[PROFILE_ENV] ?? "default";
   const fromEnv = accountsFromEnv(process.env, profile);
   for (const name of fromEnv.skipped)
