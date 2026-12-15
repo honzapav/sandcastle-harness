@@ -22,17 +22,23 @@ export function findingKey(finding: Pick<OutsideFinding, "file" | "title">): str
   return `od-${createHash("sha256").update(text).digest("hex").slice(0, 12)}`;
 }
 
+interface ListedIssue {
+  body?: unknown;
+  author?: { login?: unknown };
+}
+
+/** The login of an issue's author, lower case; "" when gh named none. */
+function authorOf(issue: ListedIssue | null): string {
+  return String(issue?.author?.login ?? "").toLowerCase();
+}
+
 /**
  * Keys of the findings already filed under `label`; undefined when gh cannot
  * list them. Only an issue by one of `trusted` (the loop's own login among
  * them) counts: anyone may file an issue, and a key in a stranger's body
  * would keep a finding from ever being filed.
  */
-export function filedFindingKeys(
-  gh: GhOutput,
-  label: string,
-  trusted: string[],
-): Set<string> | undefined {
+function filedFindingKeys(gh: GhOutput, label: string, trusted: string[]): Set<string> | undefined {
   const known = new Set(trusted.map((login) => login.toLowerCase()));
   try {
     const issues: unknown = JSON.parse(
@@ -52,13 +58,8 @@ export function filedFindingKeys(
     if (!Array.isArray(issues)) return undefined;
     return new Set(
       issues
-        .filter((issue: { author?: { login?: unknown } }) =>
-          known.has(String(issue?.author?.login ?? "").toLowerCase()),
-        )
-        .flatMap((issue: { body?: unknown }) => {
-          const key = KEY_RE.exec(String(issue?.body ?? ""))?.[1];
-          return key ? [key] : [];
-        }),
+        .filter((issue: ListedIssue | null) => known.has(authorOf(issue)))
+        .flatMap((issue: ListedIssue) => KEY_RE.exec(String(issue.body ?? ""))?.[1] ?? []),
     );
   } catch {
     return undefined;

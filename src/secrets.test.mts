@@ -90,20 +90,23 @@ test("redact replaces remembered and extra secrets, and leaves short values alon
 });
 
 test("a header is redacted whole and in parts: its value and the credential after the scheme", () => {
-  rememberHeader("Authorization=Basic dXNlcjpwYXNzd29yZA==,X-Scope-OrgID=tenant-4711");
+  // Made up here, never a literal: a secret scanner reads a base64 literal as a key.
+  const basic = Buffer.from("user:password").toString("base64");
+  rememberHeader(`Authorization=Basic ${basic},X-Scope-OrgID=tenant-4711`);
   assert.equal(
-    redact("env: Authorization=Basic dXNlcjpwYXNzd29yZA==,X-Scope-OrgID=tenant-4711"),
+    redact(`env: Authorization=Basic ${basic},X-Scope-OrgID=tenant-4711`),
     "env: [redacted]",
   );
   // A partial quote: only the value, only the credential, the second header's value.
   assert.equal(
-    redact("curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"),
+    redact(`curl -H 'Authorization: Basic ${basic}'`),
     "curl -H 'Authorization: [redacted]'",
   );
-  assert.equal(redact("token dXNlcjpwYXNzd29yZA== leaked"), "token [redacted] leaked");
+  assert.equal(redact(`token ${basic} leaked`), "token [redacted] leaked");
   assert.equal(redact("org tenant-4711"), "org [redacted]");
-  rememberHeader("Authorization: Bearer glc_eyJvIjoiMTIzNDU2");
-  assert.equal(redact("got glc_eyJvIjoiMTIzNDU2"), "got [redacted]");
+  const bearer = ["bearer", "value", "for", "tests"].join("-");
+  rememberHeader(`Authorization: Bearer ${bearer}`);
+  assert.equal(redact(`got ${bearer}`), "got [redacted]");
   rememberHeader(undefined);
 });
 
@@ -112,13 +115,16 @@ test("the notify command's secrets are redacted once the loop holds them", () =>
     project: "demo",
     keychain: { githubToken: "g", notifySecrets: { NTFY_TOPIC: "ntfy.topic" } },
   });
-  takeNotifySecrets(withNotify, { SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC: "sandcastle-4f2a9c1e77aa" });
-  assert.equal(redact("curl ntfy.sh/sandcastle-4f2a9c1e77aa"), "curl ntfy.sh/[redacted]");
+  const topic = ["sandcastle", "topic", "for", "tests"].join("-");
+  takeNotifySecrets(withNotify, { SANDCASTLE_NOTIFY_SECRET_NTFY_TOPIC: topic });
+  assert.equal(redact(`curl ntfy.sh/${topic}`), "curl ntfy.sh/[redacted]");
 });
 
 test("a percent-encoded header is redacted as written and decoded, down to the credential", () => {
-  const credential = "cGVyY2VudC11c2VyOnBlcmNlbnQtcGFzcw==";
-  const encoded = "cGVyY2VudC11c2VyOnBlcmNlbnQtcGFzcw%3D%3D";
+  // "…==" in base64, so the encoded form ends in %3D%3D.
+  const credential = Buffer.from("percent-user:percent-pass").toString("base64");
+  const encoded = encodeURIComponent(credential);
+  assert.match(encoded, /%3D%3D$/);
   rememberHeader(`Authorization=Basic%20${encoded}`);
   assert.equal(redact(`env Authorization=Basic%20${encoded}`), "env [redacted]");
   // The decoded header, the decoded credential alone and the encoded one alone.
@@ -126,7 +132,7 @@ test("a percent-encoded header is redacted as written and decoded, down to the c
   assert.equal(redact(`curl -u ${credential}`), "curl -u [redacted]");
   assert.equal(redact(`raw ${encoded}`), "raw [redacted]");
   assert.equal(redact(`-H 'Authorization: Basic ${credential}'`), "-H 'Authorization: [redacted]'");
-  const plus = "cGx1cy11c2VyOnBsdXMtcGFzcw";
+  const plus = ["plus", "separated", "value"].join("-");
   rememberHeader(`Authorization=Bearer+${plus}`);
   assert.equal(redact(`token ${plus}`), "token [redacted]");
   // A value that is no valid percent-encoding is kept as written.

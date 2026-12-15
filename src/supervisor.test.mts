@@ -1628,35 +1628,9 @@ test("the review covers the loop's own PRs only: nobody else's PR is read, fixed
       ...baseDeps,
       gh: (args) => void ghCalls.push(args),
       ghOutput: (args) => {
-        if (args[0] !== "pr") return baseDeps.ghOutput(args);
-        if (args[1] === "view" && args.includes("labels,commits")) return views[args[2]];
-        if (args[1] !== "list") return baseDeps.ghOutput(args);
-        listed += 1;
-        const open = [
-          { number: 3, headRefName: "feature/human", headRefOid: "h1", isCrossRepository: false },
-          {
-            number: 4,
-            headRefName: "feature/human-pushed",
-            headRefOid: listed === 1 ? "p1" : "p2",
-            isCrossRepository: false,
-          },
-        ];
-        if (listed > 1) {
-          open.push({ number: 9, headRefName: branch, headRefOid: "b1", isCrossRepository: false });
-          open.push({
-            number: 12,
-            headRefName: "agent/side-462",
-            headRefOid: "s1",
-            isCrossRepository: false,
-          });
-          open.push({
-            number: 13,
-            headRefName: "aiq/task-77",
-            headRefOid: "q1",
-            isCrossRepository: false,
-          });
-        }
-        return JSON.stringify(open);
+        const call = args.join(" ");
+        if (call.startsWith("pr view") && args.includes("labels,commits")) return views[args[2]];
+        return call.startsWith("pr list") ? openPrs() : baseDeps.ghOutput(args);
       },
       runAgent: async (options) => {
         const phase = phaseOf(options);
@@ -1675,6 +1649,34 @@ test("the review covers the loop's own PRs only: nobody else's PR is read, fixed
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
+  function openPrs(): string {
+    listed += 1;
+    const open = [
+      { number: 3, headRefName: "feature/human", headRefOid: "h1", isCrossRepository: false },
+      {
+        number: 4,
+        headRefName: "feature/human-pushed",
+        headRefOid: listed === 1 ? "p1" : "p2",
+        isCrossRepository: false,
+      },
+    ];
+    if (listed > 1) {
+      open.push({ number: 9, headRefName: branch, headRefOid: "b1", isCrossRepository: false });
+      open.push({
+        number: 12,
+        headRefName: "agent/side-462",
+        headRefOid: "s1",
+        isCrossRepository: false,
+      });
+      open.push({
+        number: 13,
+        headRefName: "aiq/task-77",
+        headRefOid: "q1",
+        isCrossRepository: false,
+      });
+    }
+    return JSON.stringify(open);
+  }
   assert.match(reviewPrompt, /for pr in 9 12; do gh pr view/);
   assert.ok(
     eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("PRs #9 #12")),
@@ -4855,25 +4857,25 @@ test("a finding outside the PR's diff becomes one needs-triage issue: no fix rou
   const config = reviewConfig(root, "issue", join(root, "events.txt"));
   const created: string[][] = [];
   const filedBodies: string[] = [];
-  const ghOutput = (args: string[]): string => {
-    const verb = args.slice(0, 2).join(" ");
-    if (verb === "pr list")
-      return batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]);
-    if (verb === "issue list" && args.includes("needs-triage"))
-      return JSON.stringify(
-        filedBodies.map((body, at) => ({
-          number: 70 + at,
-          body,
-          author: { login: "sandcastle-bot" },
-        })),
-      );
-    if (verb === "issue create") {
+  const filed = () =>
+    JSON.stringify(
+      filedBodies.map((body, at) => ({
+        number: 70 + at,
+        body,
+        author: { login: "sandcastle-bot" },
+      })),
+    );
+  const answers: Record<string, (args: string[]) => string> = {
+    "pr list": () => batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]),
+    "issue list": (args) => (args.includes("needs-triage") ? filed() : baseDeps.ghOutput(args)),
+    "issue create": (args) => {
       created.push(args);
       filedBodies.push(args[args.indexOf("--body") + 1]);
       return "https://github.com/o/r/issues/70";
-    }
-    return baseDeps.ghOutput(args);
+    },
   };
+  const ghOutput = (args: string[]): string =>
+    (answers[args.slice(0, 2).join(" ")] ?? baseDeps.ghOutput)(args);
   const phases: string[] = [];
   const ghCalls: string[][] = [];
   await assert.rejects(
@@ -5034,7 +5036,7 @@ test("an OTLP header the agent quotes in a finding does not reach the issue, who
     }
     return baseDeps.ghOutput(args);
   };
-  const credential = "b3RscC11c2VyOm90bHAtcGFzcw==";
+  const credential = Buffer.from("otlp-user:otlp-pass").toString("base64");
   const stdout = [
     '<outside-diff pr="9" file="src/otel.ts" title="exporter logs its headers">',
     `The log shows Authorization=Basic ${credential} and, decoded for curl, "Authorization: Basic ${credential}".`,

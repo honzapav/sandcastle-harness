@@ -21,6 +21,7 @@ import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo, scrubAgentRepo } from ".
 import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
+  fixRoundTargets,
   isLoopPr,
   isThemeBranch,
   listOpenPullRequests,
@@ -172,6 +173,11 @@ function log(message: string): void {
 /** Text safe to log, notify or record: no secret the loop holds, the current GitHub token included. */
 function secretFree(text: string): string {
   return redact(text, [process.env.GH_TOKEN]);
+}
+
+/** `1 fix round`, `2 fix rounds`. */
+function roundsText(rounds: number): string {
+  return `${rounds} fix round${rounds === 1 ? "" : "s"}`;
 }
 
 /** `body` with every string value made secretFree. */
@@ -1728,7 +1734,6 @@ export async function runSupervisor(
       return targets;
     }
 
-    const roundsText = (rounds: number) => `${rounds} fix round${rounds === 1 ? "" : "s"}`;
     for (let round = 0; ; round++) {
       const result = await reviewRound(round);
       // A review that asks for nothing confirms the fix rounds before it; a
@@ -1744,14 +1749,11 @@ export async function runSupervisor(
         );
       // The first round takes blocking and major findings; a later one runs
       // only for a PR with a blocking finding or a red check left.
-      const blocking = blockingTargetsIn(result.stdout);
-      const next = round === 0 ? targets : targets.filter((pr) => blocking.includes(pr));
-      const rest = targets.filter((pr) => !next.includes(pr));
-      if (rest.length > 0)
-        await handOver(
-          rest,
-          `Major review findings left after ${roundsText(round)}, none of them blocking`,
-        );
+      const { next, rest } = fixRoundTargets(round, targets, blockingTargetsIn(result.stdout));
+      await handOver(
+        rest,
+        `Major review findings left after ${roundsText(round)}, none of them blocking`,
+      );
       if (next.length === 0) return;
       const pending = `fix round ${round + 1}/${review.maxFixRounds} not confirmed by a review`;
       for (const pr of next) openFixRounds.set(pr, pending);

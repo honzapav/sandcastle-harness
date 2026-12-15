@@ -14,26 +14,29 @@ const finding = (extra: Partial<OutsideFinding> = {}): OutsideFinding => ({
 /** A gh fake: `existing` are the bodies of the issues the label already has. */
 type Existing = string | { body: string; author: { login: string } };
 function fakeGh(existing: Existing[], calls: string[][], fail?: "list" | "create") {
+  const listed = existing.map((entry, at) =>
+    typeof entry === "string"
+      ? { number: at + 1, body: entry, author: { login: "Sandcastle-Bot" } }
+      : { number: at + 1, ...entry },
+  );
+  const answers: Record<string, () => string> = {
+    "issue list": () => failingOn(fail, "list", "gh: offline") ?? JSON.stringify(listed),
+    "label create": () => {
+      throw new Error("label already exists");
+    },
+    "issue create": () =>
+      failingOn(fail, "create", "HTTP 502") ?? "https://github.com/o/r/issues/77",
+  };
   return (args: string[]): string => {
     calls.push(args);
-    const verb = args.slice(0, 2).join(" ");
-    if (verb === "issue list") {
-      if (fail === "list") throw new Error("gh: offline");
-      return JSON.stringify(
-        existing.map((entry, at) =>
-          typeof entry === "string"
-            ? { number: at + 1, body: entry, author: { login: "Sandcastle-Bot" } }
-            : { number: at + 1, ...entry },
-        ),
-      );
-    }
-    if (verb === "label create") throw new Error("label already exists");
-    if (verb === "issue create") {
-      if (fail === "create") throw new Error("HTTP 502");
-      return "https://github.com/o/r/issues/77";
-    }
-    return "";
+    return answers[args.slice(0, 2).join(" ")]?.() ?? "";
   };
+}
+
+/** Throws `message` when the fake is told to fail on `step`. */
+function failingOn(fail: string | undefined, step: string, message: string): undefined {
+  if (fail === step) throw new Error(message);
+  return undefined;
 }
 
 const options = (reviewed: number[] = [9]) => ({

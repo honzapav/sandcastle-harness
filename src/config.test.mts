@@ -454,6 +454,9 @@ test("review.maxFixRounds: 0 to 2 fix rounds per review, 1 by default", () => {
       normalizeConfig({ ...minimal, review: { model: "m", maxFixRounds } }).review?.maxFixRounds,
       maxFixRounds,
     );
+});
+
+test("review.maxFixRounds outside 0 to 2 is refused", () => {
   for (const maxFixRounds of [3, -1, 1.5, "2"]) {
     assert.throws(
       () => normalizeConfig({ ...minimal, review: { model: "m", maxFixRounds } }),

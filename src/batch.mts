@@ -324,6 +324,22 @@ export interface OpenPullRequest {
   headOid: string;
 }
 
+interface ListedPr {
+  number: number;
+  headRefName: string;
+  headRefOid?: unknown;
+}
+
+/** An entry of `gh pr list` that is a PR from a branch of this repo. */
+function isOwnOpenPr(pr: unknown): pr is ListedPr {
+  const raw = (pr ?? {}) as Record<string, unknown>;
+  return (
+    typeof raw.number === "number" &&
+    typeof raw.headRefName === "string" &&
+    raw.isCrossRepository === false
+  );
+}
+
 /**
  * Open PRs from branches of this repo into any base, from `gh pr list`;
  * undefined when gh fails or prints no JSON array. A PR from a fork is left
@@ -351,18 +367,11 @@ export function listOpenPullRequests(
     return undefined;
   }
   if (!Array.isArray(parsed)) return undefined;
-  return parsed
-    .filter(
-      (pr): pr is { number: number; headRefName: string; headRefOid: string } =>
-        typeof pr?.number === "number" &&
-        typeof pr?.headRefName === "string" &&
-        pr.isCrossRepository === false,
-    )
-    .map((pr) => ({
-      number: pr.number,
-      head: pr.headRefName,
-      headOid: String(pr.headRefOid ?? ""),
-    }));
+  return parsed.filter(isOwnOpenPr).map((pr) => ({
+    number: pr.number,
+    head: pr.headRefName,
+    headOid: String(pr.headRefOid ?? ""),
+  }));
 }
 
 /**
@@ -384,6 +393,23 @@ export function reviewTargets(
     .filter((pr) => pr.head === batchBranch || (touched(pr) && madeByLoop(pr)))
     .map((pr) => pr.number)
     .sort((a, b) => a - b);
+}
+
+/**
+ * The PRs of a review's fix request that get fix round `round + 1`, and the
+ * rest. The first round takes every PR named; a later one only a PR with a
+ * blocking finding or a red check left.
+ */
+export function fixRoundTargets(
+  round: number,
+  targets: number[],
+  blocking: number[],
+): { next: number[]; rest: number[] } {
+  if (round === 0) return { next: targets, rest: [] };
+  return {
+    next: targets.filter((pr) => blocking.includes(pr)),
+    rest: targets.filter((pr) => !blocking.includes(pr)),
+  };
 }
 
 /**

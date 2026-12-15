@@ -46,6 +46,17 @@ interface Ranked {
   unblocks: number;
 }
 
+/** The other themes `theme` waits for: those that hold a predecessor of one of its issues. */
+function themesBefore(
+  theme: Theme,
+  themeOf: ReadonlyMap<number, Theme>,
+  predecessors: ReadonlyMap<number, number[]>,
+): Set<Theme> {
+  const waitsFor = theme.issues.flatMap((issue) => predecessors.get(issue) ?? []);
+  const others = waitsFor.map((issue) => themeOf.get(issue)).filter((other) => other !== theme);
+  return new Set(others.filter((other): other is Theme => other !== undefined));
+}
+
 /** Ready issues outside `theme` that wait, directly or through others, for one of its issues. */
 function unblockedBy(
   theme: Theme,
@@ -81,12 +92,7 @@ function rank(
       dependents.set(predecessor, [...(dependents.get(predecessor) ?? []), issue]);
   const position = new Map((proposal?.order ?? []).map((issue, at) => [issue, at]));
   const ranked = themes.map((theme): Ranked => {
-    const after = new Set<Theme>();
-    for (const issue of theme.issues)
-      for (const predecessor of predecessors.get(issue) ?? []) {
-        const other = themeOf.get(predecessor);
-        if (other && other !== theme) after.add(other);
-      }
+    const after = themesBefore(theme, themeOf, predecessors);
     const ownPriority = theme.issues.some((issue) => priority.has(issue));
     return {
       theme,
