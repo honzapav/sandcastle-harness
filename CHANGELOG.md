@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.33.1
 
 - Security: a PR from a fork no longer counts as the loop's in the batch summary by its branch name, and its closing keywords no longer hold a theme back as an open PR for the issue.
 
