@@ -146,6 +146,8 @@ test("a close whose issue or repo the guard cannot pin down arms it without aski
     ["u2", "gh issue close 14 -Ra/b"],
     ["u3", "gh issue close 14 --repo=a/b"],
     ["u4", "GH_REPO=a/b gh issue close 14"],
+    ["u4h", "GH_HOST=example.com gh issue close 14"],
+    ["u4e", "env GITHUB_TOKEN=x gh issue close 14"],
     ["u5", "gh issue close"],
     ["u6", "gh issue close 14 15"],
   ] as const) {

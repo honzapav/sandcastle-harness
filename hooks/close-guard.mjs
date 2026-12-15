@@ -439,12 +439,16 @@ function closeTarget(args) {
  * succeeds and reports OPEN counts as not closed: an unclear target, a failed
  * lookup or any other answer arms the guard.
  */
-function anyClosed(closes) {
+function anyClosed(closes, cwd) {
   for (const { target, repo, unclear } of closes) {
     if (unclear) return true;
     const args = ["issue", "view", target, "--json", "state", "--jq", ".state"];
     if (repo !== undefined) args.push("--repo", repo);
-    const result = spawnSync("gh", args, { encoding: "utf8", timeout: 20_000 });
+    const result = spawnSync("gh", args, {
+      encoding: "utf8",
+      timeout: 20_000,
+      ...(cwd ? { cwd } : {}),
+    });
     if (result.status !== 0 || result.error) return true;
     if (result.stdout.trim() !== "OPEN") return true;
   }
@@ -551,9 +555,13 @@ if (tool === "Bash") {
 if (event === "PostToolUse") {
   // The close has run: it arms the guard for the rest of the session, once
   // GitHub confirms it. A close without an issue number closed nothing.
-  // A repo chosen through GH_REPO is one the guard cannot see: it arms.
-  const viaEnv = /\bGH_REPO=/.test(command);
-  if (!closed && found.close && (viaEnv || anyClosed(found.closes))) {
+  // A repo or host chosen through the environment (GH_REPO, GH_HOST, GITHUB_*,
+  // an `env` wrapper) is one the lookup cannot see: the guard arms. The lookup
+  // runs where the session stands after the command; a `cd` into another
+  // clone is left to the supervisor, which asks GitHub for the issue itself.
+  const viaEnv = /\b(?:GH|GITHUB)_[A-Z_]*=|(?:^|[\s;&|(])env\s/.test(command);
+  const cwd = typeof payload.cwd === "string" && existsSync(payload.cwd) ? payload.cwd : undefined;
+  if (!closed && found.close && (viaEnv || anyClosed(found.closes, cwd))) {
     try {
       writeFileSync(marker, new Date().toISOString());
     } catch {
