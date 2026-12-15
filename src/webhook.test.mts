@@ -4,7 +4,6 @@ import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
-import type { Notifier } from "./notify.mts";
 import {
   createWebhook,
   loopEventBody,
@@ -17,7 +16,6 @@ import {
   webhookExportLines,
   webhookLine,
   webhookSignature,
-  withWebhook,
 } from "./webhook.mts";
 
 const minimal = { project: "portuni", keychain: { githubToken: "sandcastle.portuni.github-pat" } };
@@ -95,7 +93,12 @@ test("posts the JSON body signed over the exact bytes it sends", async () => {
   const server = await receiver();
   try {
     const webhook = createWebhook({ url: server.url, secret: "s3cret" });
-    await webhook.post({ typ: "run-started", repo: "honzapav/portuni", zprava: "Běží ✓" });
+    const delivered = await webhook.post({
+      typ: "run-started",
+      repo: "honzapav/portuni",
+      zprava: "Běží ✓",
+    });
+    assert.equal(delivered, true);
     assert.equal(server.received.length, 1);
     const [{ body, headers }] = server.received;
     assert.deepEqual(JSON.parse(body), {
@@ -145,7 +148,7 @@ test("a failing webhook resolves and is logged, the next post still goes out", a
     { url: "http://127.0.0.1:1/hooks/loop", secret: "s" },
     { warn: (m) => warnings.push(m) },
   );
-  await unreachable.post({ typ: "run-started" });
+  assert.equal(await unreachable.post({ typ: "run-started" }), false);
   assert.equal(warnings.length, 1);
 });
 
@@ -170,7 +173,7 @@ test("a hanging webhook is cut at the timeout and does not delay the caller", as
 test("without a target post is a no-op", async () => {
   const warnings: string[] = [];
   const webhook = createWebhook(undefined, { warn: (m) => warnings.push(m) });
-  await webhook.post({ typ: "run-started" });
+  assert.equal(await webhook.post({ typ: "run-started" }), false);
   assert.deepEqual(warnings, []);
 });
 
@@ -295,22 +298,6 @@ test("the default heartbeat timer does not keep the process alive and stops", as
   assert.ok(seen > 0);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(beats, seen);
-});
-
-test("withWebhook sends each event to the notify command and the webhook", async () => {
-  const notified: string[] = [];
-  const posted: string[] = [];
-  const notifier: Notifier = {
-    send: async (event, message, run) => {
-      notified.push(`${event} ${message} ${run}`);
-    },
-  };
-  const both = withWebhook(notifier, async (event, message, run) => {
-    posted.push(`${event} ${message} ${run}`);
-  });
-  await both.send("run-started", "Run 1/2 starting", "1/2");
-  assert.deepEqual(notified, ["run-started Run 1/2 starting 1/2"]);
-  assert.deepEqual(posted, ["run-started Run 1/2 starting 1/2"]);
 });
 
 test("the webhook secret is taken out of the environment the agent inherits", () => {

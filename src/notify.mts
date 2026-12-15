@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { HarnessConfig } from "./config.mts";
+import { notifyEventsPhrase } from "./notifygate.mts";
 
 // Loop lifecycle notifications: the supervisor hands each event to the
 // user-supplied `notify` shell command from config.json. The transport (ntfy,
@@ -22,6 +23,8 @@ export type NotifyEvent =
   | "complete"
   | "run-failed"
   | "limit-wait"
+  | "webhook-failed"
+  | "supervisor-crashed"
   | "account-switch"
   | "stopped"
   | "batch-summary"
@@ -110,5 +113,5 @@ export function notifyLine(config: HarnessConfig): string {
   const warning = topic
     ? ` Warning: the command names an ntfy topic in plain text (${topic[0]}); anyone who reads the config can read and post to it. Put a new topic in the Keychain, name it under keychain.notifySecrets (e.g. "NTFY_TOPIC": "sandcastle.ntfy.topic") and use ntfy.sh/$NTFY_TOPIC in the command.`
     : "";
-  return `Notify: on${secrets}.${warning}`;
+  return `Notify: on${secrets}, ${notifyEventsPhrase(config.notifyEvents)}.${warning}`;
 }

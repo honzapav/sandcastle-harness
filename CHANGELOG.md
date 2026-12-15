@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The `notify` command gets only what a human needs on the phone: `run-started` once per loop, one message at the loop's end (`complete` or `stopped`, the reason followed by the batch summary), `limit-wait`, `host-post-stop-failed`, and two new events, `webhook-failed` (a webhook post failed; once per outage) and `supervisor-crashed` (an error ended the supervisor outside its own end). `needs-human` and `run-failed` go to the command only when the webhook did not deliver them (the post failed, or no `webhook` is set). Before, the command got every event. `issue-done`, `issue-blocked`, `run-finished`, `review-*`, `fix-*`, `account-switch`, the `run-started` of later runs and the `complete` and `batch-summary` between themes no longer reach it; the webhook gets every event as before. A notify command that switches on `batch-summary` gets the summary inside the end message instead.
+- Config: `notifyEvents` (a list of event names) replaces that selection; the command then gets exactly the listed events as the loop emits them, and the list of all of them restores the earlier behaviour (README -> Notifications). `check` prints the selection.
+
 ## 0.32.1
 
 - An issue counts as closed only when it is closed. The supervisor read `gh issue close` in the agent's stream and took the issue for closed, though the stream never shows whether the command worked: after a failed gh or a refusal of the close guard the still open issue got the `closed-by-agent` label and a place in the run's closed list, and the agent's second attempt ended the iteration as "new work after the close". The supervisor now asks GitHub for the issue's state; an issue that is still open is not counted, not labelled, and the iteration goes on.

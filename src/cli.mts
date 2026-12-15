@@ -54,6 +54,7 @@ import {
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
 import { createNotifier, type NotifyEvent } from "./notify.mts";
+import { notifyCommandFor } from "./notifygate.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import {
   keepAwakePrefix,
@@ -450,14 +451,15 @@ async function runHostPreStart(config: HarnessConfig): Promise<void> {
 // ssh) a secret stays unset and the notify command fails on its own; the
 // notifier says so once.
 function notifyFromStop(config: HarnessConfig, event: NotifyEvent, message: string): Promise<void> {
-  if (!config.notify) return Promise.resolve();
+  const command = notifyCommandFor(config, event);
+  if (!command) return Promise.resolve();
   const env: Record<string, string> = {};
   for (const [name, service] of Object.entries(config.keychain.notifySecrets)) {
     const value = keychainValue(service);
     if (value !== undefined) env[name] = value;
   }
   return createNotifier(
-    config.notify,
+    command,
     { project: config.project, branch: describeBatchBranch(config).branch },
     { env, warn: (line) => console.error(line) },
   ).send(event, message, "stop");
@@ -684,8 +686,8 @@ const COMMANDS: Record<string, Command> = {
   check: (config, profile) => check(config, profile),
   // Internal: the tmux command runs this in the session.
   run: async (config) => {
-    const { runSupervisor } = await import("./supervisor.mts");
-    await runSupervisor(config);
+    const { runSupervisorReportingCrash } = await import("./supervisor.mts");
+    await runSupervisorReportingCrash(config);
   },
 };
 

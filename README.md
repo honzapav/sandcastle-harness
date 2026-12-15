@@ -186,7 +186,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
 | `hostPreStart` | `[]` | Host commands the launcher runs before tmux starts (scratch DB and the like). Output is captured to a file (any size); on a non-zero exit `start` prints the last 30 lines and stops, so do not redirect the commands to `/dev/null` or end them with `\|\| true`. They run with the same throwaway Docker config as the image build (no credential helper) |
 | `hostPreStartTimeoutSeconds` | `600` | Each `hostPreStart` command is killed after this long together with everything it started, and `start` stops with the last 30 lines of its output |
-| `hostPostStop` | `[]` | Host commands run once when the loop ends, whatever ended it (`complete`, any `stopped`, `stop`, Ctrl-C), so a stack `hostPreStart` brought up does not stay up for weeks: `["supabase stop"]`, `["docker compose -f .sandcastle/scratch-db.yml down"]`. Same environment and output capture as `hostPreStart`. A failure never changes the outcome of the batch: the last 30 lines go to `loop.log` (or the `stop` terminal) and `notify` gets `host-post-stop-failed` |
+| `hostPostStop` | `[]` | Host commands run once when the loop ends, whatever ended it (`complete`, any `stopped`, `stop`, Ctrl-C), so a stack `hostPreStart` brought up does not stay up for weeks: `["supabase stop"]`, `["docker compose -f .sandcastle/scratch-db.yml down"]`. Same environment and output capture as `hostPreStart`. A failure never changes the outcome of the batch: the last 30 lines go to `loop.log` (or the `stop` terminal) and `notify` gets `host-post-stop-failed` (unless `notifyEvents` leaves it out) |
 | `hostPostStopTimeoutSeconds` | `600` | Each `hostPostStop` command is killed after this long together with everything it started |
 | `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
@@ -200,7 +200,8 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `harnessUpdates` | `"latest"` | `"latest"`: `start` and `check` install the newest harness release when it is newer than the running one, without changing the repo's files. `"pin"`: the loop runs exactly the version pinned in `.sandcastle/package.json` (to hold a repo still or roll back) |
 | `review` | `{ "model": "fable", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the account the loop is on: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
-| `notify` | unset | Shell command run on loop lifecycle events — see Notifications |
+| `notify` | unset | Shell command run on the loop events a human needs: the loop's start, its end, and what needs attention and reaches no webhook — see Notifications |
+| `notifyEvents` | unset | List of event names the `notify` command gets instead of the default selection — see Notifications |
 | `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
 | `egress` | `{ "enabled": true, "allow": [], "hostPorts": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `hostPorts` opens single TCP ports of the Docker host as `egress-proxy:<port>` (a scratch database), `enabled: false` turns the fence off — see Network egress |
 
@@ -541,7 +542,7 @@ the batch summary lists it until a review confirms it. The merge pass (the AI qu
 ready PRs) reviews it again and runs its own fix rounds before it goes to a
 human. The harness adds no label: `labels.needsHuman` stops the merge pass,
 and only a human adds it. `fix-started`, `fix-finished`, `fix-failed` and
-`needs-human` notify each step; usage lines say `phase=fix`.
+`needs-human` are the events of each step; usage lines say `phase=fix`.
 `"fixRounds": 0` restores the single review: each blocking finding becomes
 an issue labelled `labels.ready`, starting with `Regression of #<PR>` or
 `Scope cut of #<PR>`, for the next loop start.
@@ -597,28 +598,51 @@ session is logged in one line and the loop runs without export.
 
 ### Notifications
 
-With `notify` set, the supervisor runs the command on the host at every
-lifecycle event: `run-started`, `issue-done` (one per finished iteration, with
-its usage line), `issue-blocked` (an issue two iterations left open, now
-labelled), `run-finished`, `review-started`, `review-finished`,
-`review-failed`, `fix-started`, `fix-finished`, `fix-failed`, `needs-human`
-(a PR whose review findings outlived the fix rounds, now left to the merge
-pass; the event keeps its name so notify commands and the webhook receiver
-that switch on it keep working),
-`complete`, `run-failed`, `account-switch` (the loop moved to the next
-Claude account, with the reason), `limit-wait` (every account is out), `stopped` (any
-terminal stop that needs a human, and `sandcastle-loop stop` or Ctrl-C),
-`batch-summary` (once per theme end and last at the loop end, after `complete`
-or `stopped`, and after a `--review-only` start), and `host-post-stop-failed`
-(a `hostPostStop` command failed or timed out after the last summary; the
-batch's outcome stands). `complete` is sent per theme too, and
+With `notify` set, the supervisor runs the command on the host for the
+events a human needs on the phone. Without `notifyEvents` these are:
+
+| Event | When |
+|---|---|
+| `run-started` | Once, when the loop's first run starts |
+| `complete` or `stopped` | Once, at the loop's end: `complete` when the backlog is done, `stopped` for any stop (a terminal stop that needs a human, `sandcastle-loop stop`, Ctrl-C). The message is the reason followed by the batch summary |
+| `limit-wait` | Every Claude account is out and the loop waits |
+| `host-post-stop-failed` | A `hostPostStop` command failed or timed out after the end message; the batch's outcome stands |
+| `webhook-failed` | A webhook post failed, or the loop started without the webhook's secret, so the service that mirrors the loop does not see it. Once per outage: the next one comes only after a post got through |
+| `supervisor-crashed` | An error ended the supervisor outside its own end; no summary and no `hostPostStop` ran |
+| `needs-human`, `run-failed` | Only when the webhook did not deliver the event (the post failed, or there is no `webhook`). A delivered one is the receiver's to show |
+
+Everything else stays in `loop.log` and goes to the webhook: `issue-done`
+(one per finished iteration, with its usage line), `issue-blocked` (an issue
+two iterations left open, now labelled), `run-finished`, `review-started`,
+`review-finished`, `review-failed`, `fix-started`, `fix-finished`,
+`fix-failed`, `account-switch` (the loop moved to the next Claude account,
+with the reason), `batch-summary`, the `run-started` of every later run, and
+the `complete` and `batch-summary` of a theme that is not the loop's last.
+`needs-human` is a PR whose review findings outlived the fix rounds, now left
+to the merge pass; the event keeps its name so notify commands and the
+webhook receiver that switch on it keep working.
+
+`notifyEvents` replaces that selection with a list of event names, and the
+command then gets exactly the listed events as the loop emits them:
+`run-started` for every run, `complete` for every theme, `stopped` and
+`batch-summary` (once per theme end and last at the loop end, and after a
+`--review-only` start) as messages of their own, `needs-human` and
+`run-failed` whatever the webhook did. Every name above is accepted; an
+unknown one fails the config, and `[]` sends nothing. The list that restores
+every event of the loop:
+
+```json
+"notifyEvents": ["run-started", "issue-done", "issue-blocked", "run-finished", "review-started", "review-finished", "review-failed", "fix-started", "fix-finished", "fix-failed", "needs-human", "complete", "run-failed", "account-switch", "limit-wait", "stopped", "batch-summary", "host-post-stop-failed"]
+```
+
 `SANDCASTLE_BRANCH` of every event is the branch of the theme it belongs to. The
 command gets `SANDCASTLE_EVENT`, `SANDCASTLE_MESSAGE` (the log line),
 `SANDCASTLE_PROJECT`, `SANDCASTLE_BRANCH`, and `SANDCASTLE_RUN` (`N/M`) in
 its environment. The transport is the command's business; a failing or
 hanging notify is killed after 10 s and never delays or fails the loop.
+`check` prints which events the command gets.
 
-The `batch-summary` message spans several lines, so the phone shows the whole
+The batch summary spans several lines, so the end message shows the whole
 state of the batch in one notification:
 
 ```
@@ -765,7 +789,10 @@ With `webhook` set, the batch PR opens as a draft at start (see Batch PR),
 and the supervisor also POSTs every lifecycle event as JSON
 to `webhook.url`, plus a `heartbeat` every 10 minutes while the loop runs
 (limit waits and backoffs included; the timer stops when the loop ends). The
-heartbeat goes to the webhook only, never to the `notify` command. The
+heartbeat goes to the webhook only, never to the `notify` command. A post
+that fails is a line in `loop.log` and, once per outage, a `webhook-failed`
+for the `notify` command; `needs-human` and `run-failed` then go to the
+command as well (see Notifications). The
 secret lives in the Keychain under `webhook.secretKeychainService`; the
 launcher reads it inside the tmux command like the tokens, an empty one
 fails the start, and the agent never gets it. `check` prints the target.

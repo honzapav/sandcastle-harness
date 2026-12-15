@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { Backlog } from "./batch.mts";
 import { normalizeConfig } from "./config.mts";
+import { ALL_NOTIFY_EVENTS } from "./notifygate.mts";
 import {
   COMPLETE_SIGNAL,
   FIX_DONE_SIGNAL,
@@ -22,6 +23,7 @@ import {
   agentLogPath,
   installStopSignals,
   runSupervisor,
+  runSupervisorReportingCrash,
   type SupervisorDeps,
   surviveClosedOutput,
 } from "./supervisor.mts";
@@ -29,6 +31,12 @@ import {
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
 // to a file, so the test asserts the exact event sequence and env.
+
+// Most tests here assert the loop's whole event sequence, so their notify
+// command gets every loop event (notifyEvents) instead of the default selection.
+const EVERY_LOOP_EVENT = ALL_NOTIFY_EVENTS.filter(
+  (event) => event !== "webhook-failed" && event !== "supervisor-crashed",
+);
 
 class ExitError extends Error {
   code: number;
@@ -56,6 +64,7 @@ function makeConfig(root: string, maxRuns: number) {
     keychain: { githubToken: "test.github" },
     maxRuns,
     notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_PROJECT" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   return { config, events };
 }
@@ -247,6 +256,7 @@ test("maxHours stops the loop instead of starting a run past the deadline", asyn
     maxRuns: 5,
     maxHours: 2,
     notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   let clock = 0;
   const runAgent = async (): Promise<AgentRunResult> => {
@@ -279,6 +289,7 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
     maxRuns: 5,
     maxHours: 1,
     notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   const sleeps: number[] = [];
   let clock = 0;
@@ -325,6 +336,7 @@ function themeConfig(root: string, maxRuns = 3) {
     keychain: { githubToken: "test.github" },
     maxRuns,
     notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_BRANCH" >> ${out}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   return { config, out };
 }
@@ -723,6 +735,86 @@ test("without notify in config the supervisor behaves as before", async () => {
   );
 });
 
+// The default selection (no notifyEvents): what a phone gets from one batch.
+function defaultNotifyConfig(root: string, extra: Record<string, unknown> = {}) {
+  const messages = join(root, "messages.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 3,
+    notify: `printf '%s %s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_MESSAGE" | head -1 >> ${messages}`,
+    ...extra,
+  });
+  return { config, messages };
+}
+
+test("one batch sends the notify command exactly its start and its end", async () => {
+  const root = makeRepoRoot();
+  const { config, messages } = defaultNotifyConfig(root);
+  const full = join(root, "full.txt");
+  config.notify = `${config.notify}; printf '%s\\n' "$SANDCASTLE_MESSAGE" >> ${full}`;
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      // Two runs: the second run's start is no second notification.
+      runAgent: async () => (++calls === 1 ? incompleteResult() : okResult()),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const lines = eventLines(messages);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^run-started 1\/3\|Run 1\/3 starting/);
+  assert.match(lines[1], /^complete 2\/3\|Agent reported COMPLETE/);
+  // The end message carries the batch summary.
+  assert.match(
+    readFileSync(full, "utf8"),
+    /\n\nBatch test\/supervisor-batch: complete, backlog empty\./,
+  );
+});
+
+test("a stopped batch ends with one stopped message, and failed runs stay off the phone only with a webhook", async () => {
+  const root = makeRepoRoot();
+  const { config, messages } = defaultNotifyConfig(root, { maxRuns: 1 });
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        throw new Error("boom");
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 1,
+  );
+  // No webhook, so nothing else files the failed run where a human sees it.
+  assert.deepEqual(
+    eventLines(messages).map((line) => line.split("|")[0]),
+    ["run-started 1/1", "run-failed 1/1", "stopped 1/1"],
+  );
+});
+
+test("a crash of the supervisor reaches the notify command and still fails the process", async () => {
+  const root = makeRepoRoot();
+  const { config, messages } = defaultNotifyConfig(root);
+  await assert.rejects(
+    runSupervisorReportingCrash(config, root, {
+      ...baseDeps,
+      runAgent: async () => {
+        throw new Error("boom");
+      },
+      // The backoff after a failed run is outside every handler of the loop.
+      sleep: async () => {
+        throw new Error("timer broke");
+      },
+    }),
+    /timer broke/,
+  );
+  assert.deepEqual(eventLines(messages).slice(1), [
+    "run-failed 1/3|Run failed: boom",
+    "supervisor-crashed 1/3|The supervisor crashed: timer broke",
+  ]);
+});
+
 test("host mode runs the agent without a container, with a private Claude config dir and no gh auth setup-git", async () => {
   const root = makeRepoRoot();
   const config = normalizeConfig({
@@ -839,6 +931,7 @@ test("logs one usage line per iteration and totals the run", async () => {
     model: "claude-sonnet-5",
     maxRuns: 1,
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   const session = join(root, "session.jsonl");
   writeFileSync(
@@ -1014,6 +1107,7 @@ test("a run ends when maxIterations issues are done, and the next run starts", a
     maxIterations: 2,
     maxRuns: 2,
     notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   let calls = 0;
   await assert.rejects(
@@ -1214,6 +1308,7 @@ test("an issue two consecutive iterations leave open is labelled and announced",
     maxIterations: 3,
     maxRuns: 1,
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   const ghCalls: string[][] = [];
   await assert.rejects(
@@ -1365,6 +1460,7 @@ test("run-finished names the issues the run closed, from the stream or from the 
     keychain: { githubToken: "test.github" },
     maxRuns: 1,
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${messages}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   let calls = 0;
   await assert.rejects(
@@ -1456,6 +1552,7 @@ const reviewConfig = (
       ...(fixRounds === undefined ? {} : { fixRounds }),
     },
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
 
 test("the review phase runs as its own session on the start token, with its own model, after the run", async () => {
@@ -2488,6 +2585,7 @@ test("hostPostStop runs once after the batch summary, whichever way the loop end
     maxRuns: 1,
     hostPostStop: [`echo "$SANDCASTLE_EVENT" >> ${mark}; echo down >> ${mark}`],
     notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   // COMPLETE ends the loop.
   await assert.rejects(
@@ -2516,6 +2614,7 @@ test("a failing hostPostStop is notified after the batch summary and changes not
     maxRuns: 1,
     hostPostStop: ["echo no such stack >&2; exit 7"],
     notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_MESSAGE" | head -1 >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   await assert.rejects(
     runSupervisor(config, root, { ...baseDeps, runAgent: async () => okResult() }),
@@ -2703,6 +2802,7 @@ for (const row of THEME_END_ROWS) {
       maxRuns: 3,
       hostPostStop: [`echo host-post-stop >> ${out}`],
       notify: `printf '%s %s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" "$SANDCASTLE_BRANCH" >> ${out}`,
+      notifyEvents: EVERY_LOOP_EVENT,
     });
     const open = new Set([3, 4]);
     const started: string[] = [];
@@ -2802,6 +2902,7 @@ function earlyEndConfig(row: EarlyEndRow, root: string, events: string) {
         keychain: { githubToken: "test.github" },
         maxRuns: 1,
         notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
+        notifyEvents: EVERY_LOOP_EVENT,
       });
 }
 
@@ -2890,6 +2991,7 @@ test("a signal during the loop's own end waits for its hostPostStop and sends no
     maxRuns: 1,
     hostPostStop: [`echo up >> ${mark}`, `sleep 2; echo down >> ${mark}`],
     notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   let onStop: ((signal: string) => Promise<void>) | undefined;
   let signalled: Promise<unknown> | undefined;
@@ -3209,6 +3311,7 @@ function webhookConfig(root: string) {
     keychain: { githubToken: "test.github" },
     maxRuns: 1,
     notify: `printf '%s\\n' "$SANDCASTLE_EVENT" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
     webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
   });
   return { config, events };
@@ -3288,6 +3391,47 @@ test("the webhook gets every event with the loop's fields, signed, and a heartbe
   // The notify command never sees a heartbeat.
   assert.ok(!eventLines(events).includes("heartbeat"));
   assert.equal(eventLines(events).length, posted.length - 2);
+});
+
+test("with the default selection a delivering webhook keeps a failed run off the phone, a failing one does not", async () => {
+  const run = async (fail?: Error, secret: string | undefined = "hook-secret") => {
+    const root = makeRepoRoot();
+    const { config, messages } = defaultNotifyConfig(root, {
+      maxRuns: 1,
+      webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+    });
+    if (secret) process.env.SANDCASTLE_WEBHOOK_SECRET = secret;
+    try {
+      await assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ghOutput: batchGh([]),
+          fetch: captureFetch([], fail),
+          every: () => () => {},
+          runAgent: async () => {
+            throw new Error("boom");
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 1,
+      );
+    } finally {
+      delete process.env.SANDCASTLE_WEBHOOK_SECRET;
+    }
+    return eventLines(messages).map((line) => line.split("|")[0]);
+  };
+  assert.deepEqual(await run(), ["run-started 1/1", "stopped 1/1"]);
+  // One webhook-failed for the whole outage, and the failed run reaches the phone.
+  // The start and the outage go out side by side, in either order.
+  const failing = await run(new Error("connect ECONNREFUSED"));
+  assert.deepEqual(failing.slice(0, 2).sort(), ["run-started 1/1", "webhook-failed 1/1"]);
+  assert.deepEqual(failing.slice(2), ["run-failed 1/1", "stopped 1/1"]);
+  // A loop that starts without the webhook's secret says so once, at the start.
+  assert.deepEqual(await run(undefined, ""), [
+    "webhook-failed 0/1",
+    "run-started 1/1",
+    "run-failed 1/1",
+    "stopped 1/1",
+  ]);
 });
 
 test("a stop reaches the webhook as stop and the batch summary as not ok", async () => {
@@ -4036,6 +4180,7 @@ test("an account at switchAccountAt gets no new call: the next one runs on anoth
     maxIterations: 3,
     switchAccountAt: 90,
     notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
   });
   const clock = Date.parse("2026-10-07T18:00:00Z");
   const tokens: string[] = [];
