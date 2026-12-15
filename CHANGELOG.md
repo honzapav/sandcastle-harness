@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.33.0
 
 - Batch plan: before every theme choice the harness orders all workable themes anew. Dependencies and the new `labels.priority` label (default `priority`) are hard conditions; then a theme with an open PR, the order a model proposes from the issue texts (`plan.model`, default `sonnet`, its own session with `phase=plan`; `"plan": false` turns it off), what unblocks the most issues, and the lowest number. A label or an issue added while a theme runs decides the next choice. The plan and its reason go to `loop.log` and to the webhook (`plan`, `plan_duvod`).
 - Review: only the loop's own PRs are under review: the theme's PR, and a side PR that carries `labels.agent` and only commits with the loop's `commitPrefix`. Before, every PR opened or pushed to during the run was reviewed, fixed and handed over, a human's included.

@@ -1,6 +1,0 @@
-# Made-up values in tests of the secret redaction, flagged in commits of PR #138
-# that stay in the branch history. The tests now build these values at run time.
-0b88fdbe57019e3037b60552ac589deaa3663935:src/supervisor.test.mts:generic-api-key:4892
-0b88fdbe57019e3037b60552ac589deaa3663935:src/secrets.test.mts:generic-api-key:115
-0b88fdbe57019e3037b60552ac589deaa3663935:src/secrets.test.mts:curl-auth-header:100
-36be29e5d088424bfff0d205c02a28016aafc24f:src/secrets.test.mts:generic-api-key:120
