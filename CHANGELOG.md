@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Batch plan: before every theme choice the harness orders all workable themes anew. Dependencies and the new `labels.priority` label (default `priority`) are hard conditions; then a theme with an open PR, the order a model proposes from the issue texts (`plan.model`, default `sonnet`, its own session with `phase=plan`; `"plan": false` turns it off), what unblocks the most issues, and the lowest number. A label or an issue added while a theme runs decides the next choice. The plan and its reason go to `loop.log` and to the webhook (`plan`, `plan_duvod`).
+- Review: only the loop's own PRs are under review: the theme's PR, and a side PR that carries `labels.agent` and only commits with the loop's `commitPrefix`. Before, every PR opened or pushed to during the run was reviewed, fixed and handed over, a human's included.
+- Review: the prompt states the review standard (a finding blocks only when the PR caused it, with evidence) and shows the repo's `docs/standard-review.md` and `REVIEW.md` from `mainBranch`. A finding in code the diff does not change is fixed by nobody; the harness files it once as an issue labelled `labels.needsTriage` (default `needs-triage`), with a link to the PR.
+- `review.fixRounds` is now `review.maxFixRounds`, default `1` (was `2`). With `2`, the second round runs only for a PR with a blocking finding or a failed check. The old key is still read.
+- A loop that ends because the remaining themes wait for an unmerged PR sends `needs-human` with the PRs instead of `complete ... backlog empty`; its `batch-summary` carries `ok: false` and `ceka_na_pr`.
+
 ## 0.32.1
 
 - An issue counts as closed only when it is closed. The supervisor read `gh issue close` in the agent's stream and took the issue for closed, though the stream never shows whether the command worked: after a failed gh or a refusal of the close guard the still open issue got the `closed-by-agent` label and a place in the run's closed list, and the agent's second attempt ended the iteration as "new work after the close". The supervisor now asks GitHub for the issue's state; an issue that is still open is not counted, not labelled, and the iteration goes on.
