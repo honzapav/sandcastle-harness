@@ -4,6 +4,7 @@ import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { normalizeConfig } from "./config.mts";
+import { redact } from "./secrets.mts";
 import {
   createWebhook,
   loopEventBody,
@@ -360,4 +361,9 @@ test("repo falls back to owner/name from the origin URL", () => {
     assert.equal(repoFromRemoteUrl(url), "honzapav/portuni", url);
   assert.equal(repoFromRemoteUrl("/local/path/repo"), "");
   assert.equal(repoFromRemoteUrl(""), "");
+});
+
+test("the webhook secret is redacted once the loop holds it", () => {
+  takeWebhookSecret({ [WEBHOOK_SECRET_ENV]: "hook-signing-secret-91" });
+  assert.equal(redact("signed with hook-signing-secret-91"), "signed with [redacted]");
 });

@@ -17,6 +17,13 @@ export interface BatchBranchChoice {
 }
 
 /** Head branches of open PRs into mainBranch, via gh; empty when gh fails (offline, no auth). */
+/**
+ * Head branches of the PRs whose head is in this repo. A PR from a fork can
+ * carry any branch name, a batch branch's included, so a branch name tells
+ * whose a PR is only after the forks are out.
+ */
+export const OWN_HEADS_JQ = ".[] | select(.isCrossRepository | not) | .headRefName";
+
 export function openPullRequestHeads(config: HarnessConfig, cwd: string = process.cwd()): string[] {
   const result = spawnSync(
     "gh",
@@ -30,9 +37,9 @@ export function openPullRequestHeads(config: HarnessConfig, cwd: string = proces
       "--limit",
       "100",
       "--json",
-      "headRefName",
+      "headRefName,isCrossRepository",
       "--jq",
-      ".[].headRefName",
+      OWN_HEADS_JQ,
     ],
     {
       encoding: "utf8",
@@ -97,11 +104,19 @@ export interface Backlog {
    * Workable issues: open, ready, neither human-only, blocked nor tracking.
    * `followsPr` is the PR a `Regression of #<PR>` or `Scope cut of #<PR>` first line names;
    * `predecessors` are the issues the body's dependency lines name (predecessors.mts).
-   * Both come from bodies by trusted authors only.
+   * Both come from bodies by trusted authors only. `priority` is the priority
+   * label (plan.mts); `stamp` changes whenever the issue does (its updatedAt),
+   * so the plan knows when a model's proposal is out of date.
    */
-  ready: { number: number; followsPr?: number; predecessors?: number[] }[];
+  ready: {
+    number: number;
+    followsPr?: number;
+    predecessors?: number[];
+    priority?: boolean;
+    stamp?: string;
+  }[];
   /** Open tracking issues by trusted authors. */
-  tracking: { number: number; body: string }[];
+  tracking: { number: number; body: string; stamp?: string }[];
 }
 
 type GhOutput = (args: string[]) => string;
@@ -133,13 +148,33 @@ export function readyIssueSearch(labels: HarnessConfig["labels"]): string {
 
 const FOLLOW_UP_RE = /^\s*(?:Regression|Scope cut) of #(\d+)/;
 
-/** A ready issue with what its body (by a trusted author, else "") says about its place. */
-function readyIssue(number: number, body: string): Backlog["ready"][number] {
+const labelNames = (issue: Record<string, unknown>): string[] =>
+  (Array.isArray(issue.labels) ? issue.labels : []).map((label: { name?: unknown }) =>
+    String(label?.name ?? ""),
+  );
+
+const stampOf = (issue: Record<string, unknown>): string | undefined =>
+  typeof issue.updatedAt === "string" ? issue.updatedAt : undefined;
+
+/**
+ * A ready issue with what its body (by a trusted author, else "") says about
+ * its place. Labels need triage rights on the repo, so the priority label
+ * counts whoever wrote the issue.
+ */
+function readyIssue(
+  raw: Record<string, unknown>,
+  body: string,
+  priorityLabel: string,
+): Backlog["ready"][number] {
+  const number = Number(raw.number);
   const issue: Backlog["ready"][number] = { number };
   const follows = FOLLOW_UP_RE.exec(body);
   if (follows) issue.followsPr = Number(follows[1]);
   const predecessors = dependencyStatements(body, number).get(number);
   if (predecessors) issue.predecessors = predecessors;
+  if (labelNames(raw).includes(priorityLabel)) issue.priority = true;
+  const stamp = stampOf(raw);
+  if (stamp !== undefined) issue.stamp = stamp;
   return issue;
 }
 
@@ -165,7 +200,7 @@ export function readBacklog(
     "--limit",
     String(READY_ISSUE_LIMIT),
     "--json",
-    "number,author,body",
+    "number,author,body,labels,updatedAt",
   ]);
   const tracking = ghJsonList(gh, [
     "issue",
@@ -177,16 +212,21 @@ export function readBacklog(
     "--limit",
     String(TRACKING_ISSUE_LIMIT),
     "--json",
-    "number,author,body",
+    "number,author,body,updatedAt",
   ]);
   if (!ready || !tracking) return undefined;
   return {
     ready: ready.map((issue) =>
-      readyIssue(Number(issue.number), byTrusted(issue) ? String(issue.body ?? "") : ""),
+      readyIssue(issue, byTrusted(issue) ? String(issue.body ?? "") : "", labels.priority),
     ),
-    tracking: tracking
-      .filter(byTrusted)
-      .map((issue) => ({ number: Number(issue.number), body: String(issue.body ?? "") })),
+    tracking: tracking.filter(byTrusted).map((issue) => {
+      const stamp = stampOf(issue);
+      return {
+        number: Number(issue.number),
+        body: String(issue.body ?? ""),
+        ...(stamp === undefined ? {} : { stamp }),
+      };
+    }),
   };
 }
 
@@ -272,11 +312,11 @@ export function themeNote(theme: Theme): string {
   return `This branch (\`${theme.branch}\`) and its PR carry one theme: ${list}.${source} Work on these issues only; every other issue belongs to another branch and PR.`;
 }
 
-// Which PRs a review phase reads. The agent sometimes opens a PR from a side
-// branch of its own; reading only the batch branch's PR left those without a
-// review. A snapshot of the open PRs at supervisor start is compared with the
-// open PRs at review time: a PR that is new, or whose head moved, was opened
-// or pushed to during the run. The batch branch's PR is always in.
+// Which PRs a review phase reads: the ones the loop made in the batch, nobody
+// else's. The batch branch's PR is always in. The agent sometimes opens a PR
+// from a side branch of its own; a snapshot of the open PRs at supervisor
+// start is compared with the open PRs at review time, and a PR that is new,
+// or whose head moved, is in when the caller can tell it is the loop's.
 
 export interface OpenPullRequest {
   number: number;
@@ -284,7 +324,28 @@ export interface OpenPullRequest {
   headOid: string;
 }
 
-/** Open PRs into any base, from `gh pr list`; undefined when gh fails or prints no JSON array. */
+interface ListedPr {
+  number: number;
+  headRefName: string;
+  headRefOid?: unknown;
+}
+
+/** An entry of `gh pr list` that is a PR from a branch of this repo. */
+function isOwnOpenPr(pr: unknown): pr is ListedPr {
+  const raw = (pr ?? {}) as Record<string, unknown>;
+  return (
+    typeof raw.number === "number" &&
+    typeof raw.headRefName === "string" &&
+    raw.isCrossRepository === false
+  );
+}
+
+/**
+ * Open PRs from branches of this repo into any base, from `gh pr list`;
+ * undefined when gh fails or prints no JSON array. A PR from a fork is left
+ * out before anything is compared by branch name: its head can be named like
+ * a batch branch, and it is never the loop's.
+ */
 export function listOpenPullRequests(
   ghOutput: (args: string[]) => string,
 ): OpenPullRequest[] | undefined {
@@ -299,41 +360,75 @@ export function listOpenPullRequests(
         "--limit",
         "100",
         "--json",
-        "number,headRefName,headRefOid",
+        "number,headRefName,headRefOid,isCrossRepository",
       ]),
     );
   } catch {
     return undefined;
   }
   if (!Array.isArray(parsed)) return undefined;
-  return parsed
-    .filter(
-      (pr): pr is { number: number; headRefName: string; headRefOid: string } =>
-        typeof pr?.number === "number" && typeof pr?.headRefName === "string",
-    )
-    .map((pr) => ({
-      number: pr.number,
-      head: pr.headRefName,
-      headOid: String(pr.headRefOid ?? ""),
-    }));
+  return parsed.filter(isOwnOpenPr).map((pr) => ({
+    number: pr.number,
+    head: pr.headRefName,
+    headOid: String(pr.headRefOid ?? ""),
+  }));
 }
 
 /**
- * PR numbers the review covers, ascending: the batch branch's PR plus every
- * open PR that was not open at `before`, or whose head commit changed since.
- * Without a snapshot (gh failed at start) only the batch branch's PR is in.
+ * PR numbers the review covers, ascending: the batch branch's PR, plus every
+ * open PR that was not open at `before`, or whose head commit changed since,
+ * and that `madeByLoop` confirms. Without a snapshot (gh failed at start) only
+ * the batch branch's PR is in.
  */
 export function reviewTargets(
   before: OpenPullRequest[] | undefined,
   now: OpenPullRequest[],
   batchBranch: string,
+  madeByLoop: (pr: OpenPullRequest) => boolean,
 ): number[] {
   const earlier = new Map((before ?? []).map((pr) => [pr.number, pr.headOid]));
+  const touched = (pr: OpenPullRequest): boolean =>
+    before !== undefined && earlier.get(pr.number) !== pr.headOid;
   return now
-    .filter(
-      (pr) =>
-        pr.head === batchBranch || (before !== undefined && earlier.get(pr.number) !== pr.headOid),
-    )
+    .filter((pr) => pr.head === batchBranch || (touched(pr) && madeByLoop(pr)))
     .map((pr) => pr.number)
     .sort((a, b) => a - b);
+}
+
+/**
+ * The PRs of a review's fix request that get fix round `round + 1`, and the
+ * rest. The first round takes every PR named; a later one only a PR with a
+ * blocking finding or a red check left.
+ */
+export function fixRoundTargets(
+  round: number,
+  targets: number[],
+  blocking: number[],
+): { next: number[]; rest: number[] } {
+  if (round === 0) return { next: targets, rest: [] };
+  return {
+    next: targets.filter((pr) => blocking.includes(pr)),
+    rest: targets.filter((pr) => !blocking.includes(pr)),
+  };
+}
+
+/**
+ * Whether a PR from a side branch is the loop's own work: it carries the
+ * agent label and every commit on it is one the loop's agent writes (the
+ * commit prefix, or a merge of the main branch). The login alone does not
+ * tell: other agents may work in the repo under the same GitHub App.
+ */
+export function isLoopPr(
+  labels: string[],
+  commitHeadlines: string[],
+  agentLabel: string,
+  commitPrefix: string,
+): boolean {
+  return (
+    labels.includes(agentLabel) &&
+    commitHeadlines.length > 0 &&
+    commitHeadlines.every(
+      (headline) => headline.startsWith(`${commitPrefix}:`) || headline.startsWith("Merge "),
+    )
+  );
 }

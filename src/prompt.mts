@@ -5,15 +5,18 @@ import { trustedJqDef } from "./authors.mts";
 import { READY_ISSUE_LIMIT, readyIssueSearch, TRACKING_ISSUE_LIMIT } from "./batch.mts";
 import {
   GENERATED_FIX_PROMPT_PATH,
+  GENERATED_PLAN_PROMPT_PATH,
   GENERATED_PROMPT_PATH,
   GENERATED_REVIEW_PROMPT_PATH,
   type HarnessConfig,
 } from "./config.mts";
+import type { PlanProposal } from "./plan.mts";
 import { DEPENDENCY_PHRASES } from "./predecessors.mts";
 
 const CORE_PATH = fileURLToPath(new URL("../prompt/core.md", import.meta.url));
 const REVIEW_PATH = fileURLToPath(new URL("../prompt/review.md", import.meta.url));
 const FIX_PATH = fileURLToPath(new URL("../prompt/fix.md", import.meta.url));
+const PLAN_PATH = fileURLToPath(new URL("../prompt/plan.md", import.meta.url));
 /**
  * How a decision left to a human is written. One file, filled into
  * `{{DECISIONS}}` of the implementation and the fix prompt, so both say it in
@@ -31,16 +34,82 @@ export const REVIEW_DONE_SIGNAL = "<promise>REVIEW_DONE</promise>";
 export const FIX_NEEDED_SIGNAL = "<promise>FIX_NEEDED</promise>";
 /** End of a fix round. */
 export const FIX_DONE_SIGNAL = "<promise>FIX_DONE</promise>";
+/** End of a batch plan proposal. */
+export const PLAN_DONE_SIGNAL = "<promise>PLAN_DONE</promise>";
+
+/** Numbers of the last `<tag>…</tag>` line in `stdout`, ascending, without repeats. */
+function numbersOfLastTag(stdout: string, tag: string): number[] {
+  const lines = [...stdout.matchAll(new RegExp(`<${tag}>([^<]*)</${tag}>`, "g"))];
+  const last = lines.at(-1)?.[1] ?? "";
+  const numbers = [...last.matchAll(/\d+/g)].map((match) => Number(match[0]));
+  return [...new Set(numbers)].sort((a, b) => a - b);
+}
 
 /**
  * PR numbers a review names for a fix round (`<fix-prs>9 12</fix-prs>` before
  * FIX_NEEDED), ascending; the last such line counts. Empty when there is none.
  */
 export function fixTargetsIn(stdout: string): number[] {
-  const lines = [...stdout.matchAll(/<fix-prs>([^<]*)<\/fix-prs>/g)];
-  const last = lines.at(-1)?.[1] ?? "";
-  const numbers = [...last.matchAll(/\d+/g)].map((match) => Number(match[0]));
-  return [...new Set(numbers)].sort((a, b) => a - b);
+  return numbersOfLastTag(stdout, "fix-prs");
+}
+
+/**
+ * PR numbers a review says carry a `blocking` finding or a failed check
+ * (`<blocking-prs>9</blocking-prs>`), ascending. Only these get a fix round
+ * after the first; empty when the review names none.
+ */
+export function blockingTargetsIn(stdout: string): number[] {
+  return numbersOfLastTag(stdout, "blocking-prs");
+}
+
+/** A review finding in code the PR does not change; the harness files it as an issue. */
+export interface OutsideFinding {
+  pr: number;
+  file: string;
+  title: string;
+  body: string;
+}
+
+const OUTSIDE_FINDING_RE =
+  /<outside-diff\s+pr="#?(\d+)"\s+file="([^"\n]*)"\s+title="([^"\n]*)"\s*>([\s\S]*?)<\/outside-diff>/g;
+const MAX_FINDING_TITLE = 120;
+const MAX_FINDING_BODY = 4000;
+
+const oneLine = (text: string): string =>
+  text
+    .replace(/\p{Cc}+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+/** The `<outside-diff …>` blocks of a review, in order; a block without a title is dropped. */
+export function outsideFindingsIn(stdout: string): OutsideFinding[] {
+  return [...stdout.matchAll(OUTSIDE_FINDING_RE)]
+    .map((match) => ({
+      pr: Number(match[1]),
+      file: oneLine(match[2]),
+      title: oneLine(match[3]).slice(0, MAX_FINDING_TITLE),
+      body: match[4].trim().slice(0, MAX_FINDING_BODY),
+    }))
+    .filter((finding) => finding.title !== "");
+}
+
+const MAX_PLAN_REASON = 500;
+
+/**
+ * The order a plan proposal names (`<plan-order>12 7</plan-order>`, issue
+ * numbers as written, without repeats) and its reason; undefined without an
+ * order.
+ */
+export function planProposalIn(stdout: string): PlanProposal | undefined {
+  const order = [...stdout.matchAll(/<plan-order>([^<]*)<\/plan-order>/g)].at(-1)?.[1];
+  if (order === undefined) return undefined;
+  const numbers = [...new Set([...order.matchAll(/\d+/g)].map((match) => Number(match[0])))];
+  if (numbers.length === 0) return undefined;
+  const reason = [...stdout.matchAll(/<plan-reason>([^<]*)<\/plan-reason>/g)].at(-1)?.[1] ?? "";
+  return {
+    order: numbers,
+    reason: oneLine(reason).slice(0, MAX_PLAN_REASON) || "no reason given",
+  };
 }
 
 /** `\`a\`, \`b\` and \`c\`` -- the prompt reads them as prose, not as a list. */
@@ -159,6 +228,8 @@ function placeholderValues(
     LABEL_AGENT: config.labels.agent,
     LABEL_CLOSED_BY_AGENT: config.labels.closedByAgent,
     LABEL_NEEDS_HUMAN: config.labels.needsHuman,
+    LABEL_PRIORITY: config.labels.priority,
+    LABEL_NEEDS_TRIAGE: config.labels.needsTriage,
     COMMIT_PREFIX: config.commitPrefix,
     MAIN_BRANCH: config.mainBranch,
     DEPENDENCY_PHRASES: DEPENDENCY_PHRASES.map((phrase) => `"${phrase}"`).join(", "),
@@ -213,7 +284,7 @@ export function assemblePrompt(
 /** Shell words for the PRs under review; without a list, the open PR of the checked-out batch branch. */
 function reviewPrWords(prs: number[]): string {
   if (prs.length > 0) return prs.join(" ");
-  return `$(gh pr list --head "$(git rev-parse --abbrev-ref HEAD)" --state open --json number --jq '.[].number')`;
+  return `$(gh pr list --head "$(git rev-parse --abbrev-ref HEAD)" --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .number')`;
 }
 
 /**
@@ -270,7 +341,7 @@ export function assembleReviewPrompt(
  * loop start.
  */
 function findingsRoute(config: HarnessConfig): { FINDINGS_ROUTE: string; REVIEW_END: string } {
-  const rounds = config.review?.fixRounds ?? 0;
+  const rounds = config.review?.maxFixRounds ?? 0;
   if (rounds === 0) {
     return {
       FINDINGS_ROUTE: [
@@ -282,14 +353,15 @@ function findingsRoute(config: HarnessConfig): { FINDINGS_ROUTE: string; REVIEW_
   }
   return {
     FINDINGS_ROUTE: [
-      `- **No issues for findings.** Blocking and major findings and failed checks go back to the implementing agent: the harness starts a fix iteration on the PR's own branch with your review as its brief, then reviews again, ${rounds} fix round${rounds === 1 ? "" : "s"} at most. After the last one a PR with findings left is marked ready for review and left to the merge pass, which reviews it again before a human merges it. Write every blocking and major finding so it can be fixed from the review alone.`,
+      `- **No issues for findings in the change.** Blocking and major findings and failed checks go back to the implementing agent: the harness starts a fix iteration on the PR's own branch with your review as its brief, then reviews again, ${rounds} fix round${rounds === 1 ? "" : "s"} at most${rounds > 1 ? "; after the first round only a PR with a `blocking` finding or a failed check gets another" : ""}. After the last one a PR with findings left is marked ready for review and left to the merge pass, which reviews it again before a human merges it. Write every blocking and major finding so it can be fixed from the review alone.`,
       "- **Minor findings stay in the review**, as comments. They do not start a fix round.",
       "- **A PR fixed since its last review** carries a comment from the fix iteration, one line per finding (`fixed in <sha>` or `not fixed: <why>`). Check every line: a finding that is still there stays in this review at its severity; an answer that shows the finding was wrong closes it.",
     ].join("\n"),
     REVIEW_END: [
-      "When every PR under review has its review posted: if any of them has a `blocking` or `major` finding or a failed check, name those PRs on one line and end with the fix signal, for example",
+      "When every PR under review has its review posted: if any of them has a `blocking` or `major` finding or a failed check, name those PRs on one line, on the next line those of them with a `blocking` finding or a failed check (the line stays, empty, when there is none), and end with the fix signal, for example",
       "",
       "<fix-prs>9 12</fix-prs>",
+      "<blocking-prs>12</blocking-prs>",
       FIX_NEEDED_SIGNAL,
       "",
       "Otherwise output:",
@@ -320,9 +392,43 @@ export function assembleFixPrompt(
     ...placeholderValues(config, projectSection(config, repoRoot), optional, trusted),
     FIX_PRS: reviewPrWords(prs),
     FIX_ROUND: String(round),
-    FIX_ROUNDS: String(config.review?.fixRounds ?? round),
+    FIX_ROUNDS: String(config.review?.maxFixRounds ?? round),
+    FIX_SCOPE:
+      round > 1
+        ? "Fix every `blocking` finding of the last review and every failed check. This round runs for those only: leave `major` and `minor` findings as they are."
+        : "Fix every `blocking` and every `major` finding of the last review, and every failed check. Leave `minor` findings as they are.",
   };
   return render(core, values, [FIX_DONE_SIGNAL]);
+}
+
+/**
+ * Plan prompt = the packaged `prompt/plan.md`: the model reads the `issues`
+ * (the workable themes' issues) and the tracking issues and proposes their
+ * order. No project section: the order is decided from the issues alone.
+ */
+export function assemblePlanPrompt(
+  config: HarnessConfig,
+  trusted: string[],
+  issues: number[],
+): string {
+  const values = {
+    ...placeholderValues(config, "", {}, trusted),
+    PLAN_JQ: themeJq(issues),
+  };
+  return render(readFileSync(PLAN_PATH, "utf8"), values, [PLAN_DONE_SIGNAL]);
+}
+
+/** Writes the plan prompt next to the others; returns its absolute path. */
+export function writePlanPrompt(
+  config: HarnessConfig,
+  repoRoot: string,
+  trusted: string[],
+  issues: number[],
+): string {
+  const path = resolve(repoRoot, GENERATED_PLAN_PROMPT_PATH);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, assemblePlanPrompt(config, trusted, issues));
+  return path;
 }
 
 /** Writes the assembled prompt to `.sandcastle/prompt.generated.md`; returns its absolute path. */

@@ -108,6 +108,10 @@ export interface HarnessConfig {
     closedByAgent: string;
     /** Added by a human to stop the merge pass; read by the batch summary, created when missing. */
     needsHuman: string;
+    /** Added by a human to an issue the batch plan puts first, ahead of every other theme. */
+    priority: string;
+    /** On every issue the harness files for a review finding outside the PR's diff; created when missing. */
+    needsTriage: string;
   };
   /**
    * Token prices in USD per million tokens, keyed by model id, overriding the
@@ -171,13 +175,24 @@ export interface HarnessConfig {
     /** `run` (default): review when a run's implementation phase ends. `issue`: after every issue. */
     when: "run" | "issue";
     /**
-     * Fix rounds per review phase, 0 to MAX_FIX_ROUNDS: blocking and major
-     * findings and red checks go back to the implementation model on the same
-     * branch, then the PRs are reviewed again. After the last round a PR with
-     * findings left is marked ready and left to the merge pass. 0: blocking
-     * findings become issues, as before 0.14.
+     * Most fix rounds per review phase, 0 to MAX_FIX_ROUNDS (config key
+     * `maxFixRounds`; `fixRounds` is its name before 0.33). The first round
+     * takes blocking and major findings and red checks back to the
+     * implementation model on the same branch; a later round runs only for a
+     * PR with a blocking finding or a red check left. After each round the PRs
+     * are reviewed again; a PR with findings left at the end is marked ready
+     * and left to the merge pass. 0: blocking findings become issues.
      */
-    fixRounds: number;
+    maxFixRounds: number;
+  };
+  /**
+   * The batch plan's model: before each theme it proposes the order of the
+   * workable themes from the issue texts, when the hard conditions (plan.mts)
+   * leave more than one candidate. A config without the key gets
+   * DEFAULT_PLAN; `"plan": false` orders by the rules alone.
+   */
+  plan?: {
+    model: string;
   };
   /**
    * The GitHub App the loop works as, instead of `keychain.githubToken`: the
@@ -218,6 +233,7 @@ export const CONFIG_PATH = ".sandcastle/config.json";
 export const GENERATED_PROMPT_PATH = ".sandcastle/prompt.generated.md";
 export const GENERATED_REVIEW_PROMPT_PATH = ".sandcastle/prompt.review.generated.md";
 export const GENERATED_FIX_PROMPT_PATH = ".sandcastle/prompt.fix.generated.md";
+export const GENERATED_PLAN_PROMPT_PATH = ".sandcastle/prompt.plan.generated.md";
 export const LOOP_LOG_PATH = ".sandcastle/logs/loop.log";
 /** Set by `start --review-only`: skip the implementation phase. */
 export const REVIEW_ONLY_ENV = "SANDCASTLE_REVIEW_ONLY";
@@ -256,6 +272,8 @@ const DEFAULTS = {
     agent: "agent",
     closedByAgent: "closed-by-agent",
     needsHuman: "needs-human",
+    priority: "priority",
+    needsTriage: "needs-triage",
   },
   commitPrefix: "RALPH",
   promptProject: ".sandcastle/prompt.project.md",
@@ -270,11 +288,14 @@ const DEFAULT_REVIEW = {
   model: "fable",
   fallbackModel: "opus",
   when: "run",
-  fixRounds: 2,
+  maxFixRounds: 1,
 } as const;
 
-/** Upper bound of review.fixRounds: a finding two fixes did not clear needs a human. */
+/** Upper bound of review.maxFixRounds: a finding two fixes did not clear needs a human. */
 const MAX_FIX_ROUNDS = 2;
+
+/** The batch plan a config without a `plan` key gets. */
+const DEFAULT_PLAN = { model: "sonnet" } as const;
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -315,6 +336,7 @@ export const KNOWN_KEYS = {
     "requireMain",
     "harnessUpdates",
     "review",
+    "plan",
     "githubApp",
     "telemetry",
     "notify",
@@ -323,10 +345,21 @@ export const KNOWN_KEYS = {
     "egress",
   ],
   keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets", "notifySecrets"],
-  labels: ["ready", "tracking", "humanOnly", "blocked", "agent", "closedByAgent", "needsHuman"],
+  labels: [
+    "ready",
+    "tracking",
+    "humanOnly",
+    "blocked",
+    "agent",
+    "closedByAgent",
+    "needsHuman",
+    "priority",
+    "needsTriage",
+  ],
   price: ["input", "output", "cacheWrite", "cacheRead"],
   promptVars: ["runtimeTargets", "lessonsDoc", "evidenceCommands"],
-  review: ["model", "fallbackModel", "prompt", "when", "fixRounds"],
+  review: ["model", "fallbackModel", "prompt", "when", "maxFixRounds", "fixRounds"],
+  plan: ["model"],
   githubApp: ["slug", "appId", "installationId", "privateKeyKeychainService", "repositories"],
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
   webhook: ["url", "secretKeychainService"],
@@ -550,14 +583,19 @@ function review(value: unknown): HarnessConfig["review"] {
   const when = value.when === undefined ? "run" : value.when;
   if (when !== "run" && when !== "issue")
     throw new ConfigError('review.when must be "run" or "issue"');
-  const fixRounds = value.fixRounds === undefined ? DEFAULT_REVIEW.fixRounds : value.fixRounds;
+  if (value.maxFixRounds !== undefined && value.fixRounds !== undefined)
+    throw new ConfigError(
+      "review.fixRounds is the old name of review.maxFixRounds; keep review.maxFixRounds only",
+    );
+  const key = value.fixRounds === undefined ? "maxFixRounds" : "fixRounds";
+  const maxFixRounds = value[key] === undefined ? DEFAULT_REVIEW.maxFixRounds : value[key];
   if (
-    typeof fixRounds !== "number" ||
-    !Number.isInteger(fixRounds) ||
-    fixRounds < 0 ||
-    fixRounds > MAX_FIX_ROUNDS
+    typeof maxFixRounds !== "number" ||
+    !Number.isInteger(maxFixRounds) ||
+    maxFixRounds < 0 ||
+    maxFixRounds > MAX_FIX_ROUNDS
   )
-    throw new ConfigError(`review.fixRounds must be an integer from 0 to ${MAX_FIX_ROUNDS}`);
+    throw new ConfigError(`review.${key} must be an integer from 0 to ${MAX_FIX_ROUNDS}`);
   return {
     model: nonEmptyString(value.model, "review.model"),
     ...(value.fallbackModel === undefined
@@ -567,8 +605,19 @@ function review(value: unknown): HarnessConfig["review"] {
       ? {}
       : { prompt: nonEmptyString(value.prompt, "review.prompt") }),
     when,
-    fixRounds,
+    maxFixRounds,
   };
+}
+
+function plan(value: unknown): HarnessConfig["plan"] {
+  if (value === undefined) return { ...DEFAULT_PLAN };
+  if (value === false) return undefined;
+  if (!isRecord(value))
+    throw new ConfigError(
+      "plan must be an object with a model, or false to order themes by the rules alone",
+    );
+  rejectUnknownKeys(value, KNOWN_KEYS.plan, "plan");
+  return { model: nonEmptyString(value.model, "plan.model") };
 }
 
 function notifyEvents(value: unknown): NotifyEvent[] | undefined {
@@ -834,6 +883,14 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       nonEmptyString(labelsRaw.needsHuman, "labels.needsHuman", DEFAULTS.labels.needsHuman),
       "labels.needsHuman",
     ),
+    priority: shellWord(
+      nonEmptyString(labelsRaw.priority, "labels.priority", DEFAULTS.labels.priority),
+      "labels.priority",
+    ),
+    needsTriage: shellWord(
+      nonEmptyString(labelsRaw.needsTriage, "labels.needsTriage", DEFAULTS.labels.needsTriage),
+      "labels.needsTriage",
+    ),
   };
 
   const sandboxEnvRaw = raw.sandboxEnv === undefined ? {} : raw.sandboxEnv;
@@ -902,6 +959,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     requireMain,
     harnessUpdates: harnessUpdates(raw.harnessUpdates),
     review: review(raw.review),
+    plan: plan(raw.plan),
     githubApp: app,
     telemetry: telemetry(raw.telemetry),
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),

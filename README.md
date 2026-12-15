@@ -188,7 +188,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `hostPreStartTimeoutSeconds` | `600` | Each `hostPreStart` command is killed after this long together with everything it started, and `start` stops with the last 30 lines of its output |
 | `hostPostStop` | `[]` | Host commands run once when the loop ends, whatever ended it (`complete`, any `stopped`, `stop`, Ctrl-C), so a stack `hostPreStart` brought up does not stay up for weeks: `["supabase stop"]`, `["docker compose -f .sandcastle/scratch-db.yml down"]`. Same environment and output capture as `hostPreStart`. A failure never changes the outcome of the batch: the last 30 lines go to `loop.log` (or the `stop` terminal) and `notify` gets `host-post-stop-failed` (unless `notifyEvents` leaves it out) |
 | `hostPostStopTimeoutSeconds` | `600` | Each `hostPostStop` command is killed after this long together with everything it started |
-| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing), `priority` (default `priority`, added by a human: the issue goes first in the batch plan), `needsTriage` (default `needs-triage`, on the issues the harness files for review findings outside a PR's diff; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `trustedAuthors` | people with write access (private repo), else repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset, resolved with `gh` at start: in a private repo the people with write access to it (write, maintain or admin, from a collaborator invite, a team, the organisation's base permission or organisation ownership; read-only and triage users are not trusted, as they could steer an agent that pushes), in a public or internal repo the repo owner (an organisation owner writes no comments, so a public org repo sets this). Set, the list replaces that default. Apps and bots are trusted only when listed. Other authors' text is left out and counted — see Prompt |
@@ -198,7 +198,8 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `mainBranch` | `main` | Branch the agent syncs with and targets with the PR |
 | `requireMain` | `true` | Launcher refuses to start unless the working tree is on `mainBranch`, clean and equal to origin |
 | `harnessUpdates` | `"latest"` | `"latest"`: `start` and `check` install the newest harness release when it is newer than the running one, without changing the repo's files. `"pin"`: the loop runs exactly the version pinned in `.sandcastle/package.json` (to hold a repo still or roll back) |
-| `review` | `{ "model": "fable", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the account the loop is on: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `fixRounds` (`2` default, `0` to `2`). A block replaces the default as a whole; `false` turns the review off — see Review phase |
+| `review` | `{ "model": "fable", "fallbackModel": "opus", "when": "run" }` | Second phase, its own session on the account the loop is on: `model`, optional `fallbackModel`, optional `prompt`, `when` (`run` default, or `issue`), `maxFixRounds` (`1` default, `0` to `2`; `fixRounds` is its old name and still read). A block replaces the default as a whole; `false` turns the review off — see Review phase |
+| `plan` | `{ "model": "sonnet" }` | The model that proposes the order of the themes where the hard conditions leave it open; `false` orders by the rules alone — see Batch plan |
 | `telemetry` | unset | OTLP export of the agent's own metrics and events — see Telemetry |
 | `notify` | unset | Shell command run on the loop events a human needs: the loop's start, its end, and what needs attention and reaches no webhook — see Notifications |
 | `notifyEvents` | unset | List of event names the `notify` command gets instead of the default selection — see Notifications |
@@ -273,7 +274,7 @@ and groups them:
   since a branch off `mainBranch` would not hold the code it is about. A
   tracking issue that names the follow-up goes first.
 
-Themes with an open PR come first, then the lowest issue number. The agent
+Which theme goes next is the batch plan's business (see Batch plan). The agent
 gets the theme in its prompt and only the theme's issue texts. When the theme
 ends, the harness closes it like a loop end (review, ready for review, `complete`,
 `batch-summary`) and goes on with the next theme on its own branch, in the same
@@ -317,6 +318,46 @@ on it, as one PR; that is the operator's choice, and the only way to mix.
 Open PRs of dated branches (`<branchPrefix>/YYYY-MM-DD`, the scheme up to
 0.22) get no new work: the issues they left open are themes like any other.
 A draft PR no theme will touch stays a draft: the loop never releases unfinished work to the merge pass, a human decides.
+
+### Batch plan
+
+Before every theme choice (at start, and each time a theme ends) the harness
+orders all workable themes anew, so a label added or an issue filed while a
+theme runs decides the next choice. The running theme is never interrupted.
+The order, strongest rule first:
+
+1. Dependencies: a theme comes after the theme one of its issues waits for
+   (the predecessor rule below). No other rule overrides this.
+2. `labels.priority` (default `priority`): a theme with a labelled issue goes
+   before every theme without one. A theme a priority theme waits for counts
+   as priority too. The label is a human's; the harness never adds it.
+3. A theme with an open PR (work in progress) before a new one.
+4. The order a model proposes from the issue texts (`plan.model`, default
+   `sonnet`).
+5. The theme that unblocks the most other ready issues.
+6. The lowest issue number.
+
+The model is a session of its own (`phase=plan`, prompt `prompt/plan.md`, on
+the account the loop is on, on the branch `<branchPrefix>/plan`, which gets no
+commit). It is asked only when rules 1 to 3 leave more than one candidate for
+the first place, and again only after an issue it ordered was edited or
+relabelled or a new one appeared. It orders within what the rules leave open:
+a proposal that puts a priority issue last or a dependent issue first changes
+nothing about those. A plan session that fails or names no order leaves the
+order to rules 5 and 6, with a line in `loop.log`. `"plan": false` skips the
+model altogether.
+
+Each choice writes the plan to `loop.log`
+(`Batch plan: 1. backlog/issue-586 (#586; priority) 2. ... Order: <reason>.`,
+each theme with the rule that placed it) and the webhook carries it as `plan`
+and `plan_duvod` with every event (see Webhook).
+
+When the loop has no theme left to work on but themes remain that wait for an
+unmerged PR or an open issue, it ends with `needs-human` instead of
+`complete`: the message names the PRs to merge, the batch summary's first
+line reads `needs a human, the remaining themes wait for unmerged PRs #419`,
+and the webhook's `batch-summary` carries `ok: false` and `ceka_na_pr`. The
+finished theme's own PR is still marked ready for review.
 
 ### Batch PR
 
@@ -518,6 +559,29 @@ trusted author since the phase started, the review counts, with the signal
 the reviewer streamed. A fix round that streamed `FIX_DONE` counts the same
 way.
 
+The review covers the loop's own work only: the theme's PR, and a PR from a
+side branch that was opened or pushed to since the loop started, carries
+`labels.agent` and holds only commits with the loop's `commitPrefix` (or
+merges). Any other open PR is not read, reviewed, commented, fixed or handed
+over, whoever opened it.
+
+The reviewer follows the review standard, which `prompt/review.md` states: the
+subject is the PR's diff; a finding is `blocking` only when the PR caused it,
+it happens in realistic operation, it breaks something (or the PR does not do
+what its issue asks) and there is evidence; `major` and `minor` findings do
+not stand in the way of a merge. The prompt also shows the reviewer the
+repo's own `docs/standard-review.md` and `REVIEW.md`, read from `mainBranch`
+(never from the PR's branch), when the repo has them; the repo's standard
+wins over the prompt's summary.
+
+A finding in code the PR's diff does not change gets no fix and blocks
+nothing. The reviewer reports it in a block of its own and the harness files
+it as an issue labelled `labels.needsTriage`, with a link to the PR. Each
+finding is filed once: the issue body carries a key made of the file and the
+finding's title, and a finding whose key an open or closed issue already
+holds is skipped. The reviewer also sees the open `labels.needsTriage` issues
+and leaves out what they cover.
+
 Blocking and major findings and failed checks go back to the implementing
 agent in a fix round, on the same branch, instead of waiting for the next loop
 start as issues. The reviewer names the PRs that need one
@@ -529,9 +593,12 @@ trusted author and the PR's checks. The fix iteration fixes the blocking and
 major findings (a PR from another head branch in a worktree of its own,
 pushed to that head), runs the gate, commits `fix(review): ...`, and answers
 each finding in a PR comment (`fixed in <sha>` or `not fixed: <why>`) that
-the next review checks. Then the PRs are reviewed again. After
-`review.fixRounds` rounds (default and maximum `2`) a PR with findings left,
-or one whose fix round failed, is handed to the merge pass: the harness marks
+the next review checks. Then the PRs are reviewed again.
+`review.maxFixRounds` caps the rounds (default `1`, maximum `2`). With `2`, a
+second round runs only for a PR the review names with a `blocking` finding or
+a failed check (`<blocking-prs>9</blocking-prs>`), and fixes only those;
+`major` findings never start a second round. A PR with findings left after
+its last round, or one whose fix round failed, is handed to the merge pass: the harness marks
 it ready for review (`gh pr ready`, a no-op on a PR that is ready) and posts a
 comment with the reason, `left to the merge pass`, and its last review quoted,
 and the loop leaves it alone. A PR the loop still commits to is the
@@ -543,14 +610,14 @@ ready PRs) reviews it again and runs its own fix rounds before it goes to a
 human. The harness adds no label: `labels.needsHuman` stops the merge pass,
 and only a human adds it. `fix-started`, `fix-finished`, `fix-failed` and
 `needs-human` are the events of each step; usage lines say `phase=fix`.
-`"fixRounds": 0` restores the single review: each blocking finding becomes
+`"maxFixRounds": 0` restores the single review: each blocking finding becomes
 an issue labelled `labels.ready`, starting with `Regression of #<PR>` or
 `Scope cut of #<PR>`, for the next loop start.
 
 `sandcastle-loop start <profile> --review-only` runs only the review phase on
 the current batch branch's PR, for re-reviewing after a fix, and ends with
 the batch summary. Usage lines and the
-OTLP resource attributes carry `phase=implement|review|fix`, so the cost of
+OTLP resource attributes carry `phase=implement|review|fix|plan`, so the cost of
 the phases is separable; on the Portuni sample a review costs roughly 10-20 %
 of the implementation run it reads.
 
@@ -604,7 +671,7 @@ events a human needs on the phone. Without `notifyEvents` these are:
 | Event | When |
 |---|---|
 | `run-started` | Once, when the loop's first run starts |
-| `complete` or `stopped` | Once, at the loop's end: `complete` when the backlog is done, `stopped` for any stop (a terminal stop that needs a human, `sandcastle-loop stop`, Ctrl-C). The message is the reason followed by the batch summary |
+| `complete` or `stopped` | Once, at the loop's end: `complete` when the backlog is done, `stopped` for any stop (a terminal stop that needs a human, `sandcastle-loop stop`, Ctrl-C) and for a loop that ends with themes left waiting for an unmerged PR. The message is the reason followed by the batch summary |
 | `limit-wait` | Every Claude account is out and the loop waits |
 | `host-post-stop-failed` | A `hostPostStop` command failed or timed out after the end message; the batch's outcome stands |
 | `webhook-failed` | A webhook post failed, or the loop started without the webhook's secret, so the service that mirrors the loop does not see it. Once per outage: the next one comes only after a post got through |
@@ -619,8 +686,9 @@ two iterations left open, now labelled), `run-finished`, `review-started`,
 with the reason), `batch-summary`, the `run-started` of every later run, and
 the `complete` and `batch-summary` of a theme that is not the loop's last.
 `needs-human` is a PR whose review findings outlived the fix rounds, now left
-to the merge pass; the event keeps its name so notify commands and the
-webhook receiver that switch on it keep working.
+to the merge pass, or the loop's end when the themes left wait for an
+unmerged PR (sent instead of `complete`); the event keeps its name so notify
+commands and the webhook receiver that switch on it keep working.
 
 `notifyEvents` replaces that selection with a list of event names, and the
 command then gets exactly the listed events as the loop emits them:
@@ -651,7 +719,7 @@ Merged (1):
 - #81 fix(review): context = the batch's closed issues only
 Waiting for you (2):
 - #82 feat(harness): 0.14.0 ...: failed checks: CI
-- #84 fix(logs): ...: left to the merge pass: Blocking or major review findings left after 2 fix rounds
+- #84 fix(logs): ...: left to the merge pass: Blocking or major review findings left after 1 fix round
 ```
 
 `Merged` lists the PRs merged into `mainBranch` since the loop started.
@@ -826,7 +894,10 @@ application/json`. The body:
 | `znacka_behu` | `SANDCASTLE_RUN_TAG` from the loop's environment, `""` when unset |
 | `postup` | issues this start closed, `done/total` with the open `labels.ready` issues at start as the total |
 | `cena_usd` | estimated cost of this start so far, all phases; left out without a price for the model |
-| `ok` | `batch-summary` only: `true` when the theme is done (or a `--review-only` start finished), else `false` |
+| `ok` | `batch-summary` only: `true` when the theme is done (or a `--review-only` start finished), else `false`; also `false` when the loop ends with themes left that wait for an unmerged PR |
+| `plan` | the batch plan of the last theme choice, one line (`1. backlog/issue-586 (#586; priority) 2. ...`); left out before the first choice and on a start without themes |
+| `plan_duvod` | why the plan has this order: the model's reason, or the rules |
+| `ceka_na_pr` | numbers of the unmerged PRs the remaining themes wait for; only on the `needs-human` that ends such a loop and on its `batch-summary` |
 | `duvod` | `batch-summary` only: why the batch ended empty and its draft PR was closed; left out otherwise |
 | `cas` | ISO time of the event |
 
@@ -1151,7 +1222,7 @@ names) and `at`.
 | `type` | Written | Fields |
 |---|---|---|
 | `loop-start` | once per theme of a start, under the same `loop` | `project`, `branch`, `resumed`, `harnessVersion`, `sandbox`, `profile`, `model`, `reviewModel`, `reviewFallbackModel`, `maxIterations`, `maxRuns`, `maxHours`, `scope`, `prompt`, `trustedAuthors` |
-| `session` | after every agent session: implement iteration, review, fix round | `branch`, `run`, `phase` (`implement`, `review`, `fix`), `name`, `iteration`, `model`, `sessionId`, `transcript`, `agentLog`, `claudeCodeVersion`, `issue`, `closed`, `prs`, `completionSignal`, `aborted`, `durationMs`, `usage`, `costUsd`, `subagents`, `commits`, `prompt` |
+| `session` | after every agent session: implement iteration, review, fix round, batch plan | `branch`, `run`, `phase` (`implement`, `review`, `fix`, `plan`), `name`, `iteration`, `model`, `sessionId`, `transcript`, `agentLog`, `claudeCodeVersion`, `issue`, `closed`, `prs`, `completionSignal`, `aborted`, `durationMs`, `usage`, `costUsd`, `subagents`, `commits`, `prompt` |
 | `run-end` | after every run | `run`, `outcome` (`finished`, `complete`, `failed`), `error`, `iterations`, `commits`, `closed`, `durationMs`, `usage`, `costUsd` |
 | `loop-end` | when a theme ends and when the loop stops, whatever stops it | `outcome` (the batch summary's first line) |
 

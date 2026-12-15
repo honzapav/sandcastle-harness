@@ -8,13 +8,14 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { Backlog } from "./batch.mts";
-import { normalizeConfig } from "./config.mts";
+import { type HarnessConfig, normalizeConfig } from "./config.mts";
 import { ALL_NOTIFY_EVENTS } from "./notifygate.mts";
 import {
   COMPLETE_SIGNAL,
   FIX_DONE_SIGNAL,
   FIX_NEEDED_SIGNAL,
   ISSUE_DONE_SIGNAL,
+  PLAN_DONE_SIGNAL,
   REVIEW_DONE_SIGNAL,
 } from "./prompt.mts";
 import { RUNS_LOG_PATH } from "./runlog.mts";
@@ -328,10 +329,11 @@ async function unpinned<T>(body: () => Promise<T>): Promise<T> {
   }
 }
 
-function themeConfig(root: string, maxRuns = 3) {
+function themeConfig(root: string, maxRuns = 3, plan: false | { model: string } = false) {
   const out = join(root, "events.txt");
   const config = normalizeConfig({
     review: false,
+    plan,
     project: "testproj",
     keychain: { githubToken: "test.github" },
     maxRuns,
@@ -490,7 +492,9 @@ test("a theme that gained an issue during the start is taken again", async () =>
     assert.rejects(
       runSupervisor(config, root, {
         ...baseDeps,
-        ghOutput: ghWithPrs([{ number: 40, headRefName: "backlog/issue-3", headRefOid: "a" }]),
+        ghOutput: ghWithPrs([
+          { number: 40, headRefName: "backlog/issue-3", headRefOid: "a", isCrossRepository: false },
+        ]),
         backlog: () => ({ ready, tracking: [] }),
         runAgent: async (options) => {
           branches.push((options.branchStrategy as { branch: string }).branch);
@@ -534,7 +538,9 @@ test("a stop leaves the theme: no next theme, a restart resumes it", async () =>
     assert.rejects(
       runSupervisor(config, root, {
         ...baseDeps,
-        ghOutput: ghWithPrs([{ number: 40, headRefName: "backlog/issue-4", headRefOid: "a" }]),
+        ghOutput: ghWithPrs([
+          { number: 40, headRefName: "backlog/issue-4", headRefOid: "a", isCrossRepository: false },
+        ]),
         backlog: () => ({ ready: [{ number: 3 }, { number: 4 }], tracking: [] }),
         runAgent: async () => incompleteResult(),
       }),
@@ -556,8 +562,13 @@ test("an open dated PR gets no new work and its draft stays a draft", async () =
         ...baseDeps,
         ghOutput: ghWithPrs(
           [
-            { number: 40, headRefName: "backlog/2000-01-01", headRefOid: "a" },
-            { number: 41, headRefName: "feature/x", headRefOid: "b" },
+            {
+              number: 40,
+              headRefName: "backlog/2000-01-01",
+              headRefOid: "a",
+              isCrossRepository: false,
+            },
+            { number: 41, headRefName: "feature/x", headRefOid: "b", isCrossRepository: false },
           ],
           calls,
         ),
@@ -1535,7 +1546,7 @@ const reviewConfig = (
   when: "run" | "issue",
   events: string,
   fallbackModel?: string,
-  fixRounds?: number,
+  maxFixRounds?: number,
 ) =>
   normalizeConfig({
     project: "reviewproj",
@@ -1549,7 +1560,7 @@ const reviewConfig = (
       model: "claude-opus-5",
       when,
       ...(fallbackModel ? { fallbackModel } : {}),
-      ...(fixRounds === undefined ? {} : { fixRounds }),
+      ...(maxFixRounds === undefined ? {} : { maxFixRounds }),
     },
     notify: `printf '%s|%s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_MESSAGE" >> ${events}`,
     notifyEvents: EVERY_LOOP_EVENT,
@@ -1590,47 +1601,96 @@ test("the review phase runs as its own session on the start token, with its own 
   );
 });
 
-test("the review covers the batch PR and the side-branch PRs the agent opened or pushed to", async () => {
+// What `gh pr view <N> --json labels,commits` says of a side PR (madeByLoop).
+const prMadeBy = (labels: string[], commits: string[]) => JSON.stringify({ labels, commits });
+const LOOP_PR = prMadeBy(["agent"], ["RALPH: side work", "Merge branch 'main' into side"]);
+
+test("the review covers the loop's own PRs only: nobody else's PR is read, fixed or handed over", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events);
   let branch = "";
   let reviewPrompt = "";
+  let fixPrompt = "";
   let listed = 0;
+  let reviews = 0;
+  const ghCalls: string[][] = [];
+  // #3: a human's PR nobody touched. #4: a human's PR pushed to during the
+  // run. #9: the batch PR. #12: the agent's own side PR. #13: opened during
+  // the run by another agent under the same login and label.
+  const views: Record<string, string> = {
+    "4": prMadeBy([], ["feat: by a human"]),
+    "12": LOOP_PR,
+    "13": prMadeBy(["agent"], ["feat(queue): by another agent"]),
+  };
   await assert.rejects(
     runSupervisor(config, root, {
       ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
       ghOutput: (args) => {
-        if (args[0] !== "pr") return baseDeps.ghOutput(args);
-        listed += 1;
-        const open = [
-          { number: 3, headRefName: "feature/human", headRefOid: "h1" },
-          {
-            number: 4,
-            headRefName: "feature/agent-pushed",
-            headRefOid: listed === 1 ? "p1" : "p2",
-          },
-        ];
-        if (listed > 1) {
-          open.push({ number: 9, headRefName: branch, headRefOid: "b1" });
-          open.push({ number: 12, headRefName: "agent/side-462", headRefOid: "s1" });
-        }
-        return JSON.stringify(open);
+        const call = args.join(" ");
+        if (call.startsWith("pr view") && args.includes("labels,commits")) return views[args[2]];
+        return call.startsWith("pr list") ? openPrs() : baseDeps.ghOutput(args);
       },
       runAgent: async (options) => {
-        if (!options.promptFile?.includes("review")) {
+        const phase = phaseOf(options);
+        if (phase === "implement") {
           branch = (options.branchStrategy as { branch: string }).branch;
           return okResult();
         }
-        reviewPrompt = readFileSync(options.promptFile, "utf8");
-        return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+        if (phase === "fix") {
+          fixPrompt = readFileSync(options.promptFile ?? "", "utf8");
+          return fixDone();
+        }
+        reviewPrompt = readFileSync(options.promptFile ?? "", "utf8");
+        // The reviewer names PRs it was never given; they get no fix round.
+        return ++reviews === 1 ? fixNeeded("4 9 13") : fixNeeded("4 9 12 13");
       },
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
-  assert.match(reviewPrompt, /for pr in 4 9 12; do gh pr view/);
+  function openPrs(): string {
+    listed += 1;
+    const open = [
+      { number: 3, headRefName: "feature/human", headRefOid: "h1", isCrossRepository: false },
+      {
+        number: 4,
+        headRefName: "feature/human-pushed",
+        headRefOid: listed === 1 ? "p1" : "p2",
+        isCrossRepository: false,
+      },
+    ];
+    if (listed > 1) {
+      open.push({ number: 9, headRefName: branch, headRefOid: "b1", isCrossRepository: false });
+      open.push({
+        number: 12,
+        headRefName: "agent/side-462",
+        headRefOid: "s1",
+        isCrossRepository: false,
+      });
+      open.push({
+        number: 13,
+        headRefName: "aiq/task-77",
+        headRefOid: "q1",
+        isCrossRepository: false,
+      });
+    }
+    return JSON.stringify(open);
+  }
+  assert.match(reviewPrompt, /for pr in 9 12; do gh pr view/);
   assert.ok(
-    eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("PRs #4 #9 #12")),
+    eventLines(events).some((l) => l.startsWith("review-started|") && l.includes("PRs #9 #12")),
+  );
+  assert.match(fixPrompt, /for pr in 9; do gh pr view/);
+  // Handed to the merge pass after the round: the loop's PRs, never #4 or #13.
+  assert.deepEqual(
+    ghCalls.filter((c) => c[0] === "pr").map((c) => c.slice(0, 3)),
+    [
+      ["pr", "ready", "9"],
+      ["pr", "comment", "9"],
+      ["pr", "ready", "12"],
+      ["pr", "comment", "12"],
+    ],
   );
 });
 
@@ -1782,8 +1842,8 @@ test("review.when=issue reviews after every issue", async () => {
   assert.equal(eventLines(events).filter((l) => l.startsWith("review-started|")).length, 2);
 });
 
-const fixNeeded = (prs: string): AgentRunResult => ({
-  stdout: `review posted\n<fix-prs>${prs}</fix-prs>\n${FIX_NEEDED_SIGNAL}`,
+const fixNeeded = (prs: string, blocking = ""): AgentRunResult => ({
+  stdout: `review posted\n<fix-prs>${prs}</fix-prs>\n<blocking-prs>${blocking}</blocking-prs>\n${FIX_NEEDED_SIGNAL}`,
   completionSignal: FIX_NEEDED_SIGNAL,
   iterations: [{}],
   commits: [],
@@ -1850,7 +1910,7 @@ test("blocking or major findings start a fix round on the same branch, then a ne
       /^claude --strict-mcp-config /,
     );
   assert.match(fixPrompt, /for pr in 9; do gh pr view/);
-  assert.match(fixPrompt, /fix round 1 of 2/);
+  assert.match(fixPrompt, /fix round 1 of 1/);
   // The batch summary spans several lines; only each event's first one has the separator.
   const lines = eventLines(events)
     .filter((l) => l.includes("|"))
@@ -1866,7 +1926,7 @@ test("blocking or major findings start a fix round on the same branch, then a ne
     "complete",
     "batch-summary",
   ]);
-  assert.ok(eventLines(events).some((l) => l.startsWith("fix-finished|Iteration 1/2 phase=fix")));
+  assert.ok(eventLines(events).some((l) => l.startsWith("fix-finished|Iteration 1/1 phase=fix")));
   assert.deepEqual(ghCalls, []);
   const sessions = runRecords(root).filter((r) => r.type === "session");
   assert.deepEqual(
@@ -1887,7 +1947,7 @@ test("blocking or major findings start a fix round on the same branch, then a ne
 test("findings left after the last fix round hand the PR to the merge pass, ready and unlabelled", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
-  const config = reviewConfig(root, "run", events);
+  const config = reviewConfig(root, "run", events, undefined, 2);
   const phases: string[] = [];
   const ghCalls: string[][] = [];
   await assert.rejects(
@@ -1902,12 +1962,12 @@ test("findings left after the last fix round hand the PR to the merge pass, read
         const phase = phaseOf(options);
         phases.push(phase);
         if (phase === "implement") return okResult();
-        return phase === "fix" ? fixDone() : fixNeeded("12 9");
+        return phase === "fix" ? fixDone() : fixNeeded("12 9", "12 9");
       },
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
-  // Two fix rounds, a review after each, and no third.
+  // Two fix rounds (blocking findings left after the first), a review after each, and no third.
   assert.deepEqual(phases, ["implement", "review", "fix", "review", "fix", "review"]);
   // No label: the merge pass treats needs-human as a human's stop.
   assert.ok(!ghCalls.some((c) => c.includes("--add-label") || c[0] === "label"));
@@ -1947,7 +2007,12 @@ test("findings left while the theme has issues open do not release its PR to the
   const phases: string[] = [];
   const ghCalls: string[][] = [];
   const openPrs = JSON.stringify([
-    { number: 9, headRefName: "test/supervisor-batch", headRefOid: "aaa" },
+    {
+      number: 9,
+      headRefName: "test/supervisor-batch",
+      headRefOid: "aaa",
+      isCrossRepository: false,
+    },
   ]);
   let implemented = 0;
   await assert.rejects(
@@ -1955,7 +2020,9 @@ test("findings left while the theme has issues open do not release its PR to the
       ...baseDeps,
       gh: (args) => void ghCalls.push(args),
       ghOutput: (args) =>
-        args[0] === "pr" && args[1] === "list" && args.includes("number,headRefName,headRefOid")
+        args[0] === "pr" &&
+        args[1] === "list" &&
+        args.includes("number,headRefName,headRefOid,isCrossRepository")
           ? openPrs
           : baseDeps.ghOutput(args),
       runAgent: async (options) => {
@@ -2150,9 +2217,17 @@ test("the loop ends with one batch summary: what merged, what waits and on what"
           title: "feat(y): this batch",
           headRefName: "test/supervisor-batch",
           headRefOid: "a",
+          isCrossRepository: false,
           labels: [{ name: "agent" }],
         },
-        { number: 12, title: "docs: by a human", headRefName: "docs", headRefOid: "b", labels: [] },
+        {
+          number: 12,
+          title: "docs: by a human",
+          headRefName: "docs",
+          headRefOid: "b",
+          isCrossRepository: false,
+          labels: [],
+        },
       ]);
     if (call.startsWith("pr checks 9"))
       throw Object.assign(new Error("exit 1"), {
@@ -2186,12 +2261,12 @@ test("the loop ends with one batch summary: what merged, what waits and on what"
       "Merged (1):",
       "- #5 fix(x): earlier batch",
       "Waiting for you (1):",
-      "- #9 feat(y): this batch: failed checks: test; fix round 1/2 not confirmed by a review",
+      "- #9 feat(y): this batch: failed checks: test; fix round 1/1 not confirmed by a review",
     ].join("\n"),
   );
 });
 
-test("fixRounds 0 keeps the review single: one signal, no fix round", async () => {
+test("maxFixRounds 0 keeps the review single: one signal, no fix round", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "run", events, undefined, 0);
@@ -2355,7 +2430,12 @@ function stream(options: RunOptions, message: string): void {
 
 const batchPrList = (prs: { number: number; head: string; oid: string }[]) =>
   JSON.stringify(
-    prs.map((pr) => ({ number: pr.number, headRefName: pr.head, headRefOid: pr.oid })),
+    prs.map((pr) => ({
+      number: pr.number,
+      headRefName: pr.head,
+      headRefOid: pr.oid,
+      isCrossRepository: false,
+    })),
   );
 
 test("a posted review whose worktree cleanup fails counts as finished, not failed", async () => {
@@ -2478,6 +2558,7 @@ test("a later review phase does not review a side PR again that nobody touched",
   const config = reviewConfig(root, "issue", events);
   let listed = 0;
   const ghOutput = (args: string[]) => {
+    if (args.join(" ").startsWith("pr view 12 --json labels,commits")) return LOOP_PR;
     if (!args.join(" ").startsWith("pr list --state open")) return baseDeps.ghOutput(args);
     listed++;
     // Start: batch PR only. From the first review phase on: PR 12 opened in
@@ -2797,6 +2878,7 @@ for (const row of THEME_END_ROWS) {
     const out = join(root, "events.txt");
     const config = normalizeConfig({
       review: false,
+      plan: false,
       project: "testproj",
       keychain: { githubToken: "test.github" },
       maxRuns: 3,
@@ -3307,6 +3389,7 @@ function webhookConfig(root: string) {
   const events = join(root, "events.txt");
   const config = normalizeConfig({
     review: false,
+    plan: false,
     project: "hookproj",
     keychain: { githubToken: "test.github" },
     maxRuns: 1,
@@ -3657,7 +3740,7 @@ test("an open PR of the batch branch is reused, gets its Closes lines, and witho
         ghOutput: (args) => {
           if (!args.join(" ").startsWith("pr list --head")) return base(args);
           ghCalls.push(args);
-          return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]';
+          return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isCrossRepository":false}]';
         },
         commitMessage: () => "RALPH: x\n\nCloses #3",
         runAgent: async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
@@ -3690,7 +3773,7 @@ test("a resumed batch PR with the agent label is marked ready after a good end",
           const joined = args.join(" ");
           if (joined.startsWith("pr list --head")) {
             ghCalls.push(args);
-            return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]';
+            return '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isCrossRepository":false}]';
           }
           if (joined.startsWith("pr view 9 --json isDraft,body,labels")) {
             ghCalls.push(args);
@@ -3735,6 +3818,7 @@ const UNMERGED_PREDECESSOR: [string, string][] = [
         number: 419,
         headRefName: "backlog/issue-413",
         headRefOid: "a",
+        isCrossRepository: false,
         closingIssuesReferences: [{ number: 413 }],
       },
     ]),
@@ -3787,10 +3871,23 @@ test("a theme whose only ready issue waits for a closed predecessor with an unme
   assert.deepEqual(branches, []);
   assert.deepEqual(createdHeads(ghCalls), []);
   assert.ok(!ghCalls.some((c) => c.includes("-X")), "no branch is pushed");
-  assert.match(
-    zpravaOf(posted, "complete"),
-    /^No workable issue, no workable theme, the rest waits for predecessors \(backlog\/issue-414: #414 waits for #413 \(closed, its PR #419 is not merged\)\)\.$/,
+  // The backlog is not empty: the loop says who it waits for instead of "complete".
+  assert.deepEqual(
+    posted.map((p) => p.body.typ),
+    ["needs-human", "batch-summary"],
   );
+  assert.equal(
+    zpravaOf(posted, "needs-human"),
+    "No workable issue. Needs a human: the remaining themes wait for unmerged PRs #419 (backlog/issue-414: #414 waits for #413 (closed, its PR #419 is not merged)).",
+  );
+  for (const p of posted) assert.deepEqual(p.body.ceka_na_pr, [419]);
+  const summary = summaryOf(posted);
+  assert.equal(summary.ok, false);
+  assert.match(
+    String(summary.zprava),
+    /: needs a human, the remaining themes wait for unmerged PRs #419\./,
+  );
+  assert.doesNotMatch(JSON.stringify(posted), /backlog empty/);
 });
 
 test("theme selection passes a waiting theme by and opens the draft of the next one", async () => {
@@ -3800,7 +3897,20 @@ test("theme selection passes a waiting theme by and opens the draft of the next 
   );
   assert.deepEqual(branches, ["backlog/issue-500"]);
   assert.deepEqual(createdHeads(ghCalls), ["backlog/issue-500"]);
-  assert.match(zpravaOf(posted, "complete"), /#414 waits for #413/);
+  // The last theme is done and its PR is ready, but the loop does not end as complete.
+  assert.equal(
+    posted.some((p) => p.body.typ === "complete"),
+    false,
+  );
+  assert.match(
+    zpravaOf(posted, "needs-human"),
+    /^Theme backlog\/issue-500 done\. Needs a human: the remaining themes wait for unmerged PRs #419 \(backlog\/issue-414: #414 waits for #413 /,
+  );
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), [["pr", "ready", "9"]]);
+  const summary = summaryOf(posted);
+  assert.equal(summary.ok, false);
+  assert.deepEqual(summary.ceka_na_pr, [419]);
+  assert.equal(posted.find((p) => p.body.typ === "run-started")?.body.ceka_na_pr, undefined);
 });
 
 test("a predecessor whose PR merged no longer holds its theme back", async () => {
@@ -3880,7 +3990,10 @@ test("an empty resumed batch PR, not opened by this start, is left alone", async
     [{ number: 3 }],
     [
       ["pr list --state open", "[]"],
-      ["pr list --head", '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9"}]'],
+      [
+        "pr list --head",
+        '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isCrossRepository":false}]',
+      ],
       [COMPARE_ISSUE_3, "0"],
     ],
   );
@@ -4361,3 +4474,633 @@ test("a signal while the token is being issued ends the loop without a notifier"
   );
   assert.ok(stopExit instanceof ExitError && stopExit.code === 143);
 });
+
+// The batch plan (#116). Three single-issue themes unless a test says otherwise.
+const PLAN_BRANCH = "backlog/plan";
+const planResult = (
+  order: string,
+  reason = "ordered by what the others build on",
+): AgentRunResult => ({
+  stdout: `<plan-order>${order}</plan-order>\n<plan-reason>${reason}</plan-reason>\n${PLAN_DONE_SIGNAL}`,
+  completionSignal: PLAN_DONE_SIGNAL,
+  iterations: [{}],
+  commits: [],
+});
+
+/** A themed start over a backlog the test may change; returns the branches the agent got, in order. */
+async function plannedStart(
+  root: string,
+  config: HarnessConfig,
+  ready: () => Backlog["ready"],
+  onAgent: (branch: string, promptFile: string) => AgentRunResult,
+  more: Partial<Parameters<typeof runSupervisor>[2]> = {},
+): Promise<string[]> {
+  const branches: string[] = [];
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: ready(), tracking: [] }),
+        runAgent: async (options) => {
+          const branch = (options.branchStrategy as { branch: string }).branch;
+          branches.push(branch);
+          return onAgent(branch, String(options.promptFile));
+        },
+        ...more,
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  return branches;
+}
+
+const issueOf = (branch: string) => Number(branch.split("-").at(-1));
+
+test("an issue labelled priority starts the batch, whatever its number", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root, 4);
+  const open = new Map<number, Backlog["ready"][number]>([
+    [3, { number: 3 }],
+    [4, { number: 4 }],
+    [9, { number: 9, priority: true }],
+  ]);
+  const branches = await plannedStart(
+    root,
+    config,
+    () => [...open.values()],
+    (branch) => {
+      open.delete(issueOf(branch));
+      return issueDoneResult();
+    },
+  );
+  assert.deepEqual(branches, ["backlog/issue-9", "backlog/issue-3", "backlog/issue-4"]);
+});
+
+test("a label or an issue added while a theme runs changes the next choice, not the running theme", async (t) => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root, 5);
+  const logged = t.mock.method(console, "log", () => {});
+  const open = new Map<number, Backlog["ready"][number]>([
+    [3, { number: 3 }],
+    [4, { number: 4 }],
+    [5, { number: 5 }],
+  ]);
+  const branches = await plannedStart(
+    root,
+    config,
+    () => [...open.values()],
+    (branch) => {
+      if (branch === "backlog/issue-3") {
+        // While #3 is worked on: #5 gets the priority label and #2 is filed.
+        open.set(5, { number: 5, priority: true });
+        open.set(2, { number: 2 });
+        // The theme goes on to its end; a second run on it would show here.
+      }
+      open.delete(issueOf(branch));
+      return issueDoneResult();
+    },
+  );
+  assert.deepEqual(branches, [
+    "backlog/issue-3",
+    "backlog/issue-5",
+    "backlog/issue-2",
+    "backlog/issue-4",
+  ]);
+  const plans = logged.mock.calls
+    .map((call) => String(call.arguments[0]))
+    .filter((line) => line.includes("Batch plan: 1."));
+  assert.match(
+    plans[0],
+    /Batch plan: 1\. backlog\/issue-3 \(#3; age\) 2\. backlog\/issue-4 \(#4; age\) 3\. backlog\/issue-5 \(#5; age\)\. Order: /,
+  );
+  assert.match(
+    plans[1],
+    /Batch plan: 1\. backlog\/issue-5 \(#5; priority\) 2\. backlog\/issue-2 \(#2; age\) 3\. backlog\/issue-4 \(#4; age\)\./,
+  );
+});
+
+const threeIssues = () =>
+  new Map<number, Backlog["ready"][number]>(
+    [3, 4, 5].map((number) => [number, { number, stamp: "t1" }]),
+  );
+
+test("the model orders what the hard conditions leave open, once per set of issues, in a session of its own", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root, 5, { model: "sonnet" });
+  const open = threeIssues();
+  let planPrompt = "";
+  const branches = await plannedStart(
+    root,
+    config,
+    () => [...open.values()],
+    (branch, promptFile) => {
+      if (branch === PLAN_BRANCH) {
+        planPrompt = readFileSync(promptFile, "utf8");
+        return planResult("5 4 3");
+      }
+      open.delete(issueOf(branch));
+      return issueDoneResult();
+    },
+  );
+  // One plan session: the proposal holds for the themes after the first.
+  assert.deepEqual(branches, [
+    PLAN_BRANCH,
+    "backlog/issue-5",
+    "backlog/issue-4",
+    "backlog/issue-3",
+  ]);
+  assert.match(planPrompt, /any\(\[3,4,5\]\[\]; \. == \$n\)/);
+  const records = runRecords(root);
+  const sessions = records.filter((r) => r.type === "session");
+  assert.deepEqual(
+    sessions.map((r) => [r.phase, r.model]),
+    [
+      ["plan", "sonnet"],
+      ["implement", config.model],
+      ["implement", config.model],
+      ["implement", config.model],
+    ],
+  );
+  // Every loop-start has its end, the theme the plan passed over included.
+  assert.deepEqual(
+    records.filter((r) => r.type === "loop-start").map((r) => r.branch),
+    ["backlog/issue-3", "backlog/issue-5", "backlog/issue-4", "backlog/issue-3"],
+  );
+  assert.equal(
+    records.find((r) => r.type === "loop-end")?.outcome,
+    "not started, the batch plan starts with backlog/issue-5",
+  );
+});
+
+test("an issue changed or added after the proposal gets the model asked again", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root, 6, { model: "sonnet" });
+  const open = threeIssues();
+  open.set(6, { number: 6, stamp: "t1" });
+  let asked = 0;
+  const branches = await plannedStart(
+    root,
+    config,
+    () => [...open.values()],
+    (branch) => {
+      if (branch === PLAN_BRANCH) return planResult(++asked === 1 ? "5 4 3 6" : "6 3 4");
+      // While #5 is worked on, #4 is edited: the proposal no longer holds.
+      if (branch === "backlog/issue-5") open.set(4, { number: 4, stamp: "t2" });
+      open.delete(issueOf(branch));
+      return issueDoneResult();
+    },
+  );
+  assert.deepEqual(branches, [
+    PLAN_BRANCH,
+    "backlog/issue-5",
+    PLAN_BRANCH,
+    "backlog/issue-6",
+    "backlog/issue-3",
+    "backlog/issue-4",
+  ]);
+});
+
+test("priority and dependencies hold against the model's order; one candidate needs no model", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root, 5, { model: "sonnet" });
+  // #4 is the only priority issue: the first place is not open, nobody is asked.
+  const open = new Map<number, Backlog["ready"][number]>([
+    [3, { number: 3 }],
+    [4, { number: 4, priority: true }],
+    [5, { number: 5 }],
+  ]);
+  const branches = await plannedStart(
+    root,
+    config,
+    () => [...open.values()],
+    (branch) => {
+      // Asked for the two left, the model puts #5 first.
+      if (branch === PLAN_BRANCH) return planResult("5 3 4");
+      open.delete(issueOf(branch));
+      return issueDoneResult();
+    },
+  );
+  assert.deepEqual(branches, [
+    "backlog/issue-4",
+    PLAN_BRANCH,
+    "backlog/issue-5",
+    "backlog/issue-3",
+  ]);
+});
+
+for (const row of [
+  {
+    name: "fails",
+    result: (): AgentRunResult => {
+      throw new Error("agent crashed");
+    },
+  },
+  { name: "names no order", result: (): AgentRunResult => ({ ...planResult(""), stdout: "" }) },
+]) {
+  test(`a plan session that ${row.name} leaves the order to the rules and the loop running`, async (t) => {
+    const root = makeRepoRoot();
+    const { config } = themeConfig(root, 5, { model: "sonnet" });
+    const logged = t.mock.method(console, "log", () => {});
+    const open = threeIssues();
+    const branches = await plannedStart(
+      root,
+      config,
+      () => [...open.values()],
+      (branch) => {
+        if (branch === PLAN_BRANCH) return row.result();
+        open.delete(issueOf(branch));
+        return issueDoneResult();
+      },
+    );
+    assert.deepEqual(
+      branches.filter((branch) => branch !== PLAN_BRANCH),
+      ["backlog/issue-3", "backlog/issue-4", "backlog/issue-5"],
+    );
+    assert.ok(
+      logged.mock.calls.some((call) =>
+        String(call.arguments[0]).includes("ordering by the rules alone"),
+      ),
+    );
+  });
+}
+
+test("the plan and its reason reach the webhook with every event, and the draft opens for the planned theme", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    plan: { model: "sonnet" },
+    project: "hookproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+  });
+  const ghCalls: string[][] = [];
+  const posted: Posted[] = [];
+  await withHookSecret(() =>
+    unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...hookDeps,
+          fetch: captureFetch(posted),
+          gh: () => {},
+          ghOutput: batchGhWith(ghCalls, [["pr list --state open", "[]"]]),
+          backlog: () => ({ ready: [{ number: 3 }, { number: 5 }], tracking: [] }),
+          commitMessage: () => "",
+          runAgent: async (options) =>
+            (options.branchStrategy as { branch: string }).branch === PLAN_BRANCH
+              ? planResult("5 3", "#5 changes the schema #3 reads.")
+              : okResult(),
+        }),
+        (e: unknown) => e instanceof ExitError,
+      ),
+    ),
+  );
+  // No draft for the theme the plan passed over.
+  assert.equal(createdHeads(ghCalls)[0], "backlog/issue-5");
+  const started = posted.find((p) => p.body.typ === "run-started")?.body ?? {};
+  assert.equal(started.vetev, "backlog/issue-5");
+  assert.equal(started.plan, "1. backlog/issue-5 (#5; model) 2. backlog/issue-3 (#3; model)");
+  assert.equal(started.plan_duvod, "#5 changes the schema #3 reads.");
+});
+
+// Fix rounds (#116): one by default; a later one only for a blocking finding.
+async function reviewedRun(
+  config: HarnessConfig,
+  root: string,
+  review: (nth: number) => AgentRunResult,
+  ghOutput: (args: string[]) => string = baseDeps.ghOutput,
+) {
+  const phases: string[] = [];
+  const ghCalls: string[][] = [];
+  const fixPrompts: string[] = [];
+  let reviews = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      ghOutput,
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return okResult();
+        if (phase === "review") return review(++reviews);
+        fixPrompts.push(readFileSync(options.promptFile ?? "", "utf8"));
+        return fixDone();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  const comments = ghCalls.filter((c) => c[1] === "comment").map((c) => [c[2], c[4]]);
+  return { phases, ghCalls, fixPrompts, comments };
+}
+
+test("by default one fix round: a blocking finding left after it goes to the merge pass, not into a second round", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"));
+  const { phases, comments } = await reviewedRun(config, root, () => fixNeeded("9", "9"));
+  assert.deepEqual(phases, ["implement", "review", "fix", "review"]);
+  assert.equal(comments.length, 1);
+  assert.match(
+    comments[0][1],
+    /Blocking or major review findings left after 1 fix round; left to the merge pass/,
+  );
+});
+
+test("with maxFixRounds 2 there is no second round without a blocking finding", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"), undefined, 2);
+  // Major findings only, before and after the round.
+  const { phases, comments } = await reviewedRun(config, root, () => fixNeeded("9"));
+  assert.deepEqual(phases, ["implement", "review", "fix", "review"]);
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0][0], "9");
+  assert.match(
+    comments[0][1],
+    /Major review findings left after 1 fix round, none of them blocking; left to the merge pass/,
+  );
+});
+
+test("with maxFixRounds 2 the second round takes only the PR with a blocking finding", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"), undefined, 2);
+  const { phases, ghCalls, fixPrompts, comments } = await reviewedRun(config, root, (nth) =>
+    nth === 3 ? reviewDone() : fixNeeded("9 12", "9"),
+  );
+  assert.deepEqual(phases, ["implement", "review", "fix", "review", "fix", "review"]);
+  assert.match(fixPrompts[0], /for pr in 9 12; do gh pr view/);
+  assert.match(fixPrompts[0], /Fix every `blocking` and every `major` finding/);
+  assert.match(fixPrompts[1], /for pr in 9; do gh pr view/);
+  assert.match(fixPrompts[1], /This round runs for those only/);
+  // #12 went to the merge pass after the first round; #9 was fixed and confirmed.
+  assert.deepEqual(
+    ghCalls.filter((c) => c[1] === "ready").map((c) => c[2]),
+    ["12"],
+  );
+  assert.deepEqual(
+    comments.map((c) => c[0]),
+    ["12"],
+  );
+});
+
+// A finding in code the PR does not change (#116): an issue, no code change.
+const OUTSIDE_FINDING = [
+  '<outside-diff pr="9" file="src/dates.ts" title="parseDate accepts month 13">',
+  "src/dates.ts:41 has no range check; `parseDate('2026-13-01')` returns January 2027.",
+  "</outside-diff>",
+].join("\n");
+
+test("a finding outside the PR's diff becomes one needs-triage issue: no fix round, no code change, no duplicate", async () => {
+  const root = makeRepoRoot();
+  // A review after every issue: the same finding comes back in the second review.
+  const config = reviewConfig(root, "issue", join(root, "events.txt"));
+  const created: string[][] = [];
+  const filedBodies: string[] = [];
+  const filed = () =>
+    JSON.stringify(
+      filedBodies.map((body, at) => ({
+        number: 70 + at,
+        body,
+        author: { login: "sandcastle-bot" },
+      })),
+    );
+  const answers: Record<string, (args: string[]) => string> = {
+    "pr list": () => batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]),
+    "issue list": (args) => (args.includes("needs-triage") ? filed() : baseDeps.ghOutput(args)),
+    "issue create": (args) => {
+      created.push(args);
+      filedBodies.push(args[args.indexOf("--body") + 1]);
+      return "https://github.com/o/r/issues/70";
+    },
+  };
+  const ghOutput = (args: string[]): string =>
+    (answers[args.slice(0, 2).join(" ")] ?? baseDeps.ghOutput)(args);
+  const phases: string[] = [];
+  const ghCalls: string[][] = [];
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      gh: (args) => void ghCalls.push(args),
+      ghOutput,
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        phases.push(phase);
+        if (phase === "implement") return issueDoneResult();
+        return {
+          ...reviewDone(),
+          stdout: `review posted\n${OUTSIDE_FINDING}\n${REVIEW_DONE_SIGNAL}`,
+        };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  // Two reviews found it; no fix session ran for it.
+  assert.deepEqual(phases, ["implement", "review", "implement", "review"]);
+  assert.equal(created.length, 1);
+  const [issue] = created;
+  assert.equal(issue[issue.indexOf("--title") + 1], "parseDate accepts month 13");
+  assert.equal(issue[issue.indexOf("--label") + 1], "needs-triage");
+  assert.match(issue[issue.indexOf("--body") + 1], /review of #9, in code that PR does not change/);
+  // The PR is neither handed over nor commented for it.
+  assert.deepEqual(
+    ghCalls.filter((c) => c[0] === "pr" && (c[1] === "comment" || c[1] === "ready")),
+    [],
+  );
+});
+
+test("a finding outside the diff next to findings in it: the issue is filed, the fix round is told to leave it", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"));
+  const created: string[][] = [];
+  const ghOutput = (args: string[]): string => {
+    const verb = args.slice(0, 2).join(" ");
+    if (verb === "issue list" && args.includes("needs-triage")) return "[]";
+    if (verb === "issue create") {
+      created.push(args);
+      return "https://github.com/o/r/issues/70";
+    }
+    return baseDeps.ghOutput(args);
+  };
+  const { phases, fixPrompts } = await reviewedRun(
+    config,
+    root,
+    (nth) =>
+      nth === 1
+        ? { ...fixNeeded("9", "9"), stdout: `${OUTSIDE_FINDING}\n${fixNeeded("9", "9").stdout}` }
+        : reviewDone(),
+    ghOutput,
+  );
+  assert.deepEqual(phases, ["implement", "review", "fix", "review"]);
+  assert.equal(created.length, 1);
+  assert.match(
+    fixPrompts[0],
+    /A finding about code the PR's diff does not change[^\n]*change no code for it/,
+  );
+});
+
+// Model text that leaves the machine (#138): secrets out before it is cut or signed.
+const LEAKED = "ghs_leakedInstallationToken123";
+
+async function withGhToken<T>(token: string, body: () => Promise<T>): Promise<T> {
+  const before = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = token;
+  try {
+    return await body();
+  } finally {
+    process.env.GH_TOKEN = before;
+  }
+}
+
+test("an issue filed for a finding outside the diff carries no secret the loop holds", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"));
+  const created: string[][] = [];
+  const ghOutput = (args: string[]): string => {
+    const verb = args.slice(0, 2).join(" ");
+    if (verb === "issue list" && args.includes("needs-triage")) return "[]";
+    if (verb === "issue create") {
+      created.push(args);
+      return "https://github.com/o/r/issues/70";
+    }
+    return baseDeps.ghOutput(args);
+  };
+  // The token sits where a cut to length would split it: at the end of a long title.
+  const stdout = [
+    `<outside-diff pr="9" file="src/${LEAKED}.ts" title="${"x".repeat(100)} ${LEAKED}">`,
+    `curl -H "Authorization: Bearer ${LEAKED}" fails with 500.`,
+    "</outside-diff>",
+    REVIEW_DONE_SIGNAL,
+  ].join("\n");
+  await withGhToken(LEAKED, () =>
+    reviewedRun(config, root, () => ({ ...reviewDone(), stdout }), ghOutput),
+  );
+  assert.equal(created.length, 1);
+  const sent = created[0].join("\n");
+  assert.doesNotMatch(sent, /ghs_/);
+  assert.match(sent, /Authorization: Bearer \[redacted\]/);
+});
+
+test("the webhook body carries no secret: the model's plan reason and every other text are redacted before signing", async () => {
+  const root = makeRepoRoot();
+  const config = normalizeConfig({
+    review: false,
+    plan: { model: "sonnet" },
+    project: "hookproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+  });
+  const posted: Posted[] = [];
+  // The token ends past the 500 characters the reason is cut to.
+  const reason = `${"because ".repeat(61)}${LEAKED}`;
+  await withGhToken(LEAKED, () =>
+    withHookSecret(() =>
+      unpinned(() =>
+        assert.rejects(
+          runSupervisor(config, root, {
+            ...baseDeps,
+            ...hookDeps,
+            fetch: captureFetch(posted),
+            gh: () => {},
+            ghOutput: batchGhWith([], [["pr list --state open", "[]"]]),
+            backlog: () => ({ ready: [{ number: 3 }, { number: 5 }], tracking: [] }),
+            commitMessage: () => `feat: ${LEAKED}`,
+            runAgent: async (options) =>
+              (options.branchStrategy as { branch: string }).branch === PLAN_BRANCH
+                ? planResult("5 3", reason)
+                : okResult(),
+          }),
+          (e: unknown) => e instanceof ExitError,
+        ),
+      ),
+    ),
+  );
+  const started = posted.find((p) => p.body.typ === "run-started");
+  assert.ok(started);
+  assert.match(String(started.body.plan_duvod), /^because because /);
+  assert.ok(posted.length > 1);
+  for (const p of posted) assert.doesNotMatch(p.raw, /ghs_/, String(p.body.typ));
+});
+
+test("an OTLP header the agent quotes in a finding does not reach the issue, whole or in part", async () => {
+  const root = makeRepoRoot();
+  const config = reviewConfig(root, "run", join(root, "events.txt"));
+  const created: string[][] = [];
+  const ghOutput = (args: string[]): string => {
+    const verb = args.slice(0, 2).join(" ");
+    if (verb === "issue list" && args.includes("needs-triage")) return "[]";
+    if (verb === "issue create") {
+      created.push(args);
+      return "https://github.com/o/r/issues/70";
+    }
+    return baseDeps.ghOutput(args);
+  };
+  const credential = Buffer.from("otlp-user:otlp-pass").toString("base64");
+  const stdout = [
+    '<outside-diff pr="9" file="src/otel.ts" title="exporter logs its headers">',
+    `The log shows Authorization=Basic ${credential} and, decoded for curl, "Authorization: Basic ${credential}".`,
+    "</outside-diff>",
+    REVIEW_DONE_SIGNAL,
+  ].join("\n");
+  const before = process.env.SANDCASTLE_OTLP_HEADER;
+  process.env.SANDCASTLE_OTLP_HEADER = `Authorization=Basic ${credential}`;
+  try {
+    await reviewedRun(config, root, () => ({ ...reviewDone(), stdout }), ghOutput);
+  } finally {
+    if (before === undefined) delete process.env.SANDCASTLE_OTLP_HEADER;
+    else process.env.SANDCASTLE_OTLP_HEADER = before;
+  }
+  assert.equal(created.length, 1);
+  const sent = created[0].join("\n");
+  assert.ok(!sent.includes(credential), sent);
+  assert.match(sent, /The log shows \[redacted\] and/);
+});
+
+// The loop's end on themes that wait for a merge, as the phone gets it by
+// default (#137): needs-human only when no webhook delivered it, and one end
+// message that is a stop, not a finished backlog.
+for (const row of [
+  { name: "with a webhook that delivers", hook: true, expected: ["stopped"] },
+  { name: "without a webhook", hook: false, expected: ["needs-human", "stopped"] },
+]) {
+  test(`a loop that ends waiting for an unmerged PR, default notify selection, ${row.name}`, async () => {
+    const root = makeRepoRoot();
+    const { config, messages } = defaultNotifyConfig(root, {
+      plan: false,
+      maxRuns: 1,
+      ...(row.hook ? { webhook: { url: HOOK_URL, secretKeychainService: "test.hook" } } : {}),
+    });
+    const full = join(root, "full.txt");
+    config.notify = `${config.notify}; printf '%s\\n' "$SANDCASTLE_MESSAGE" >> ${full}`;
+    const posted: Posted[] = [];
+    await withHookSecret(() =>
+      unpinned(() =>
+        assert.rejects(
+          runSupervisor(config, root, {
+            ...baseDeps,
+            ...hookDeps,
+            fetch: captureFetch(posted),
+            gh: () => {},
+            ghOutput: batchGhWith([], UNMERGED_PREDECESSOR),
+            backlog: () => ({ ready: [{ number: 414, predecessors: [413] }], tracking: [] }),
+            commitMessage: () => "",
+            runAgent: async () => assert.fail("no theme is workable"),
+          }),
+          (e: unknown) => e instanceof ExitError && e.code === 0,
+        ),
+      ),
+    );
+    assert.deepEqual(
+      eventLines(messages).map((line) => line.split(" ")[0]),
+      row.expected,
+    );
+    assert.equal(
+      posted.some((p) => p.body.typ === "needs-human"),
+      row.hook,
+    );
+    const text = readFileSync(full, "utf8");
+    assert.match(text, /needs a human, the remaining themes wait for unmerged PRs #419/);
+    assert.doesNotMatch(text, /backlog empty/);
+  });
+}

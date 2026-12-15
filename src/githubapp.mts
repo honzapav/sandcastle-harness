@@ -2,6 +2,7 @@ import { createPrivateKey, sign } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { rememberSecret } from "./secrets.mts";
 
 // The loop's GitHub identity is either a token from the Keychain
 // (`keychain.githubToken`) or the GitHub App of the repo's world
@@ -249,7 +250,11 @@ function takeKey(env: NodeJS.ProcessEnv, app: GithubAppConfig): string {
     throw new Error(
       `${GITHUB_APP_KEY_ENV} is not set; the launcher reads the private key of App ${app.slug} from ${app.privateKeyKeychainService} inside the tmux command`,
     );
-  return normalizePrivateKey(raw);
+  const key = normalizePrivateKey(raw);
+  // No agent gets the key, but an error text of the signing may quote it.
+  rememberSecret(raw);
+  rememberSecret(key);
+  return key;
 }
 
 /**
@@ -277,6 +282,9 @@ export async function startGithubAuth(
   const apply = (): void => {
     writeGhConfig(dir, current.token);
     env.GH_TOKEN = current.token;
+    // A renewed token leaves the one before valid until it expires, and the
+    // agent may still print it: every token issued stays redacted.
+    rememberSecret(current.token);
   };
   apply();
   options.log(

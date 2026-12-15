@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { HarnessConfig } from "./config.mts";
 import type { NotifyEvent } from "./notify.mts";
+import { rememberSecret } from "./secrets.mts";
 import { type SecretPlatform, secretPlatform, secretReadShell } from "./secretstore.mts";
 
 // Loop events as signed JSON POSTs, the second target next to the notify
@@ -55,6 +56,15 @@ export interface LoopEventState {
   /** Issues closed by this loop, `done/total` when the total is known. */
   progress?: string;
   costUsd?: number;
+  /** The batch plan as last made: the themes in the order they are taken. */
+  plan?: string;
+  /** Why the plan has that order. */
+  planReason?: string;
+  /**
+   * Open PRs the loop's remaining themes wait for the merge of: set from the
+   * event that says the loop ends on them (`needs-human`) on.
+   */
+  waitingPrs?: number[];
 }
 
 export interface LoopEventInput {
@@ -87,6 +97,9 @@ export function loopEventBody(
     znacka_behu: ctx.runTag,
     ...(state.progress === undefined ? {} : { postup: state.progress }),
     ...(state.costUsd === undefined ? {} : { cena_usd: state.costUsd }),
+    ...(state.plan === undefined ? {} : { plan: state.plan }),
+    ...(state.planReason === undefined ? {} : { plan_duvod: state.planReason }),
+    ...(state.waitingPrs === undefined ? {} : { ceka_na_pr: state.waitingPrs }),
     ...(input.ok === undefined ? {} : { ok: input.ok }),
     ...(input.reason === undefined ? {} : { duvod: input.reason }),
     cas: at.toISOString(),
@@ -180,6 +193,7 @@ export function startHeartbeat(beat: () => void, options: HeartbeatOptions = {})
 export function takeWebhookSecret(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const secret = env[WEBHOOK_SECRET_ENV];
   delete env[WEBHOOK_SECRET_ENV];
+  rememberSecret(secret);
   return secret || undefined;
 }
 

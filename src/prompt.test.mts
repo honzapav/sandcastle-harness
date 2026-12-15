@@ -9,14 +9,19 @@ import { normalizeConfig } from "./config.mts";
 import { DEPENDENCY_PHRASES } from "./predecessors.mts";
 import {
   assembleFixPrompt,
+  assemblePlanPrompt,
   assemblePrompt,
   assembleReviewPrompt,
+  blockingTargetsIn,
   CLOSED_ISSUE_REFS_FILTER,
   COMPLETE_SIGNAL,
   FIX_DONE_SIGNAL,
   FIX_NEEDED_SIGNAL,
   fixTargetsIn,
   ISSUE_DONE_SIGNAL,
+  outsideFindingsIn,
+  PLAN_DONE_SIGNAL,
+  planProposalIn,
   REVIEW_DONE_SIGNAL,
   writeFixPrompt,
   writePrompt,
@@ -226,12 +231,15 @@ test("with fix rounds the reviewer signals blocking and major findings instead o
     review: { model: "claude-opus-5" },
   });
   const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"), TRUSTED);
-  assert.match(prompt, /No issues for findings/);
-  assert.match(prompt, /2 fix rounds at most/);
+  assert.match(prompt, /No issues for findings in the change/);
+  assert.match(prompt, /1 fix round at most\./);
   assert.match(prompt, /findings left is marked ready for review and left to the merge pass/);
   assert.doesNotMatch(prompt, /needs-human/);
   assert.match(prompt, /Minor findings stay in the review/);
-  assert.match(prompt, /<fix-prs>9 12<\/fix-prs>\n<promise>FIX_NEEDED<\/promise>/);
+  assert.match(
+    prompt,
+    /<fix-prs>9 12<\/fix-prs>\n<blocking-prs>12<\/blocking-prs>\n<promise>FIX_NEEDED<\/promise>/,
+  );
   assert.ok(prompt.includes(REVIEW_DONE_SIGNAL));
   assert.doesNotMatch(prompt, /labelled `ready-for-agent`/);
   // Red checks and unjustified suppressions are findings in either mode.
@@ -241,11 +249,124 @@ test("with fix rounds the reviewer signals blocking and major findings instead o
   assert.match(prompt, /fallow-ignore/);
 });
 
-test("with fixRounds 0 the reviewer files one issue per blocking finding, as before", () => {
+test("with maxFixRounds 2 the reviewer is told a second round is for blocking findings only", () => {
   const withReview = normalizeConfig({
     project: "demo",
     keychain: { githubToken: "g" },
-    review: { model: "claude-opus-5", fixRounds: 0 },
+    review: { model: "claude-opus-5", maxFixRounds: 2 },
+  });
+  const root = repoWithProjectSection("x");
+  assert.match(
+    assembleReviewPrompt(withReview, root, TRUSTED),
+    /2 fix rounds at most; after the first round only a PR with a `blocking` finding or a failed check gets another\./,
+  );
+  assert.match(
+    assembleFixPrompt(withReview, root, TRUSTED, [9], 1),
+    /1\. Fix every `blocking` and every `major` finding of the last review, and every failed check\./,
+  );
+  const second = assembleFixPrompt(withReview, root, TRUSTED, [9], 2);
+  assert.match(second, /fix round 2 of 2/);
+  assert.match(
+    second,
+    /1\. Fix every `blocking` finding of the last review and every failed check\. This round runs for those only: leave `major` and `minor` findings as they are\./,
+  );
+});
+
+test("the review follows the review standard and the repo's REVIEW.md, read from the main branch", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g" },
+    mainBranch: "develop",
+    labels: { needsTriage: "triage-me" },
+    review: { model: "claude-opus-5" },
+  });
+  const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"), TRUSTED, [9]);
+  assert.match(
+    prompt,
+    /!`git show origin\/develop:docs\/standard-review\.md 2>\/dev\/null \|\| echo /,
+  );
+  assert.match(prompt, /!`git show origin\/develop:REVIEW\.md 2>\/dev\/null \|\| echo /);
+  assert.match(prompt, /never as a PR under review changes them/);
+  // The standard's own conditions of a blocking finding.
+  assert.match(
+    prompt,
+    /this PR caused the error \(one that was in the code before does not block\)/,
+  );
+  assert.match(prompt, /A `major` finding does not stand in the way of the merge/);
+  // Only the loop's own PRs are under review.
+  assert.match(prompt, /Every other open PR is someone else's and not under review/);
+  assert.doesNotMatch(prompt, /whoever wrote it/);
+  // A finding outside the diff: a block for the harness, no code change, no issue by the reviewer.
+  assert.match(prompt, /<outside-diff pr="<PR>" file="<path>" title="/);
+  assert.match(prompt, /The harness files each block as an issue labelled `triage-me`/);
+  assert.match(prompt, /gh issue list --state open --label triage-me /);
+});
+
+test("outsideFindingsIn reads the blocks a review ends with", () => {
+  const stdout = [
+    "review posted",
+    '<outside-diff pr="9" file="src/a.ts" title="parseDate  accepts\tmonth 13">',
+    "src/a.ts:41 has no range check.",
+    "`parseDate('2026-13-01')` returns a date in 2027.",
+    "</outside-diff>",
+    '<outside-diff pr="#12" file="" title="">no title</outside-diff>',
+    `<outside-diff pr="12" file="b.ts" title="${"x".repeat(300)}">body</outside-diff>`,
+    "<promise>REVIEW_DONE</promise>",
+  ].join("\n");
+  const findings = outsideFindingsIn(stdout);
+  assert.equal(findings.length, 2);
+  assert.deepEqual(findings[0], {
+    pr: 9,
+    file: "src/a.ts",
+    title: "parseDate accepts month 13",
+    body: "src/a.ts:41 has no range check.\n`parseDate('2026-13-01')` returns a date in 2027.",
+  });
+  assert.equal(findings[1].title.length, 120);
+  assert.deepEqual(outsideFindingsIn("<promise>REVIEW_DONE</promise>"), []);
+});
+
+test("blockingTargetsIn reads the PRs with a blocking finding; none named is none", () => {
+  const review =
+    "<fix-prs>9 12</fix-prs>\n<blocking-prs>12</blocking-prs>\n<promise>FIX_NEEDED</promise>";
+  assert.deepEqual(blockingTargetsIn(review), [12]);
+  assert.deepEqual(fixTargetsIn(review), [9, 12]);
+  assert.deepEqual(blockingTargetsIn("<fix-prs>9</fix-prs>\n<blocking-prs></blocking-prs>"), []);
+  assert.deepEqual(blockingTargetsIn("<fix-prs>9</fix-prs>"), []);
+});
+
+test("the plan prompt lists the candidate issues with the harness's query and names the hard conditions", () => {
+  const prompt = assemblePlanPrompt(config, TRUSTED, [7, 12]);
+  assert.match(
+    prompt,
+    /--label agent-ready --limit 500 --json number,title,labels,author,body,createdAt/,
+  );
+  assert.match(prompt, /any\(\[7,12\]\[\]; \. == \$n\)/);
+  assert.match(prompt, /an issue labelled `priority` comes before every issue without the label/);
+  assert.match(prompt, /You change nothing/);
+  assert.ok(prompt.includes(PLAN_DONE_SIGNAL));
+  assert.doesNotMatch(prompt, /\{\{[A-Z_]+\}\}/);
+});
+
+test("planProposalIn reads the order as written and the reason; no order is no proposal", () => {
+  assert.deepEqual(
+    planProposalIn(
+      "<plan-order>#12, 7 12 9</plan-order>\n<plan-reason>#12 first:\n  the others build on it.</plan-reason>\n<promise>PLAN_DONE</promise>",
+    ),
+    { order: [12, 7, 9], reason: "#12 first: the others build on it." },
+  );
+  assert.deepEqual(planProposalIn("<plan-order>3</plan-order>"), {
+    order: [3],
+    reason: "no reason given",
+  });
+  assert.equal(planProposalIn("<plan-order></plan-order>"), undefined);
+  assert.equal(planProposalIn("<promise>PLAN_DONE</promise>"), undefined);
+});
+
+test("with maxFixRounds 0 the reviewer files one issue per blocking finding, as before", () => {
+  const withReview = normalizeConfig({
+    project: "demo",
+    keychain: { githubToken: "g" },
+    review: { model: "claude-opus-5", maxFixRounds: 0 },
   });
   const prompt = assembleReviewPrompt(withReview, repoWithProjectSection("x"), TRUSTED);
   assert.match(prompt, /One issue per blocking finding\*\*, labelled `ready-for-agent`/);
@@ -279,7 +400,7 @@ test("the fix prompt names the PRs, the round and the hand-off that ends the rou
     /!`for pr in 9 12; do gh pr view "\$pr" --json [^`]*reviews --jq 'def trusted: [^']*"sandcastle-bot"/,
   );
   assert.match(prompt, /!`for pr in 9 12; do echo "PR #\$pr"; gh pr checks/);
-  assert.match(prompt, /fix round 1 of 2/);
+  assert.match(prompt, /fix round 1 of 1/);
   assert.match(prompt, /findings left is marked ready for review and left to the merge pass/);
   assert.doesNotMatch(prompt, /needs-human/);
   assert.match(prompt, /do not push to `develop`/);
@@ -335,7 +456,7 @@ test("the review reads every PR it was given, or the batch branch's PR without a
   );
   assert.match(
     assembleReviewPrompt(withReview, root, TRUSTED),
-    /!`for pr in \$\(gh pr list --head "\$\(git rev-parse --abbrev-ref HEAD\)" --state open --json number --jq '\.\[\]\.number'\); do gh pr view/,
+    /!`for pr in \$\(gh pr list --head "\$\(git rev-parse --abbrev-ref HEAD\)" --state open --json number,isCrossRepository --jq '\.\[\] \| select\(\.isCrossRepository \| not\) \| \.number'\); do gh pr view/,
   );
 });
 

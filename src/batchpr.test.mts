@@ -48,7 +48,22 @@ const batch = {
 
 test("finds the open PR of the batch branch", () => {
   const { gh, calls } = fakeGh([
-    ["pr list", '[{"number":9,"url":"https://github.com/honzapav/portuni/pull/9","isDraft":true}]'],
+    [
+      "pr list",
+      // A fork's branch of the same name comes first: it is not the batch's PR.
+      JSON.stringify([
+        {
+          number: 31,
+          url: "https://github.com/honzapav/portuni/pull/31",
+          isCrossRepository: true,
+        },
+        {
+          number: 9,
+          url: "https://github.com/honzapav/portuni/pull/9",
+          isCrossRepository: false,
+        },
+      ]),
+    ],
   ]);
   assert.deepEqual(findBatchPr(gh, batch.branch), {
     number: 9,
@@ -62,10 +77,17 @@ test("finds the open PR of the batch branch", () => {
     "--state",
     "open",
     "--limit",
-    "1",
+    "100",
     "--json",
-    "number,url",
+    "number,url,isCrossRepository",
   ]);
+  const forkOnly = fakeGh([
+    [
+      "pr list",
+      '[{"number":31,"url":"https://github.com/honzapav/portuni/pull/31","isCrossRepository":true}]',
+    ],
+  ]);
+  assert.equal(findBatchPr(forkOnly.gh, batch.branch), undefined);
   assert.equal(findBatchPr(fakeGh([["pr list", "[]"]]).gh, batch.branch), undefined);
   assert.equal(findBatchPr(fakeGh([["pr list", "not json"]]).gh, batch.branch), undefined);
 });

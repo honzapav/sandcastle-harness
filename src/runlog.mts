@@ -16,7 +16,7 @@ export const PROMPTS_DIR = ".sandcastle/logs/prompts";
 /** Bumped when a field changes meaning or goes away; new fields do not bump it. */
 export const RUN_RECORD_SCHEMA = 1;
 
-export type AgentPhase = "implement" | "review" | "fix";
+export type AgentPhase = "implement" | "review" | "fix" | "plan";
 
 export interface LoopStartRecord {
   type: "loop-start";
