@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { HarnessConfig } from "./config.mts";
-import type { Notifier, NotifyEvent } from "./notify.mts";
+import type { NotifyEvent } from "./notify.mts";
 import { type SecretPlatform, secretPlatform, secretReadShell } from "./secretstore.mts";
 
 // Loop events as signed JSON POSTs, the second target next to the notify
@@ -105,8 +105,8 @@ export interface WebhookOptions {
 }
 
 export interface Webhook {
-  /** Signs and POSTs the body after every earlier post; never rejects. */
-  post(body: Record<string, unknown>): Promise<void>;
+  /** Signs and POSTs the body after every earlier post; never rejects. True when the receiver took it. */
+  post(body: Record<string, unknown>): Promise<boolean>;
 }
 
 export function createWebhook(
@@ -118,9 +118,9 @@ export function createWebhook(
   const doFetch = options.fetch ?? fetch;
   // One post at a time: the receiver drops an event older than the last one
   // it took, so a heartbeat overtaking a terminal event would lose that event.
-  let queue: Promise<void> = Promise.resolve();
+  let queue: Promise<boolean> = Promise.resolve(true);
 
-  async function deliver(url: string, secret: string, raw: string): Promise<void> {
+  async function deliver(url: string, secret: string, raw: string): Promise<boolean> {
     try {
       const response = await doFetch(url, {
         method: "POST",
@@ -133,29 +133,19 @@ export function createWebhook(
       });
       await response.body?.cancel();
       if (!response.ok) warn(`webhook failed (HTTP ${response.status}); the loop continues.`);
+      return response.ok;
     } catch (e) {
       warn(`webhook failed (${(e as Error).message}); the loop continues.`);
+      return false;
     }
   }
 
   return {
     post(body) {
-      if (!target) return Promise.resolve();
+      if (!target) return Promise.resolve(false);
       const raw = JSON.stringify(body);
       queue = queue.then(() => deliver(target.url, target.secret, raw));
       return queue;
-    },
-  };
-}
-
-/** Sends every event to the notify command and to `emit`, both awaited; neither rejects. */
-export function withWebhook(
-  notifier: Notifier,
-  emit: (event: NotifyEvent, message: string, run: string) => Promise<void>,
-): Notifier {
-  return {
-    send: async (event, message, run) => {
-      await Promise.all([notifier.send(event, message, run), emit(event, message, run)]);
     },
   };
 }
