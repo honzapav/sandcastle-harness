@@ -86,7 +86,7 @@ function sandboxSecretsLine(config: HarnessConfig): string {
 function timeCapLine(config: HarnessConfig): string {
   return config.maxHours === undefined
     ? `Time cap: off (no 'maxHours' in the config; maxRuns=${config.maxRuns} caps attempts, not time).`
-    : `Time cap: maxHours=${config.maxHours}, the loop stops at the deadline instead of starting or waiting for another run.`;
+    : `Time cap: maxHours=${config.maxHours}, the loop stops at the deadline instead of starting another run; a usage limit wait starts the deadline again.`;
 }
 
 function accountsLine(config: HarnessConfig, ctx: CheckContext): string {

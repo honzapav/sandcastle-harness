@@ -822,8 +822,11 @@ export async function runSupervisor(
   );
   notifierReady = true;
   // Wall-clock deadline: maxRuns caps attempts, this caps time, so a loop
-  // stretched by limit waits and backoffs cannot run for days unnoticed.
-  const deadline = config.maxHours === undefined ? Infinity : now() + config.maxHours * 3_600_000;
+  // stretched by failure backoffs cannot run for days unnoticed. A usage
+  // limit wait does not use it up: after the reset the deadline starts again.
+  const deadlineFrom = (start: number): number =>
+    config.maxHours === undefined ? Infinity : start + config.maxHours * 3_600_000;
+  let deadline = deadlineFrom(now());
   // maxRuns caps the runs of one theme; a new theme gets its own.
   let lastRun = config.maxRuns;
   let lastRunId = `0/${lastRun}`;
@@ -1120,8 +1123,8 @@ export async function runSupervisor(
    * The account the next agent call runs on. The current one unless a window
    * is at switchAccountAt or it is set aside; then the next account in order,
    * and when every account is out, a wait for the earliest reset. Never
-   * returns on an account that is out. Exits at the deadline, after seven
-   * waits in a row, and when no account is left.
+   * returns on an account that is out. Exits after seven waits in a row and
+   * when no account is left; a wait restarts the maxHours deadline.
    */
   async function ensureAccount(notify: Notify): Promise<Account> {
     setAsideNearLimit(pool.current);
@@ -1177,7 +1180,6 @@ export async function runSupervisor(
       exit(1);
     }
     const waitMs = Math.max(pick.until - now(), 0);
-    if (await deadlineReached(waitMs)) exit(1);
     const out = pool.accounts
       .filter((account) => !account.disabled)
       .map((account) => `${account.name}: ${account.reason ?? "out"}`)
@@ -1190,6 +1192,12 @@ export async function runSupervisor(
     await notify("limit-wait", waitMessage);
     await wait(waitMs);
     pool.release(pick.account);
+    deadline = deadlineFrom(now());
+    if (config.maxHours !== undefined) {
+      log(
+        `Limit reset: maxHours=${config.maxHours} starts again, deadline=${new Date(deadline).toISOString()}.`,
+      );
+    }
   }
 
   /**
