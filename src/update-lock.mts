@@ -76,7 +76,7 @@ interface Holder {
   pid: number;
   at: number;
   token: string;
-  /** When the process started, as `ps -o lstart=` prints it. Absent: pid only. */
+  /** When the process started (processStartedAt). Absent or empty: pid only. */
   started?: string;
 }
 
@@ -100,11 +100,45 @@ export function processAlive(pid: number): boolean {
 }
 
 /**
- * When the process started (`ps -o lstart=`, whitespace collapsed), or
- * undefined when it does not exist or ps cannot say. The same pid with another
- * start time is another process.
+ * Linux: `<boot id>:<start time>` of the process, the start time in clock
+ * ticks since boot (field 22 of /proc/<pid>/stat). Exact and the same at
+ * every read, where `ps -o lstart=` there is worked out from the uptime and
+ * can differ by a second between two calls. Undefined when the process does
+ * not exist or /proc cannot say.
  */
-export function processStartedAt(pid: number): string | undefined {
+export function procStartedAt(pid: number, procRoot = "/proc"): string | undefined {
+  try {
+    const stat = readFileSync(join(procRoot, String(pid), "stat"), "utf8");
+    // The command name (field 2) is in parentheses and may hold spaces and
+    // parentheses itself: the fields are counted from the last `)`.
+    const close = stat.lastIndexOf(")");
+    const ticks =
+      close < 0
+        ? undefined
+        : stat
+            .slice(close + 1)
+            .trim()
+            .split(/\s+/)[19];
+    const bootId = readFileSync(join(procRoot, "sys/kernel/random/boot_id"), "utf8").trim();
+    if (ticks === undefined || !/^[0-9]+$/.test(ticks) || bootId === "") return undefined;
+    return `${bootId}:${ticks}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * When the process started, or undefined when it does not exist or the
+ * system cannot say: on Linux from /proc (procStartedAt), elsewhere what
+ * `ps -o lstart=` prints, whitespace collapsed. The same pid with another
+ * start is another process. templates/bootstrap.sh writes the same value
+ * (`lock_started`).
+ */
+export function processStartedAt(
+  pid: number,
+  system: { platform?: string; procRoot?: string } = {},
+): string | undefined {
+  if ((system.platform ?? process.platform) === "linux") return procStartedAt(pid, system.procRoot);
   try {
     const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8",
@@ -119,8 +153,9 @@ export function processStartedAt(pid: number): string | undefined {
 }
 
 /**
- * Whether the process a record names (pid and, when recorded, its start time)
- * is still that process. When ps cannot say, the pid decides.
+ * Whether the process a record names (pid and, when recorded, its start) is
+ * still that process. When the start is not on record (absent or empty) or
+ * the system cannot say it now, the pid decides.
  */
 export function sameProcessAlive(
   record: { pid: number; started?: string },
@@ -128,9 +163,9 @@ export function sameProcessAlive(
   startedAt: (pid: number) => string | undefined = processStartedAt,
 ): boolean {
   if (!alive(record.pid)) return false;
-  if (record.started === undefined) return true;
+  if (record.started === undefined || record.started === "") return true;
   const now = startedAt(record.pid);
-  return now === undefined || now === record.started;
+  return now === undefined || now === "" || now === record.started;
 }
 
 function highestGeneration(dir: string): number {
@@ -230,7 +265,7 @@ export function acquireDirLock(dir: string, options: DirLockOptions = {}): DirLo
     ...options,
   };
   mkdirSync(dir, { recursive: true });
-  const started = o.startedAt(o.pid);
+  const started = o.startedAt(o.pid) || undefined;
   const holder: Holder = {
     pid: o.pid,
     at: o.now(),

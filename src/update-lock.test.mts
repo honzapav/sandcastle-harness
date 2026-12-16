@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,6 +19,8 @@ import {
   LockLostError,
   LockTimeoutError,
   processStartedAt,
+  procStartedAt,
+  sameProcessAlive,
   UPDATE_LOCK_PATH,
   withDirLock,
   withUpdateLock,
@@ -235,4 +244,65 @@ test("a lock taken by another program is adopted by its generation and released 
   // A generation that is not the highest any more, or was released, is not adopted.
   assert.equal(adoptDirLock(dir, taken.generation), undefined);
   assert.equal(adoptDirLock(dir, 99), undefined);
+});
+
+// Linux: ps derives the start time from the uptime and can be a second off
+// between two calls. The kernel's own numbers are exact.
+
+function fakeProc(pid: number, stat: string | null, bootId = "3f0c6a4e-boot"): string {
+  const root = makeDir();
+  mkdirSync(join(root, "sys/kernel/random"), { recursive: true });
+  writeFileSync(join(root, "sys/kernel/random/boot_id"), `${bootId}\n`);
+  if (stat !== null) {
+    mkdirSync(join(root, String(pid)));
+    writeFileSync(join(root, String(pid), "stat"), stat);
+  }
+  return root;
+}
+
+// Fields 3 to 22 of /proc/<pid>/stat; the last is the start time in clock ticks since boot.
+const STAT_TAIL = "S 1 4242 4242 0 -1 4194304 100 0 0 0 5 3 0 0 20 0 1 0 987654";
+
+test("on Linux a process is told by the boot id and its start in clock ticks, read from /proc", () => {
+  const root = fakeProc(4242, `4242 (node) ${STAT_TAIL} 1000 2000\n`);
+  assert.equal(procStartedAt(4242, root), "3f0c6a4e-boot:987654");
+  // A command name may hold spaces and parentheses.
+  const odd = fakeProc(4242, `4242 (tmux: server (1) x) ${STAT_TAIL} 1000\n`);
+  assert.equal(procStartedAt(4242, odd), "3f0c6a4e-boot:987654");
+  assert.equal(procStartedAt(4243, root), undefined);
+  assert.equal(procStartedAt(4242, fakeProc(4242, "garbage")), undefined);
+  // processStartedAt goes that way when told the machine is Linux.
+  assert.equal(
+    processStartedAt(4242, { platform: "linux", procRoot: root }),
+    "3f0c6a4e-boot:987654",
+  );
+  assert.equal(processStartedAt(4243, { platform: "linux", procRoot: root }), undefined);
+});
+
+test("a record with an empty start time is one whose start is not known: the pid decides", () => {
+  const record = { pid: 4242, started: "" };
+  assert.equal(
+    sameProcessAlive(
+      record,
+      () => true,
+      () => "Wed Dec 16 10:00:00 2026",
+    ),
+    true,
+  );
+  assert.equal(
+    sameProcessAlive(
+      record,
+      () => false,
+      () => "Wed Dec 16 10:00:00 2026",
+    ),
+    false,
+  );
+  // And a holder written that way keeps the lock.
+  const dir = join(makeDir(), "lock");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "1.json"),
+    JSON.stringify({ pid: process.pid, at: Date.now(), token: "bash", started: "" }),
+  );
+  assert.throws(() => acquireDirLock(dir, { timeoutMs: 0, pause: noPause }), LockTimeoutError);
 });

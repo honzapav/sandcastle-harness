@@ -57,18 +57,12 @@ import {
   startedLines,
   stopRunVars,
 } from "./launch.mts";
-import { checkMainTree, MainTreeError } from "./main-tree.mts";
+import { checkMainTree } from "./main-tree.mts";
 import { createNotifier, type NotifyEvent } from "./notify.mts";
 import { notifyCommandFor } from "./notifygate.mts";
 import { type RunPaths, runPaths } from "./run-dir.mts";
-import { DEFAULT_RUN_ID, RunIdError, takeRunId } from "./run-id.mts";
-import {
-  RunPortsError,
-  reservedRunPorts,
-  reserveRunPorts,
-  runEnv,
-  withRunEnv,
-} from "./run-ports.mts";
+import { DEFAULT_RUN_ID, takeRunId } from "./run-id.mts";
+import { reservedRunPorts, reserveRunPorts, runEnv, withRunEnv } from "./run-ports.mts";
 import { writeStartMarker } from "./run-state.mts";
 import {
   keepAwakePrefix,
@@ -78,10 +72,9 @@ import {
   secretValue,
 } from "./secretstore.mts";
 import {
-  InstallError,
+  exitCodeFor,
   launcherAdoptsLock,
   RETRYABLE_EXIT_CODE,
-  RetryableStartError,
   updateForUnreadableConfig,
   updateSharedClone,
 } from "./start-update.mts";
@@ -90,8 +83,6 @@ import {
   adoptDirLock,
   type DirLock,
   IMAGE_LOCK_PATH,
-  LockLostError,
-  LockTimeoutError,
   UPDATE_LOCK_ENV,
   UPDATE_LOCK_PATH,
   withDirLock,
@@ -840,26 +831,15 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
-  // Nothing is wrong with the repo: another start holds a lock, or runs are
-  // going on. The caller starts again later.
-  if (
-    e instanceof RetryableStartError ||
-    e instanceof LockTimeoutError ||
-    e instanceof LockLostError
-  ) {
-    console.error(`${e.message}\nNot started; start again later (exit ${RETRYABLE_EXIT_CODE}).`);
-    process.exit(RETRYABLE_EXIT_CODE);
-  }
-  if (
-    e instanceof StartError ||
-    e instanceof ConfigError ||
-    e instanceof MainTreeError ||
-    e instanceof RunIdError ||
-    e instanceof RunPortsError ||
-    e instanceof InstallError
-  ) {
-    console.error(e.message);
-    process.exit(1);
-  }
-  throw e;
+  const code = exitCodeFor(e);
+  if (code === undefined) throw e;
+  const message = (e as Error).message;
+  // Nothing is wrong with the repo: another start holds a lock, runs are
+  // going on, or no ports are left. The caller starts again later.
+  console.error(
+    code === RETRYABLE_EXIT_CODE
+      ? `${message}\nNot started; start again later (exit ${RETRYABLE_EXIT_CODE}).`
+      : message,
+  );
+  process.exit(code);
 });

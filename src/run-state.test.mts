@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { activeRuns } from "./active-runs.mts";
+import { activeRuns, sessionsIn } from "./active-runs.mts";
 import { liveStartMarker, STARTS_DIR, startingRunIds, writeStartMarker } from "./run-state.mts";
 
 const repo = (): string => mkdtempSync(join(tmpdir(), "run-state-"));
@@ -62,9 +62,68 @@ test("the runs of a repo that are going on: a tmux session, or a start that has 
   ]);
   // A config that cannot be read gives no project: the starts are still seen.
   assert.deepEqual(
-    activeRuns({ repoRoot: root, probe: { alive: () => true, startedAt: at(T1) } }).map(
-      (run) => `${run.runId} ${run.state}`,
-    ),
+    activeRuns({
+      repoRoot: root,
+      probe: { alive: () => true, startedAt: at(T1) },
+      cloneSessions: () => [],
+    }).map((run) => `${run.runId} ${run.state}`),
     ["r2 starting", "r9 starting"],
   );
+});
+
+test("a numbered run whose supervisor is still finishing after its session is gone counts as stopping", () => {
+  const root = repo();
+  mkdirSync(join(root, ".sandcastle/runs/r4"), { recursive: true });
+  mkdirSync(join(root, ".sandcastle/runs/r5"), { recursive: true });
+  mkdirSync(join(root, ".sandcastle/runs/r6"), { recursive: true });
+  writeFileSync(
+    join(root, ".sandcastle/runs/r4/resources.json"),
+    JSON.stringify({ runId: "r4", pid: 4242, pidStartedAt: T1 }),
+  );
+  // Its pid went to another process since: that supervisor is over.
+  writeFileSync(
+    join(root, ".sandcastle/runs/r5/resources.json"),
+    JSON.stringify({ runId: "r5", pid: 4343, pidStartedAt: T2 }),
+  );
+  // r6 has no record (a harness before the record, or a start that never got that far).
+  const runs = activeRuns({
+    repoRoot: root,
+    project: "shop",
+    sessionAlive: () => false,
+    probe: { alive: () => true, startedAt: at(T1) },
+  });
+  assert.deepEqual(runs, [
+    { runId: "r4", state: "stopping", session: "sandcastle-shop-r4", pid: 4242 },
+  ]);
+});
+
+test("without a project name the runs are found by what belongs to this clone: its starts, its supervisors, its tmux sessions", () => {
+  const root = repo();
+  mkdirSync(join(root, ".sandcastle/runs/r4"), { recursive: true });
+  writeFileSync(
+    join(root, ".sandcastle/runs/r4/resources.json"),
+    JSON.stringify({ runId: "r4", pid: 4242, pidStartedAt: T1 }),
+  );
+  writeStartMarker(root, "r9", { pid: 4343, startedAt: at(T1) });
+  const runs = activeRuns({
+    repoRoot: root,
+    probe: { alive: () => true, startedAt: at(T1) },
+    cloneSessions: () => ["sandcastle-shop", "sandcastle-shop-r2"],
+  });
+  assert.deepEqual(
+    runs.map((run) => `${run.runId} ${run.state} ${run.session}`),
+    ["r0 running sandcastle-shop", "r2 running sandcastle-shop-r2", "r4 stopping ", "r9 starting "],
+  );
+});
+
+test("the tmux sessions of a clone are the sandcastle ones whose session started in it", () => {
+  const listed = [
+    "sandcastle-shop\t/repos/shop",
+    "sandcastle-shop-r2\t/repos/shop",
+    "sandcastle-blog\t/repos/blog",
+    "other\t/repos/shop",
+    "",
+  ].join("\n");
+  assert.deepEqual(sessionsIn(listed, "/repos/shop"), ["sandcastle-shop", "sandcastle-shop-r2"]);
+  assert.deepEqual(sessionsIn("", "/repos/shop"), []);
 });

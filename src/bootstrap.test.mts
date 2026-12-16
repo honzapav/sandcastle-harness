@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { acquireDirLock, adoptDirLock } from "./update-lock.mts";
+import { acquireDirLock, adoptDirLock, processStartedAt } from "./update-lock.mts";
 
 // templates/bootstrap.sh is the one command a clean clone is driven with, so
 // both of its paths (harness installed, harness missing) are exercised here
@@ -185,4 +185,74 @@ test("the install runs with the lock held, and a failed install lets it go", () 
   assert.equal(readFileSync(probe, "utf8").trim(), "0");
   assert.equal(existsSync(join(fixture.lock, "1.released")), true);
   assert.doesNotThrow(() => acquireDirLock(fixture.lock, { timeoutMs: 0 })());
+});
+
+/** `lock_started <pid>` of the template, run on its own with the given shell variables. */
+function lockStarted(pid: number, vars: string): string {
+  const script = readFileSync(TEMPLATE, "utf8");
+  const fn = script.slice(script.indexOf("lock_started() {"), script.indexOf("lock_highest() {"));
+  const result = spawnSync(
+    "bash",
+    ["-c", `set -euo pipefail\n${vars}\n${fn}\nlock_started ${pid}`],
+    {
+      encoding: "utf8",
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+
+test("bash and the launcher write the same start time for a process, on Linux from /proc", () => {
+  const proc = mkdtempSync(join(tmpdir(), "bootstrap-proc-"));
+  mkdirSync(join(proc, "sys/kernel/random"), { recursive: true });
+  mkdirSync(join(proc, "4242"));
+  writeFileSync(join(proc, "sys/kernel/random/boot_id"), "3f0c6a4e-boot\n");
+  writeFileSync(
+    join(proc, "4242/stat"),
+    "4242 (tmux: server (1) x) S 1 4242 4242 0 -1 4194304 100 0 0 0 5 3 0 0 20 0 1 0 987654 1000 2000\n",
+  );
+  const linux = `LOCK_OS=Linux\nLOCK_PROC=${proc}`;
+  assert.equal(lockStarted(4242, linux), "3f0c6a4e-boot:987654");
+  assert.equal(
+    lockStarted(4242, linux),
+    processStartedAt(4242, { platform: "linux", procRoot: proc }),
+  );
+  // A process that is not there: nothing, and no error.
+  assert.equal(lockStarted(4243, linux), "");
+  // Elsewhere both ask ps.
+  if (process.platform !== "linux")
+    assert.equal(
+      lockStarted(process.pid, "LOCK_OS=Darwin\nLOCK_PROC=/proc"),
+      processStartedAt(process.pid),
+    );
+});
+
+test("when the start time of the process cannot be read, the record has no start time rather than an empty one", (t) => {
+  // On Linux the start time comes from /proc, which a test cannot take away.
+  if (process.platform === "linux") return t.skip("ps is not asked on Linux");
+  const fixture = repo({ launcher: true, adoptsLock: true });
+  // A ps that says nothing.
+  executable(join(fixture.bootstrap, "..", "..", "bin", "ps"), "#!/bin/sh\nexit 1\n");
+  const result = run(fixture, ["start"]);
+  assert.equal(result.status, 0, result.stderr);
+  const holder = JSON.parse(readFileSync(join(fixture.lock, "1.json"), "utf8"));
+  assert.equal("started" in holder, false);
+  assert.ok(Number.isInteger(holder.pid));
+});
+
+test("a lock file that cannot be created is an error after the wait, not an endless loop", () => {
+  const fixture = repo({ launcher: true });
+  executable(
+    join(fixture.bootstrap, "..", "..", "bin", "ln"),
+    "#!/bin/sh\necho 'ln: Operation not permitted' >&2\nexit 1\n",
+  );
+  const result = spawnSync("bash", [fixture.bootstrap, "start"], {
+    encoding: "utf8",
+    env: { ...fixture.env, SANDCASTLE_LOCK_WAIT_SECONDS: "1" },
+    timeout: 20_000,
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /could not be created/);
+  assert.match(result.stderr, /Operation not permitted/);
+  assert.deepEqual(logLines(fixture.log), []);
 });

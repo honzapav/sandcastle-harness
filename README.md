@@ -850,15 +850,25 @@ up) until its session ends. While any run of the repo is going on:
   pulled config, and prints `Harness update pending: ...` when a newer
   harness waits; it is installed by the first start after every run of the
   repo has ended.
-- a second start of the same run id is refused.
+- a second start of the same run id is refused. So is a start of a numbered
+  run whose last supervisor is still finishing after a `stop` (its
+  `hostPostStop` is running).
 - in a repo with `hostPreStart`/`hostPostStop` and without `perRunDatabase`,
-  a numbered start is refused: the runs would share one stack.
+  a start is refused while another run is going on, numbered or not: the
+  runs would share one stack.
 
 A start that cannot go on now but can simply be repeated exits with **75**:
 the update lock did not come free in time (`SANDCASTLE_LOCK_WAIT_SECONDS`,
-default 900), the same run is already starting, one of the refusals above, or
-a config the installed harness cannot read while a run is going on. Exit 1
-is an error that a retry does not fix.
+default 900), the same run is already starting or still stopping, one of the
+refusals above, no free ports left in `runPorts`, or a config the installed
+harness cannot read while a run is going on. Exit 1 is an error that a retry
+does not fix.
+
+Whoever starts runs (the Dispatcher, a script) starts them through
+`./.sandcastle/bootstrap.sh`, not through
+`.sandcastle/node_modules/.bin/sandcastle-loop`: only `bootstrap.sh` holds the
+update lock while the launcher's files are read, so a start called directly
+can load half of an install another start is replacing.
 
 A repo whose loop needs a database gives each run its own. The launcher
 reserves a database port and the ten ports after it from `runPorts`, never
@@ -890,7 +900,7 @@ gets the same ports again, and `stop` reads them there:
 (`SANDCASTLE_RUN_ID=r0`); without it such a start reserves nothing and
 passes none. In a repo without `perRunDatabase` every run shares the one
 stack of `hostPreStart`, and the `hostPostStop` of any of them takes it down:
-a numbered start is refused there while another run is going on.
+a start is refused there while another run is going on.
 
 ### Claude accounts and limits
 
