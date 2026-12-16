@@ -217,6 +217,13 @@ export interface EgressOptions {
    * A network that already exists keeps the labels it was created with.
    */
   labels?: Record<string, string>;
+  /**
+   * A numbered run: a network of this name that exists must carry exactly
+   * these labels, or the start fails. Two runs on one internal network
+   * could reach each other's proxy, and a cleanup would not know whose it
+   * is. Run r0 goes on using the network its project always had.
+   */
+  requireLabels?: boolean;
   /** Refusal log, relative to repoRoot; default EGRESS_LOG_PATH (run r0). */
   logPath?: string;
   /** egress.hostPorts, resolved (resolveHostPorts); empty or unset: no forwarding, no host-gateway entry. */
@@ -252,12 +259,35 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
   // `<network id>/<container id>` of the containers already found attached.
   const attached = new Set<string>();
 
+  // Before the proxy of this name is replaced: it would be the other run's too.
+  const assertOwnNetwork = (inspected: string): void => {
+    let found: Record<string, unknown> = {};
+    let name: unknown;
+    try {
+      const parsed = JSON.parse(inspected) as { Name?: unknown; Labels?: unknown }[];
+      name = parsed[0]?.Name;
+      const labels = parsed[0]?.Labels;
+      if (labels && typeof labels === "object") found = labels as Record<string, unknown>;
+    } catch {
+      // Not an answer to judge by: not known to be this run's.
+    }
+    const wanted = Object.entries(options.labels ?? {});
+    if (name === network && wanted.length > 0 && wanted.every(([k, v]) => found[k] === v)) return;
+    const describe = (labels: [string, unknown][]): string =>
+      labels.map(([k, v]) => `${k}=${String(v)}`).join(", ") || "none";
+    throw new Error(
+      `Docker network ${network} exists and is not run ${options.labels?.["sandcastle.run"] ?? "?"}'s of this clone: its labels are ${describe(Object.entries(found).filter(([k]) => k.startsWith("sandcastle.")))}, this run's are ${describe(wanted)}. Another project or clone uses the name, or the network was made by an older harness. The run does not start on it; when nothing uses the network, remove it: docker network rm ${network}`,
+    );
+  };
+
   let started = false;
   return {
     network,
     ensure() {
-      if (attempt(["network", "inspect", network]) === undefined)
+      const existing = attempt(["network", "inspect", network]);
+      if (existing === undefined)
         docker(["network", "create", "--internal", ...labelFlags, network]);
+      else if (options.requireLabels) assertOwnNetwork(existing);
       if (started && attempt(["inspect", "--format", "{{.State.Running}}", container]) === "true")
         return;
       attempt(["rm", "-f", container]);

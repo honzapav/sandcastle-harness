@@ -5791,8 +5791,8 @@ for (const row of [
 const RUN_VARS = {
   SANDCASTLE_RUN_ID: "r7",
   SANDCASTLE_DB_NAME: "testproj-r7",
-  SANDCASTLE_DB_PORT: "55022",
-  SANDCASTLE_PORT_BASE: "55023",
+  SANDCASTLE_DB_PORT: "21022",
+  SANDCASTLE_PORT_BASE: "21023",
 };
 
 async function asRun<T>(vars: Record<string, string>, body: () => Promise<T>): Promise<T> {
@@ -5870,13 +5870,13 @@ test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to
   assert.equal(egressOptions?.network, "sandcastle-egress-testproj-r7");
   assert.equal(egressOptions?.container, "sandcastle-egress-proxy-testproj-r7");
   assert.equal(egressOptions?.logPath, ".sandcastle/logs/runs/r7/egress.log");
-  assert.deepEqual(egressOptions?.hostPorts, [55022, 55024]);
+  assert.deepEqual(egressOptions?.hostPorts, [21022, 21024]);
 
   const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
   for (const [name, value] of Object.entries(RUN_VARS))
     assert.equal(sandbox.env[name], value, name);
-  assert.equal(sandbox.env.DATABASE_URL, "postgres://app@egress-proxy:55022/testproj-r7");
-  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "r7 testproj-r7 55022 55023\n");
+  assert.equal(sandbox.env.DATABASE_URL, "postgres://app@egress-proxy:21022/testproj-r7");
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "r7 testproj-r7 21022 21023\n");
 });
 
 test("two runs of one repo at once write to different places", async () => {
@@ -5999,6 +5999,8 @@ test("a numbered run puts itself on record: resources.json with its pid, databas
     port: Number(RUN_VARS.SANDCASTLE_DB_PORT),
   });
   assert.deepEqual(resources.containers, [proxy, agent]);
+  // A numbered run refuses a network that is not its own (egress.mts).
+  assert.equal(egressOptions?.requireLabels, true);
 });
 
 test("run r0 writes no resources.json, and its network is labelled as r0's", async () => {
@@ -6021,6 +6023,74 @@ test("run r0 writes no resources.json, and its network is labelled as r0's", asy
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.equal(egressOptions?.labels?.["sandcastle.run"], "r0");
+  // Run r0 goes on using the network its project always had, labelled or not.
+  assert.equal(egressOptions?.requireLabels, false);
   assert.equal(existsSync(join(root, ".sandcastle", "resources.json")), false);
   assert.equal(existsSync(join(root, ".sandcastle", "runs")), false);
+});
+
+test("a numbered run with egress off records the containers that mount its clone", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true, egress: { enabled: false } });
+  const agent = "2".repeat(64);
+  let askedFor: string[] = [];
+  let agentUp = false;
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        prepareAgentRepo: (repoRoot, _main, agentRepoPath) => join(repoRoot, agentRepoPath),
+        containersMounting: (dirs) => {
+          askedFor = dirs;
+          return agentUp ? [agent] : [];
+        },
+        runAgent: async () => {
+          agentUp = true;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.ok(
+    askedFor.includes(join(root, ".sandcastle", "runs", "r7", "agent-repo")),
+    String(askedFor),
+  );
+  const resources = JSON.parse(
+    readFileSync(join(root, ".sandcastle", "runs", "r7", "resources.json"), "utf8"),
+  );
+  assert.deepEqual(resources.containers, [agent]);
+});
+
+test("a numbered run whose network is another run's ends before any agent run, and takes its stack down", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true });
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  const logged: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: unknown) => void logged.push(String(line));
+  try {
+    await asRun(RUN_VARS, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...deps,
+          createEgress: (options) => ({
+            ...fakeEgress,
+            network: options.network as string,
+            ensure: () => {
+              throw new Error(
+                "Docker network sandcastle-egress-testproj-r7 exists and is not run r7's",
+              );
+            },
+          }),
+          runAgent: async () => assert.fail("no agent run on a network that is not the run's"),
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 1,
+      ),
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  assert.match(logged.join("\n"), /exists and is not run r7's/);
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8").trim().split(" ")[0], "r7");
 });

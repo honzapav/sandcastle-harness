@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -60,7 +60,12 @@ import {
   nextStuckState,
   type StuckState,
 } from "./bounds.mts";
-import { recordRunContainers, runLabels, writeRunResources } from "./cleanup.mts";
+import {
+  containersMounting,
+  recordRunContainers,
+  runLabels,
+  writeRunResources,
+} from "./cleanup.mts";
 import { applyEnvOverrides, batchBranch, type HarnessConfig, REVIEW_ONLY_ENV } from "./config.mts";
 import {
   createEgressRuntime,
@@ -446,6 +451,7 @@ export interface AgentRunResult {
 
 /** How often the containers on the run's network go on its record while the agent works. */
 const CONTAINER_RECORD_MS = 10_000;
+const CONTAINER_FIRST_RECORD_MS = 3_000;
 
 /** Injection points for tests; production uses the defaults. */
 export interface SupervisorDeps {
@@ -473,6 +479,8 @@ export interface SupervisorDeps {
   onStopSignal?: (handler: (signal: string) => Promise<void>) => void;
   /** Docker mode with egress on: the allowlist proxy; production starts it with docker. */
   egress?: EgressRuntime;
+  /** Egress off: ids of the containers mounting the run's clone; production asks docker (cleanup.mts). */
+  containersMounting?: (dirs: string[]) => string[];
   /** Builds the proxy from the run's options when `egress` is not given; production: createEgressRuntime. */
   createEgress?: (options: EgressOptions) => EgressRuntime;
   /** The webhook's HTTP client; production uses the global fetch. */
@@ -1124,36 +1132,63 @@ export async function runSupervisor(
           network: paths.network,
           container: paths.proxy,
           labels: runLabels(config.project, paths.runId, repoRoot),
+          requireLabels: paths.runId !== DEFAULT_RUN_ID,
           logPath: `${paths.logs}/egress.log`,
           hostPorts: resolveHostPorts(config.egress.hostPorts, runVars),
           tunnelPorts: egressTunnelPorts(config.telemetry?.endpoint),
         }))
       : undefined;
   if (egress && !deps.egress && !deps.createEgress) process.on("exit", () => egress.stop());
-  // The Sandcastle library names the agent's container at random and cannot
-  // label it: what is on the run's network goes on the run's record while
-  // the agent works, so a cleanup knows it even without the network.
-  const recordContainers = (): void => {
-    if (paths.runId === DEFAULT_RUN_ID || !egress?.containers) return;
+  // A numbered run finds out now, not at its first agent run, that the
+  // network of its name is somebody else's (egress.mts).
+  if (egress && paths.runId !== DEFAULT_RUN_ID) {
     try {
-      recordRunContainers(repoRoot, config.project, paths.runId, egress.containers());
+      egress.ensure();
+    } catch (e) {
+      log(`Egress: ${(e as Error).message}`);
+      await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
+      exit(1);
+    }
+  }
+  // The Sandcastle library names the agent's container at random and cannot
+  // label it. While the agent works, the run puts on its record what is on
+  // its network, or, without a network of its own (egress off), what mounts
+  // its clone: that record is how a cleanup knows the container.
+  const runClone = resolve(repoRoot, paths.agentRepo);
+  const runContainers = (): string[] => {
+    if (egress) return egress.containers?.() ?? [];
+    let real = runClone;
+    try {
+      real = realpathSync(runClone);
+    } catch {
+      // Not cloned yet.
+    }
+    return (deps.containersMounting ?? containersMounting)([...new Set([runClone, real])]);
+  };
+  const recordContainers = (): void => {
+    if (paths.runId === DEFAULT_RUN_ID || !inContainer) return;
+    try {
+      recordRunContainers(repoRoot, config.project, paths.runId, runContainers());
     } catch (e) {
       log(`Could not record the run's containers: ${(e as Error).message}`);
     }
   };
   const runAgent: typeof baseRunAgent = async (options) => {
-    if (!egress) return baseRunAgent(options);
-    egress.ensure();
+    egress?.ensure();
     recordContainers();
+    // Soon after the start, when the agent's container is up, then at a slower pace.
+    const first = setTimeout(recordContainers, CONTAINER_FIRST_RECORD_MS);
     const recording = setInterval(recordContainers, CONTAINER_RECORD_MS);
+    first.unref();
     recording.unref();
-    const offset = egress.mark();
+    const offset = egress?.mark() ?? 0;
     try {
       return await baseRunAgent(options);
     } finally {
+      clearTimeout(first);
       clearInterval(recording);
       recordContainers();
-      const refused = egress.refusalsSince(offset);
+      const refused = egress?.refusalsSince(offset);
       if (refused) log(refused);
     }
   };

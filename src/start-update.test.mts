@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { ActiveRun } from "./active-runs.mts";
+import type { HarnessInstallState } from "./install.mts";
+import { RunIdError } from "./run-id.mts";
+import {
+  launcherAdoptsLock,
+  RetryableStartError,
+  UPDATE_PENDING,
+  type UpdateSteps,
+  updateForUnreadableConfig,
+  updateSharedClone,
+} from "./start-update.mts";
+
+// The part of a start that runs holding the update lock, with every effect
+// replaced by a recorder: what it does, in which order, and what it refuses.
+
+class HandedOver extends Error {}
+
+const upToDate: HarnessInstallState = {
+  pinned: "1.4.0",
+  source: "git+https://example.com/harness.git",
+  installed: "1.4.0",
+  runningFromInstall: true,
+};
+const stale: HarnessInstallState = { ...upToDate, pinned: "1.5.0" };
+
+const running = (runId: string): ActiveRun => ({
+  runId,
+  state: "running",
+  session: `sandcastle-shop-${runId}`,
+});
+const starting = (runId: string): ActiveRun => ({
+  runId,
+  state: "starting",
+  session: `sandcastle-shop-${runId}`,
+  pid: 4242,
+});
+
+function steps(over: Partial<UpdateSteps> = {}): { steps: UpdateSteps; calls: string[] } {
+  const calls: string[] = [];
+  const base: UpdateSteps = {
+    command: "start",
+    runId: "r7",
+    config: {
+      project: "shop",
+      harnessUpdates: "pin",
+      hostPreStart: [],
+      hostPostStop: [],
+      perRunDatabase: false,
+    },
+    reexec: false,
+    launcherReplaced: () => false,
+    activeRuns: () => [],
+    markStarting: () => void calls.push("mark"),
+    checkMainTree: (beforeChange) => {
+      beforeChange();
+      calls.push("pull");
+      return false;
+    },
+    installState: () => upToDate,
+    npmCi: () => {
+      calls.push("npm ci");
+      return 0;
+    },
+    pendingRelease: () => null,
+    followLatestRelease: () => void calls.push("latest"),
+    handOver: (to, reason) => {
+      calls.push(`hand over to ${to}: ${reason}`);
+      throw new HandedOver();
+    },
+    assertHeld: () => void calls.push("held?"),
+    log: (line) => void calls.push(`log: ${line}`),
+  };
+  return { steps: { ...base, ...over }, calls };
+}
+
+test("a start marks its run as starting before it touches the clone, and asks for the lock before each change", () => {
+  const { steps: s, calls } = steps();
+  updateSharedClone(s);
+  assert.deepEqual(calls, ["held?", "mark", "held?", "pull", "latest"]);
+});
+
+test("check updates the clone like a start but is not a run: no marker", () => {
+  const { steps: s, calls } = steps({ command: "check" });
+  updateSharedClone(s);
+  assert.deepEqual(calls, ["held?", "held?", "pull", "latest"]);
+});
+
+test("a start that waited for the lock while another start replaced the install hands over before anything else", () => {
+  const { steps: s, calls } = steps({ launcherReplaced: () => true });
+  assert.throws(() => updateSharedClone(s), HandedOver);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1] as string, /^hand over to self: .*installed/);
+});
+
+test("a copy that was handed over to and finds the install changed again gives up, to be started again", () => {
+  const { steps: s, calls } = steps({ launcherReplaced: () => true, reexec: true });
+  assert.throws(() => updateSharedClone(s), RetryableStartError);
+  assert.deepEqual(calls, ["held?"]);
+});
+
+test("a stale install is reinstalled under the lock and handed over to", () => {
+  let state = stale;
+  const { steps: s, calls } = steps({
+    installState: () => state,
+    npmCi: () => {
+      calls.push("npm ci");
+      state = { ...stale, installed: "1.5.0" };
+      return 0;
+    },
+  });
+  assert.throws(() => updateSharedClone(s), HandedOver);
+  assert.deepEqual(calls.slice(0, 6), ["held?", "mark", "held?", "pull", calls[4], "held?"]);
+  assert.match(calls[4] as string, /^log: .*pins harness v1\.5\.0.*running npm ci/);
+  assert.equal(calls[6], "npm ci");
+  assert.match(calls[7] as string, /^hand over to installed: Harness v1\.5\.0 installed/);
+});
+
+test("with another run alive nothing is installed, the pulled config is still read, and the pending update is reported", () => {
+  // Pulled: hand over to the same launcher, which reads the pulled config.
+  const pulled = steps({
+    activeRuns: () => [running("r3")],
+    installState: () => stale,
+    checkMainTree: () => true,
+  });
+  assert.throws(() => updateSharedClone(pulled.steps), HandedOver);
+  assert.match(pulled.calls.at(-1) as string, /^hand over to self: Pulled new commits/);
+  assert.ok(!pulled.calls.includes("npm ci"));
+
+  // The copy handed over to: still nothing installed, and it says what waits.
+  const after = steps({
+    activeRuns: () => [running("r3")],
+    installState: () => stale,
+    reexec: true,
+  });
+  updateSharedClone(after.steps);
+  assert.ok(!after.calls.includes("npm ci") && !after.calls.includes("latest"));
+  const line = after.calls.find((c) => c.startsWith(`log: ${UPDATE_PENDING}`));
+  assert.match(String(line), /v1\.5\.0.*v1\.4\.0.*r3 \(running\)/);
+});
+
+test("a starting run holds the install still exactly like a running one", () => {
+  const { steps: s, calls } = steps({
+    activeRuns: () => [starting("r3")],
+    installState: () => stale,
+  });
+  updateSharedClone(s);
+  assert.ok(!calls.includes("npm ci"));
+  assert.match(
+    String(calls.find((c) => c.startsWith(`log: ${UPDATE_PENDING}`))),
+    /r3 \(starting\)/,
+  );
+});
+
+test("a newer release that cannot be installed under a run is reported as pending too", () => {
+  const { steps: s, calls } = steps({
+    config: { ...steps().steps.config, harnessUpdates: "latest" },
+    activeRuns: () => [running("r0")],
+    pendingRelease: () => "1.6.0",
+  });
+  updateSharedClone(s);
+  assert.ok(!calls.includes("latest"));
+  assert.match(String(calls.find((c) => c.startsWith(`log: ${UPDATE_PENDING}`))), /v1\.6\.0/);
+});
+
+test("with a run alive and nothing newer there is no pending line", () => {
+  const { steps: s, calls } = steps({ activeRuns: () => [running("r0")] });
+  updateSharedClone(s);
+  assert.ok(!calls.some((c) => c.includes(UPDATE_PENDING)));
+});
+
+test("the same run id started twice: the second launcher is told to come back, before it marks anything", () => {
+  const { steps: s, calls } = steps({ activeRuns: () => [starting("r7")] });
+  assert.throws(
+    () => updateSharedClone(s),
+    (e: unknown) => e instanceof RetryableStartError && /r7.*process 4242/.test(e.message),
+  );
+  assert.deepEqual(calls, ["held?"]);
+});
+
+test("a numbered start is refused while another run uses a stack that is not per run", () => {
+  const hooks = { ...steps().steps.config, hostPostStop: ["docker compose down"] };
+  const refused = steps({ config: hooks, activeRuns: () => [running("r3")] });
+  assert.throws(
+    () => updateSharedClone(refused.steps),
+    (e: unknown) =>
+      e instanceof RetryableStartError &&
+      /perRunDatabase/.test(e.message) &&
+      /r3 \(running\)/.test(e.message),
+  );
+  assert.ok(!refused.calls.includes("mark"));
+  // Alone, with per-run stacks, without hooks, or as r0 it goes on.
+  updateSharedClone(steps({ config: hooks }).steps);
+  updateSharedClone(
+    steps({ config: { ...hooks, perRunDatabase: true }, activeRuns: () => [running("r3")] }).steps,
+  );
+  updateSharedClone(steps({ activeRuns: () => [running("r3")] }).steps);
+  updateSharedClone(steps({ config: hooks, runId: "r0", activeRuns: () => [running("r3")] }).steps);
+});
+
+test("a numbered start is refused in a project named like a run", () => {
+  const { steps: s, calls } = steps({ config: { ...steps().steps.config, project: "shop-r2" } });
+  assert.throws(() => updateSharedClone(s), RunIdError);
+  assert.ok(!calls.includes("mark"));
+});
+
+test("a config the installed harness cannot read installs nothing while a run is alive or starting", () => {
+  const calls: string[] = [];
+  const base = {
+    message: 'unknown key "futureKey"',
+    installedVersion: "1.4.0",
+    reexec: false,
+    launcherReplaced: () => false,
+    followLatestRelease: () => void calls.push("latest"),
+    handOver: (to: string, reason: string): never => {
+      calls.push(`hand over to ${to}: ${reason}`);
+      throw new HandedOver();
+    },
+  };
+  assert.throws(
+    () => updateForUnreadableConfig({ ...base, activeRuns: () => [starting("r3")] }),
+    (e: unknown) =>
+      e instanceof RetryableStartError &&
+      /futureKey/.test(e.message) &&
+      /v1\.4\.0/.test(e.message) &&
+      /r3 \(starting\)/.test(e.message),
+  );
+  assert.deepEqual(calls, []);
+  // Nothing going on: the newer release is installed as before.
+  updateForUnreadableConfig({ ...base, activeRuns: () => [] });
+  assert.deepEqual(calls, ["latest"]);
+  // Another start installed the newer harness while this one waited: it may read the config.
+  assert.throws(
+    () =>
+      updateForUnreadableConfig({
+        ...base,
+        launcherReplaced: () => true,
+        activeRuns: () => [running("r3")],
+      }),
+    HandedOver,
+  );
+});
+
+test("the lock is passed on only to a launcher that knows how to take it", () => {
+  const root = mkdtempSync(join(tmpdir(), "launcher-"));
+  const pkg = (name: string, lockSource: string | null): string => {
+    const dir = join(root, name);
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "bin/sandcastle-loop"), "#!/bin/sh\n");
+    if (lockSource !== null) writeFileSync(join(dir, "src/update-lock.mts"), lockSource);
+    return join(dir, "bin/sandcastle-loop");
+  };
+  assert.equal(launcherAdoptsLock(pkg("new", "export function adoptDirLock() {}")), true);
+  assert.equal(launcherAdoptsLock(pkg("h2", "export function acquireDirLock() {}")), false);
+  assert.equal(launcherAdoptsLock(pkg("old", null)), false);
+  assert.equal(launcherAdoptsLock(join(root, "missing/bin/sandcastle-loop")), false);
+  // node_modules/.bin holds a symlink to the package's launcher.
+  mkdirSync(join(root, ".bin"));
+  symlinkSync(join(root, "new/bin/sandcastle-loop"), join(root, ".bin/sandcastle-loop"));
+  assert.equal(launcherAdoptsLock(join(root, ".bin/sandcastle-loop")), true);
+});

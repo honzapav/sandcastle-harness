@@ -11,6 +11,8 @@ import type { HarnessConfig } from "./config.mts";
 
 export class MainTreeError extends Error {}
 
+export const FETCH_TIMEOUT_MS = 120_000;
+
 // Git on the loop machine runs without hooks and fsmonitor (agentrepo.mts).
 function git(args: string[], cwd: string): string {
   return execFileSync("git", args, {
@@ -30,7 +32,12 @@ function git(args: string[], cwd: string): string {
 export function checkMainTree(
   config: Pick<HarnessConfig, "requireMain" | "mainBranch">,
   repoRoot: string = process.cwd(),
-  options: { stdio?: "inherit" | "ignore" } = {},
+  options: {
+    stdio?: "inherit" | "ignore";
+    /** Called before each step that changes the clone (fetch, merge); throws to stop. */
+    beforeChange?: () => void;
+    fetchTimeoutMs?: number;
+  } = {},
 ): boolean {
   if (!config.requireMain) return false;
   const stdio = options.stdio ?? "inherit";
@@ -44,11 +51,22 @@ export function checkMainTree(
     );
   }
   const before = git(["rev-parse", "HEAD"], repoRoot);
-  spawnSync("git", ["fetch", "origin", main, "--quiet"], {
+  options.beforeChange?.();
+  // A fetch that hangs (a dead connection) would hold the update lock against
+  // every other start of the repo until the lock ages out.
+  const timeoutMs = options.fetchTimeoutMs ?? FETCH_TIMEOUT_MS;
+  const fetch = spawnSync("git", ["fetch", "origin", main, "--quiet"], {
     cwd: repoRoot,
     stdio,
     env: hostGitEnv(),
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
   });
+  if ((fetch.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT")
+    throw new MainTreeError(
+      `git fetch origin ${main} did not finish in ${Math.round(timeoutMs / 1000)} s; check the connection to origin and start again.`,
+    );
+  options.beforeChange?.();
   const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], {
     cwd: repoRoot,
     stdio,

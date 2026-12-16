@@ -1,8 +1,9 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import type { DockerExec } from "./egress.mts";
 import type { HostPostStopResult } from "./host.mts";
+import { LOGS_DIR } from "./logs.mts";
 import { listRunIds, RUNS_DIR, type RunPaths, runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId } from "./run-id.mts";
 import {
@@ -12,7 +13,15 @@ import {
   runEnv,
   runPortsStateDir,
 } from "./run-ports.mts";
-import { processAlive } from "./update-lock.mts";
+import { liveStartMarker, startMarkerPath, tmuxSessionAlive } from "./run-state.mts";
+import {
+  acquireDirLock,
+  type DirLock,
+  LockTimeoutError,
+  processAlive,
+  processStartedAt,
+  sameProcessAlive,
+} from "./update-lock.mts";
 
 // What a run leaves on the machine, and taking it away once the run is over:
 // after its end, after a crash of its supervisor, after a reboot. Other things
@@ -32,7 +41,8 @@ import { processAlive } from "./update-lock.mts";
 //
 // Every name is compared whole: `shop-r1` is the start of `shop-r10`, and
 // `shop` of `shop-api`. And nothing is removed while the run is alive
-// (runAliveReason).
+// (runAliveReason): it has a tmux session, its supervisor lives, or its
+// launcher is still starting it (the start marker, run-state.mts).
 
 export const RESOURCES_FILE = "resources.json";
 
@@ -68,17 +78,6 @@ export interface RunResources {
 }
 
 const CONTAINER_ID_RE = /^[0-9a-f]{64}$/;
-
-/** When the process started, in the words of `ps`; undefined when it is gone or ps cannot be asked. */
-export function processStartTime(pid: number): string | undefined {
-  const result = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-    encoding: "utf8",
-    env: { ...process.env, LC_ALL: "C" },
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  const out = result.status === 0 ? (result.stdout ?? "").trim() : "";
-  return out === "" ? undefined : out;
-}
 
 // Run r0 has no such file: its directory is `.sandcastle` itself, where a new
 // file would be a change in the repo's working tree.
@@ -155,7 +154,7 @@ export function writeRunResources(
   writeResources(file, {
     runId: paths.runId,
     pid: options.pid,
-    pidStartedAt: (options.processStart ?? processStartTime)(options.pid) ?? null,
+    pidStartedAt: (options.processStart ?? processStartedAt)(options.pid) ?? null,
     startedAt: new Date((options.now ?? Date.now)()).toISOString(),
     containers: before?.containers ?? [],
     network: paths.network,
@@ -284,10 +283,41 @@ export function createRunDocker(exec: DockerExec = dockerCli): RunDocker {
   };
 }
 
-function tmuxSessionAlive(socket: string): boolean {
-  return (
-    spawnSync("tmux", ["-L", socket, "has-session", "-t", socket], { stdio: "ignore" }).status === 0
-  );
+/** Mount sources of the containers already looked at; a container's mounts never change. */
+const mountsSeen = new Map<string, string[]>();
+
+/**
+ * Full ids of the containers, stopped ones too, that mount one of `dirs` or
+ * something under it. Whole path segments: `runs/r1` is not `runs/r10`.
+ * This is how a run finds the agent's container when it has no network of
+ * its own (`egress.enabled: false`): the Sandcastle library mounts the
+ * worktree in the run's clone into it. Empty when docker cannot say; never
+ * throws.
+ */
+export function containersMounting(dirs: string[], exec: DockerExec = dockerCli): string[] {
+  try {
+    return lines(exec(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"])).filter((id) => {
+      if (!CONTAINER_ID_RE.test(id)) return false;
+      let sources = mountsSeen.get(id);
+      if (!sources) {
+        sources = lines(
+          exec([
+            "container",
+            "inspect",
+            "--format",
+            "{{range .Mounts}}{{println .Source}}{{end}}",
+            id,
+          ]),
+        );
+        mountsSeen.set(id, sources);
+      }
+      return sources.some((source) =>
+        dirs.some((dir) => source === dir || source.startsWith(dir + sep)),
+      );
+    });
+  } catch {
+    return [];
+  }
 }
 
 export interface CleanupDeps {
@@ -311,28 +341,21 @@ export interface CleanupDeps {
   home?: string;
 }
 
-export class RunAliveError extends Error {}
-
-/**
- * True when `pid` is alive and is the process on record, not a later one
- * that got its number. A start time that cannot be read counts as the same
- * process: the doubt keeps the run, never removes it.
- */
-function sameProcessAlive(
-  pid: number,
-  deps: CleanupDeps,
-  isSame: (startedAt: string) => boolean,
-): boolean {
-  if (!(deps.processAlive ?? processAlive)(pid)) return false;
-  const startedAt = (deps.processStart ?? processStartTime)(pid);
-  return startedAt === undefined || isSame(startedAt);
-}
+/** The cleanup did not start: nothing was removed. */
+export class CleanupRefusedError extends Error {}
+/** The run is going on. */
+export class RunAliveError extends CleanupRefusedError {}
+/** Another cleanup of the same run is at work. */
+export class CleanupBusyError extends CleanupRefusedError {}
 
 /**
  * Why the run counts as going on, or undefined when nothing of it is alive:
- * its tmux session, or the supervisor on record in resources.json. The
- * launcher's pid in the port registry says nothing: the launcher exits right
- * after the start.
+ * its tmux session, a start of it still under way (the launcher's start
+ * marker: it may be in hostPreStart, with ports reserved and no session
+ * yet), or the supervisor on record in resources.json. A process counts
+ * when its pid is alive and it started when the record says, so a later
+ * process with the same pid does not; when ps cannot say, the pid decides
+ * and the doubt keeps the run.
  */
 export function runAliveReason(
   project: string,
@@ -341,21 +364,22 @@ export function runAliveReason(
 ): string | undefined {
   const paths = runPaths(project, runId, deps.home);
   if ((deps.tmuxAlive ?? tmuxSessionAlive)(paths.tmux)) return `tmux session ${paths.tmux}`;
+  const alive = deps.processAlive ?? processAlive;
+  const startedAt = deps.processStart ?? processStartedAt;
+  const marker = liveStartMarker(deps.repoRoot, paths.runId, { alive, startedAt });
+  if (marker) return `starting, launcher process ${marker.pid}`;
   const resources = readRunResources(deps.repoRoot, project, runId);
   if (
     resources &&
     sameProcessAlive(
-      resources.pid,
-      deps,
-      (startedAt) => resources.pidStartedAt === null || resources.pidStartedAt === startedAt,
+      { pid: resources.pid, started: resources.pidStartedAt ?? undefined },
+      alive,
+      startedAt,
     )
   )
-    return `process ${resources.pid}`;
+    return `supervisor process ${resources.pid}`;
   return undefined;
 }
-
-/** `ports.json` of a numbered run, written into its folder when its ports are reserved (run-ports.mts). */
-export const RUN_PORTS_FILE = "ports.json";
 
 interface RunStack {
   dbName: string;
@@ -368,8 +392,9 @@ const isPort = (value: unknown): value is number =>
 
 /**
  * The database name and ports hostPostStop needs to take this run's stack
- * down: from the run's folder first (ports.json, then resources.json), since
+ * down: from the run's own record first (ports.json, then resources.json), since
  * the registry forgets a dead run at the next start; from the registry last.
+ * Run r0's record is `.sandcastle/logs/run-ports.json`.
  */
 function runStack(
   project: string,
@@ -377,20 +402,19 @@ function runStack(
   resources: RunResources | undefined,
   deps: CleanupDeps,
 ): RunStack | undefined {
-  if (paths.runId !== DEFAULT_RUN_ID) {
-    try {
-      const file = join(deps.repoRoot, paths.dir, RUN_PORTS_FILE);
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-      if (
-        parsed.runId === paths.runId &&
-        typeof parsed.dbName === "string" &&
-        isPort(parsed.dbPort) &&
-        isPort(parsed.portBase)
-      )
-        return { dbName: parsed.dbName, dbPort: parsed.dbPort, portBase: parsed.portBase };
-    } catch {
-      // No such file, or not one to trust: the next source.
-    }
+  try {
+    // The record the start wrote when it reserved the ports, before hostPreStart.
+    const file = join(deps.repoRoot, paths.ports);
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    if (
+      parsed.runId === paths.runId &&
+      typeof parsed.dbName === "string" &&
+      isPort(parsed.dbPort) &&
+      isPort(parsed.portBase)
+    )
+      return { dbName: parsed.dbName, dbPort: parsed.dbPort, portBase: parsed.portBase };
+  } catch {
+    // No such file, or not one to trust: the next source.
   }
   const dbName = runEnv(project, paths.runId, { dbPort: 0, portBase: 0 })[DB_NAME_ENV] as string;
   if (resources?.db)
@@ -484,9 +508,10 @@ function removeDockerResources(
 /**
  * Removes what run `runId` of the project left on this machine and reports
  * it. Safe to call again: a run with nothing left gives an empty result.
- * Throws RunAliveError for a run that is going on. Run r0 (a loop started
- * without a run id) is cleaned only when asked for by id, and its directory,
- * `.sandcastle` itself, is never removed.
+ * Throws RunAliveError for a run that is going on or starting, and
+ * CleanupBusyError when another cleanup of the same run is at work. Run r0
+ * (a loop started without a run id) is cleaned only when asked for by id,
+ * and its directory, `.sandcastle` itself, is never removed.
  */
 export async function cleanupRun(
   project: string,
@@ -494,6 +519,31 @@ export async function cleanupRun(
   deps: CleanupDeps,
 ): Promise<CleanupResult> {
   const id = parseRunId(runId);
+  // One cleanup of a run at a time: two would run hostPostStop side by side.
+  let lock: DirLock;
+  try {
+    lock = acquireDirLock(join(deps.repoRoot, CLEANUP_LOCKS, id), { timeoutMs: 0 });
+  } catch (e) {
+    if (!(e instanceof LockTimeoutError)) throw e;
+    throw new CleanupBusyError(
+      `Another cleanup of run ${id} of ${project} is at work (${e.message}); nothing was removed here.`,
+    );
+  }
+  try {
+    return await cleanupLocked(project, id, deps);
+  } finally {
+    lock();
+  }
+}
+
+/** Per-run locks of the cleanup, under the shared logs directory (they outlive the run's folder). */
+export const CLEANUP_LOCKS = `${LOGS_DIR}/cleanup-lock`;
+
+async function cleanupLocked(
+  project: string,
+  id: string,
+  deps: CleanupDeps,
+): Promise<CleanupResult> {
   const paths = runPaths(project, id, deps.home);
   const log = deps.log ?? (() => {});
   const alive = runAliveReason(project, id, deps);
@@ -521,6 +571,17 @@ export async function cleanupRun(
       result.left.push(`docker: ${reason(e)}`);
     }
   }
+
+  // The same run may be started again while its old containers go. From
+  // here on the cleanup would take down the stack that start brings up and
+  // remove the record of its ports: it stops instead.
+  const cameAlive = (): boolean => {
+    const now = runAliveReason(project, id, deps);
+    if (now)
+      result.left.push(`run ${id} came alive during the cleanup (${now}); the rest was left`);
+    return now !== undefined;
+  };
+  if (cameAlive()) return result;
 
   if (deps.hostPostStop) {
     // Run r0 of a repo without perRunDatabase got no variables at its start
@@ -550,6 +611,13 @@ export async function cleanupRun(
     }
   }
 
+  if (cameAlive()) return result;
+  // What is left of a start whose launcher died; a live one was refused above.
+  const marker = startMarkerPath(deps.repoRoot, id);
+  if (existsSync(marker)) {
+    rmSync(marker, { force: true });
+    result.removed.push("start marker");
+  }
   // The ports and the folder are how the next call finds the run and its
   // stack again: they go only once everything else is gone.
   if (result.left.length === 0) {
@@ -628,7 +696,7 @@ export async function cleanupOrphans(project: string, deps: CleanupDeps): Promis
     try {
       results.push(await cleanupRun(project, runId, deps));
     } catch (e) {
-      if (!(e instanceof RunAliveError)) throw e;
+      if (!(e instanceof CleanupRefusedError)) throw e;
       results.push({ runId, removed: [], left: [], skipped: [], refused: e.message });
     }
   }

@@ -6,15 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  CleanupBusyError,
   type CleanupDeps,
   type ContainerInfo,
   cleanupOrphans,
   cleanupRun,
+  containersMounting,
   createRunDocker,
   findOrphans,
   type NetworkInfo,
   parseCleanupArgs,
-  processStartTime,
   RunAliveError,
   type RunDocker,
   readRunResources,
@@ -24,6 +25,8 @@ import {
 } from "./cleanup.mts";
 import { runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_PORTS, reservedRunPorts, reserveRunPorts } from "./run-ports.mts";
+import { startMarkerPath, writeStartMarker } from "./run-state.mts";
+import { acquireDirLock, processStartedAt } from "./update-lock.mts";
 
 const hex = (seed: string): string => seed.repeat(64).slice(0, 64);
 
@@ -113,7 +116,7 @@ function setup(extra: Partial<CleanupDeps> = {}, dockerOptions = {}): Setup {
 }
 
 /** What a run of `project` leaves on the machine: folder, resources.json, network, proxy, agent container, ports, gh config. */
-async function leaveRun(s: Setup, project: string, runId: string, pid = 4242, launcher = 1) {
+async function leaveRun(s: Setup, project: string, runId: string, pid = 4242) {
   const paths = runPaths(project, runId, s.home);
   const labels = runLabels(project, runId, s.root);
   const network: NetworkInfo = { id: hex(`n${project}${runId}`), name: paths.network, labels };
@@ -138,7 +141,7 @@ async function leaveRun(s: Setup, project: string, runId: string, pid = 4242, la
     tmux: paths.tmux,
     range: DEFAULT_RUN_PORTS,
     stateDir: s.stateDir,
-    pid: launcher,
+    portsFile: paths.ports,
     isFree: async () => true,
     alive: () => true,
   });
@@ -332,12 +335,148 @@ test("cleanup refuses a run whose tmux session is alive", async () => {
   assert.deepEqual(s.calls, []);
 });
 
-test("the launcher's pid in the port registry does not make a run alive", async () => {
-  // The launcher exits right after the start; whatever has its pid now is not the run.
-  const s = setup({ processAlive: (pid) => pid === 777, processStart: () => "x" });
-  await leaveRun(s, "shop", "r7", 4242, 777);
+test("a run that is still starting is alive: a live start marker refuses the cleanup and hides the run from the orphans", async () => {
+  // The launcher is in hostPreStart: ports reserved, ports.json written, no tmux session, no supervisor.
+  const s = setup({
+    processAlive: (pid) => pid === 777,
+    processStart: () => "Wed Dec 16 10:00:00 2026",
+  });
+  const paths = runPaths("shop", "r9", s.home);
+  await reserveRunPorts({
+    project: "shop",
+    runId: "r9",
+    repoRoot: s.root,
+    tmux: paths.tmux,
+    range: DEFAULT_RUN_PORTS,
+    stateDir: s.stateDir,
+    portsFile: paths.ports,
+    isFree: async () => true,
+    alive: () => true,
+  });
+  writeStartMarker(s.root, "r9", { pid: 777, startedAt: () => "Wed Dec 16 10:00:00 2026" });
+
+  assert.deepEqual(findOrphans("shop", s.deps), []);
+  assert.deepEqual(await cleanupOrphans("shop", s.deps), []);
+  await assert.rejects(cleanupRun("shop", "r9", s.deps), (e: unknown) => {
+    assert.ok(e instanceof RunAliveError);
+    assert.match(e.message, /starting.*777/);
+    return true;
+  });
+  assert.deepEqual(s.posts, []);
+  assert.equal(existsSync(join(s.root, paths.ports)), true);
+  assert.equal(existsSync(startMarkerPath(s.root, "r9")), true);
+  assert.ok(reservedRunPorts({ repoRoot: s.root, runId: "r9", stateDir: s.stateDir }));
+});
+
+test("the marker of a launcher that died goes with the run", async () => {
+  const s = setup();
+  await leaveRun(s, "shop", "r7");
+  writeStartMarker(s.root, "r7", { pid: 777, startedAt: () => "Wed Dec 16 10:00:00 2026" });
   assert.deepEqual(findOrphans("shop", s.deps), ["r7"]);
-  assert.deepEqual((await cleanupRun("shop", "r7", s.deps)).left, []);
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.left, []);
+  assert.ok(result.removed.includes("start marker"));
+  assert.equal(existsSync(startMarkerPath(s.root, "r7")), false);
+});
+
+test("a start that begins while the cleanup works stops it before hostPostStop and the folder", async () => {
+  const s = setup();
+  let starting = false;
+  s.deps.processAlive = (pid) => starting && pid === 777;
+  s.deps.processStart = () => "Wed Dec 16 10:00:00 2026";
+  const run = await leaveRun(s, "shop", "r7");
+  const removeContainer = s.deps.docker?.removeContainer.bind(s.deps.docker);
+  (s.deps.docker as RunDocker).removeContainer = (id) => {
+    removeContainer?.(id);
+    // The same run is started again while its old containers go.
+    writeStartMarker(s.root, "r7", { pid: 777, startedAt: () => "Wed Dec 16 10:00:00 2026" });
+    starting = true;
+  };
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.match(result.left.join("\n"), /came alive/);
+  assert.deepEqual(s.posts, []);
+  assert.equal(existsSync(join(s.root, run.paths.ports)), true);
+  assert.ok(reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }));
+});
+
+test("two cleanups of one run do not work at once: the second is refused while the first holds the run's lock", async () => {
+  const s = setup();
+  await leaveRun(s, "shop", "r7");
+  let second: unknown;
+  s.deps.hostPostStop = async (vars) => {
+    s.posts.push(vars);
+    // A second cleanup of the same run arrives while hostPostStop runs.
+    second = await cleanupRun("shop", "r7", s.deps).catch((e: unknown) => e);
+    return { ran: true, failure: null };
+  };
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.left, []);
+  assert.ok(second instanceof CleanupBusyError, String(second));
+  assert.equal(s.posts.length, 1);
+  // Another run is not held up by it.
+  await leaveRun(s, "shop", "r8");
+  const lock = acquireDirLock(join(s.root, ".sandcastle", "logs", "cleanup-lock", "r7"));
+  try {
+    assert.deepEqual((await cleanupRun("shop", "r8", s.deps)).left, []);
+    await assert.rejects(cleanupRun("shop", "r7", s.deps), CleanupBusyError);
+  } finally {
+    lock();
+  }
+  assert.deepEqual(await cleanupRun("shop", "r7", s.deps), {
+    runId: "r7",
+    removed: [],
+    left: [],
+    skipped: [],
+  });
+});
+
+test("egress off: the agent's container is on Docker's default network and goes by its id in resources.json", async () => {
+  const s = setup();
+  mkdirSync(join(s.root, ".sandcastle", "runs", "r7"), { recursive: true });
+  writeRunResources(s.root, "shop", "r7", { pid: 4242, db: null, processStart: () => "x" });
+  const agent: ContainerInfo = {
+    id: hex("a"),
+    name: "sandcastle-0b0f6c1e",
+    labels: {},
+    networks: { bridge: hex("b") },
+  };
+  // Another run's agent container, same image, same default network, not on this run's record.
+  const other: ContainerInfo = { ...agent, id: hex("c"), name: "sandcastle-77aa01d2" };
+  s.world.containers.push(agent, other);
+  recordRunContainers(s.root, "shop", "r7", [agent.id]);
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.left, []);
+  assert.deepEqual(s.world.containers, [other]);
+});
+
+test("containersMounting names the containers that mount something of the given directory, whole path segments only", () => {
+  const dir = "/repos/shop/.sandcastle/runs/r1/agent-repo";
+  const mounts: Record<string, string> = {
+    [hex("1")]: `${dir}/.sandcastle/worktrees/batch\n/home/x/.cache/gh\n`,
+    [hex("2")]: `${dir}\n`,
+    // Run r10 and a sibling directory start with the same characters.
+    [hex("3")]: "/repos/shop/.sandcastle/runs/r10/agent-repo/.sandcastle/worktrees/batch\n",
+    [hex("4")]: `${dir}-old/x\n`,
+    [hex("5")]: "/var/lib/postgres\n",
+  };
+  const calls: string[][] = [];
+  const exec = (args: string[]): string => {
+    calls.push(args);
+    if (args[0] === "ps") return `${Object.keys(mounts).join("\n")}\nnot-an-id\n`;
+    return mounts[args.at(-1) as string] ?? "";
+  };
+  assert.deepEqual(containersMounting([dir], exec), [hex("1"), hex("2")]);
+  assert.deepEqual(calls[0], ["ps", "-a", "--no-trunc", "--format", "{{.ID}}"]);
+  // A container looked at once is not inspected again: its mounts do not change.
+  calls.length = 0;
+  assert.deepEqual(containersMounting([dir], exec), [hex("1"), hex("2")]);
+  assert.deepEqual(calls.length, 1);
+  assert.deepEqual(
+    containersMounting([dir], () => {
+      throw new Error("Cannot connect to the Docker daemon");
+    }),
+    [],
+  );
 });
 
 test("a pid that another process got after the run died does not keep the run alive", async () => {
@@ -365,10 +504,10 @@ test("findOrphans returns a run whose supervisor was killed with SIGKILL", async
   try {
     await once(child, "spawn");
     const pid = child.pid as number;
-    assert.ok(processStartTime(pid), "ps reports the start time of a live process");
+    assert.ok(processStartedAt(pid), "ps reports the start time of a live process");
     mkdirSync(join(s.root, ".sandcastle", "runs", "r3"), { recursive: true });
     writeRunResources(s.root, "shop", "r3", { pid, db: { name: "shop-r3", port: 21000 } });
-    assert.equal(readRunResources(s.root, "shop", "r3")?.pidStartedAt, processStartTime(pid));
+    assert.equal(readRunResources(s.root, "shop", "r3")?.pidStartedAt, processStartedAt(pid));
     assert.deepEqual(findOrphans("shop", s.deps), []);
     await assert.rejects(cleanupRun("shop", "r3", s.deps), RunAliveError);
 
@@ -518,7 +657,7 @@ test("resources.json carries what the plan names and collects container ids once
   assert.equal(readRunResources(root, "shop", "r7"), undefined);
   writeRunResources(root, "shop", "r7", {
     pid: 99,
-    db: { name: "shop-r7", port: 55011 },
+    db: { name: "shop-r7", port: 21011 },
     processStart: () => "Wed Dec 16 10:00:00 2026",
     now: () => Date.parse("2026-12-16T09:00:00Z"),
   });
@@ -534,7 +673,7 @@ test("resources.json carries what the plan names and collects container ids once
       containers: [hex("a"), hex("b")],
       network: "sandcastle-egress-shop-r7",
       proxy: "sandcastle-egress-proxy-shop-r7",
-      db: { name: "shop-r7", port: 55011 },
+      db: { name: "shop-r7", port: 21011 },
     },
   );
   // The supervisor takes the file over from the launcher and keeps what was recorded.
@@ -542,7 +681,7 @@ test("resources.json carries what the plan names and collects container ids once
   const taken = readRunResources(root, "shop", "r7");
   assert.equal(taken?.pid, 100);
   assert.deepEqual(taken?.containers, [hex("a"), hex("b")]);
-  assert.deepEqual(taken?.db, { name: "shop-r7", port: 55011 });
+  assert.deepEqual(taken?.db, { name: "shop-r7", port: 21011 });
   // Run r0 keeps no such file: its directory is .sandcastle itself.
   writeRunResources(root, "shop", "r0", { pid: 1, db: null });
   assert.equal(existsSync(join(root, ".sandcastle", "resources.json")), false);
@@ -641,7 +780,7 @@ test("ports.json of the run's folder names the stack, before resources.json and 
   await leaveRun(s, "shop", "r7");
   writeFileSync(join(s.stateDir, "ports.json"), '{"reservations":[]}\n');
   writeFileSync(
-    join(s.root, ".sandcastle", "runs", "r7", "ports.json"),
+    join(s.root, runPaths("shop", "r7").ports),
     JSON.stringify({
       runId: "r7",
       dbName: "shop-r7",

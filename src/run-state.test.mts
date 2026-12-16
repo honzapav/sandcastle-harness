@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { activeRuns } from "./active-runs.mts";
+import { liveStartMarker, STARTS_DIR, startingRunIds, writeStartMarker } from "./run-state.mts";
+
+const repo = (): string => mkdtempSync(join(tmpdir(), "run-state-"));
+const at = (time: string) => () => time;
+const T1 = "Wed Dec 16 10:00:00 2026";
+const T2 = "Wed Dec 16 11:30:00 2026";
+
+test("a start marker names the run that is starting while the launcher that wrote it lives", () => {
+  const root = repo();
+  assert.equal(liveStartMarker(root, "r7"), undefined);
+  const remove = writeStartMarker(root, "r7");
+  assert.ok(existsSync(join(root, STARTS_DIR, "r7.json")));
+  assert.equal(liveStartMarker(root, "r7")?.pid, process.pid);
+  assert.deepEqual(startingRunIds(root), ["r7"]);
+  remove();
+  remove();
+  assert.equal(liveStartMarker(root, "r7"), undefined);
+  assert.deepEqual(startingRunIds(root), []);
+});
+
+test("the marker of a launcher that died, or whose pid went to another process, is not a start", () => {
+  const root = repo();
+  writeStartMarker(root, "r1", { pid: 4242, startedAt: at(T1) });
+  writeStartMarker(root, "r2", { pid: 4343, startedAt: at(T1) });
+  assert.equal(liveStartMarker(root, "r1", { alive: () => false, startedAt: at(T1) }), undefined);
+  assert.equal(liveStartMarker(root, "r2", { alive: () => true, startedAt: at(T2) }), undefined);
+  assert.equal(liveStartMarker(root, "r2", { alive: () => true, startedAt: at(T1) })?.pid, 4343);
+  assert.deepEqual(startingRunIds(root, { alive: () => true, startedAt: at(T1) }), ["r1", "r2"]);
+});
+
+test("removing a marker leaves the one another launcher wrote over it", () => {
+  const root = repo();
+  const mine = writeStartMarker(root, "r3", { pid: 4242, startedAt: at(T1) });
+  writeStartMarker(root, "r3", { pid: 4343, startedAt: at(T1) });
+  mine();
+  assert.equal(liveStartMarker(root, "r3", { alive: () => true, startedAt: at(T1) })?.pid, 4343);
+});
+
+test("the runs of a repo that are going on: a tmux session, or a start that has not got that far", () => {
+  const root = repo();
+  mkdirSync(join(root, ".sandcastle/runs/r2"), { recursive: true });
+  mkdirSync(join(root, ".sandcastle/runs/r5"), { recursive: true });
+  writeStartMarker(root, "r9", { pid: 4242, startedAt: at(T1) });
+  writeStartMarker(root, "r2", { pid: 4343, startedAt: at(T1) });
+  const runs = activeRuns({
+    repoRoot: root,
+    project: "shop",
+    sessionAlive: (name) => name === "sandcastle-shop" || name === "sandcastle-shop-r2",
+    probe: { alive: () => true, startedAt: at(T1) },
+  });
+  assert.deepEqual(runs, [
+    { runId: "r0", state: "running", session: "sandcastle-shop" },
+    // A session counts before the marker of the start that made it is gone.
+    { runId: "r2", state: "running", session: "sandcastle-shop-r2" },
+    { runId: "r9", state: "starting", session: "sandcastle-shop-r9", pid: 4242 },
+  ]);
+  // A config that cannot be read gives no project: the starts are still seen.
+  assert.deepEqual(
+    activeRuns({ repoRoot: root, probe: { alive: () => true, startedAt: at(T1) } }).map(
+      (run) => `${run.runId} ${run.state}`,
+    ),
+    ["r2 starting", "r9 starting"],
+  );
+});

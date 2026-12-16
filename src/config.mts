@@ -244,7 +244,7 @@ export interface HarnessConfig {
    * without `--run-id` then reserves no ports and passes no variables.
    */
   perRunDatabase: boolean;
-  /** Host ports the runs' ports are taken from. Default 55000-55999. */
+  /** Host ports the runs' ports are taken from. Default 21000-21999. */
   runPorts: PortRange;
 }
 

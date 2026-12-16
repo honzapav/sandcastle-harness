@@ -525,3 +525,33 @@ test("waiting for hostPostStop gives up at its time limit and reports it still r
   assert.equal(claimHostPostStop(root), true);
   assert.equal(await waitForHostPostStop({ repoRoot: root, timeoutMs: 60, pollMs: 20 }), "running");
 });
+
+test("a numbered run's claim does not bring back a run directory that was removed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-claim-"));
+  const claimPath = ".sandcastle/runs/r7/host-post-stop.claim";
+  // The directory is gone (the run was cleaned up): nobody gets the claim.
+  assert.equal(claimHostPostStop(root, claimPath), false);
+  assert.equal(existsSync(join(root, ".sandcastle/runs/r7")), false);
+  const gone = await runHostPostStop(["true"], {
+    repoRoot: root,
+    claimPath,
+    timeoutSeconds: 10,
+    log: () => {},
+  });
+  assert.deepEqual(gone, { ran: false, failure: null });
+  assert.equal(existsSync(join(root, ".sandcastle/runs")), false);
+
+  // Removed while the commands ran: marking it done does not recreate it.
+  mkdirSync(join(root, ".sandcastle/runs/r7"), { recursive: true });
+  const during = await runHostPostStop([`rm -rf '${join(root, ".sandcastle/runs/r7")}'`], {
+    repoRoot: root,
+    claimPath,
+    timeoutSeconds: 10,
+    log: () => {},
+  });
+  assert.equal(during.ran, true);
+  assert.equal(existsSync(join(root, ".sandcastle/runs/r7")), false);
+
+  // Run r0's claim lives in the logs directory, which a first start creates.
+  assert.equal(claimHostPostStop(root), true);
+});

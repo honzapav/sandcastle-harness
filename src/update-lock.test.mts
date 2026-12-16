@@ -8,7 +8,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   acquireDirLock,
+  adoptDirLock,
+  LockLostError,
   LockTimeoutError,
+  processStartedAt,
   UPDATE_LOCK_PATH,
   withDirLock,
   withUpdateLock,
@@ -153,4 +156,83 @@ test("two starts of one repo at once run the update one after the other", async 
     assert.equal(lines[i], `begin ${name}`);
     assert.equal(lines[i + 1], `end ${name}`);
   }
+});
+
+// Liveness is the pid and when that process started: a pid the OS gave to
+// another process, or one from before a reboot, is not the holder.
+
+test("a holder whose pid now belongs to another process does not keep the lock", () => {
+  const dir = join(makeDir(), "lock");
+  acquireDirLock(dir, {
+    pid: 4242,
+    alive: () => true,
+    startedAt: () => "Wed Dec 16 10:00:00 2026",
+  });
+  // Same pid, alive, but started at another time: the pid was reused.
+  const release = acquireDirLock(dir, {
+    pid: 4343,
+    alive: () => true,
+    startedAt: () => "Wed Dec 16 11:30:00 2026",
+    timeoutMs: 0,
+    pause: noPause,
+  });
+  release();
+});
+
+test("a holder with the same pid and start time keeps the lock", () => {
+  const dir = join(makeDir(), "lock");
+  const startedAt = () => "Wed Dec 16 10:00:00 2026";
+  acquireDirLock(dir, { pid: 4242, alive: () => true, startedAt });
+  assert.throws(
+    () =>
+      acquireDirLock(dir, {
+        pid: 4343,
+        alive: () => true,
+        startedAt,
+        timeoutMs: 0,
+        pause: noPause,
+      }),
+    LockTimeoutError,
+  );
+});
+
+test("processStartedAt tells this process from a pid that does not exist", () => {
+  const mine = processStartedAt(process.pid);
+  assert.match(String(mine), /\d{2}:\d{2}:\d{2}/);
+  assert.equal(processStartedAt(process.pid), mine);
+  assert.equal(processStartedAt(2 ** 30), undefined);
+});
+
+test("the lock knows whether it is still held: not after release, not after another process took it over by age", () => {
+  const dir = join(makeDir(), "lock");
+  let now = 1_000;
+  const lock = acquireDirLock(dir, { pid: 4242, alive: () => true, now: () => now });
+  assert.equal(lock.held(), true);
+  lock.assertHeld();
+  now += 60 * 60_000 + 1;
+  const other = acquireDirLock(dir, {
+    pid: 4343,
+    alive: () => true,
+    now: () => now,
+    timeoutMs: 0,
+    pause: noPause,
+  });
+  assert.equal(lock.held(), false);
+  assert.throws(() => lock.assertHeld(), LockLostError);
+  assert.equal(other.held(), true);
+  other();
+  assert.equal(other.held(), false);
+});
+
+test("a lock taken by another program is adopted by its generation and released like one's own", () => {
+  const dir = join(makeDir(), "lock");
+  const taken = acquireDirLock(dir, { pid: process.pid });
+  const adopted = adoptDirLock(dir, taken.generation);
+  assert.equal(adopted?.held(), true);
+  adopted?.();
+  assert.equal(taken.held(), false);
+  acquireDirLock(dir, { timeoutMs: 0, pause: noPause })();
+  // A generation that is not the highest any more, or was released, is not adopted.
+  assert.equal(adoptDirLock(dir, taken.generation), undefined);
+  assert.equal(adoptDirLock(dir, 99), undefined);
 });

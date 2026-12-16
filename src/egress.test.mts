@@ -435,17 +435,17 @@ test("egress.hostPorts takes the run's ports by name, in a repo that declares pe
 });
 
 test("resolveHostPorts turns the names into the run's ports", () => {
-  const env = { SANDCASTLE_DB_PORT: "55022", SANDCASTLE_PORT_BASE: "55023" };
+  const env = { SANDCASTLE_DB_PORT: "21022", SANDCASTLE_PORT_BASE: "21023" };
   assert.deepEqual(
     resolveHostPorts(
       ["$SANDCASTLE_DB_PORT", 8080, "$SANDCASTLE_PORT_BASE", "$SANDCASTLE_PORT_BASE+3"],
       env,
     ),
-    [55022, 8080, 55023, 55026],
+    [21022, 8080, 21023, 21026],
   );
   assert.deepEqual(resolveHostPorts([54322], {}), [54322]);
   assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT"], {}), /SANDCASTLE_DB_PORT/);
-  assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT", 55022], env), /twice/);
+  assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT", 21022], env), /twice/);
   assert.throws(
     () => resolveHostPorts(["$SANDCASTLE_DB_PORT"], { SANDCASTLE_DB_PORT: "3128" }),
     /3128/,
@@ -586,4 +586,54 @@ test("containers() lists the full ids of the containers attached to the run's ne
   );
   down = true;
   assert.deepEqual(runtime.containers?.(), []);
+});
+
+test("a numbered run does not start on a network that is not its own", () => {
+  const labels = {
+    "sandcastle.project": "shop",
+    "sandcastle.run": "r1",
+    "sandcastle.repo": "/repos/shop",
+  };
+  const start = (existing: unknown): { calls: string[][]; run: () => void } => {
+    const calls: string[][] = [];
+    const runtime = createEgressRuntime({
+      project: "shop",
+      image: "sandcastle:shop",
+      repoRoot: mkdtempSync(join(tmpdir(), "egress-own-")),
+      allow: [],
+      network: egressNetworkName("shop", "r1"),
+      container: egressContainerName("shop", "r1"),
+      labels,
+      requireLabels: true,
+      docker: (args) => {
+        calls.push(args);
+        if (args[0] === "network" && args[1] === "inspect") return JSON.stringify(existing);
+        if (args[0] === "logs") return "egress proxy on :3128";
+        return "";
+      },
+      pause: () => {},
+    });
+    return { calls, run: () => runtime.ensure() };
+  };
+  // Run r0 of project shop-r1 in another clone made a network of the same name.
+  const foreign = start([
+    {
+      Name: "sandcastle-egress-shop-r1",
+      Labels: { ...labels, "sandcastle.project": "shop-r1", "sandcastle.run": "r0" },
+    },
+  ]);
+  assert.throws(foreign.run, /sandcastle-egress-shop-r1 exists and is not run r1's.*shop-r1/s);
+  // Nothing was created, connected or removed on the way.
+  assert.deepEqual(
+    foreign.calls.map((args) => args.slice(0, 2).join(" ")),
+    ["network inspect"],
+  );
+  // A network made before networks were labelled is nobody's on record.
+  assert.throws(start([{ Name: "sandcastle-egress-shop-r1", Labels: {} }]).run, /is not run r1's/);
+  assert.throws(start("garbage").run, /is not run r1's/);
+  // The run's own network, left from an earlier start of the same run, is used.
+  const own = start([{ Name: "sandcastle-egress-shop-r1", Labels: { ...labels, extra: "x" } }]);
+  own.run();
+  assert.ok(own.calls.some((args) => args[0] === "run"));
+  assert.ok(!own.calls.some((args) => args[0] === "network" && args[1] === "create"));
 });

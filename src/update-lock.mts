@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   linkSync,
@@ -26,13 +27,34 @@ import { LOGS_DIR } from "./logs.mts";
 // could be deleted between the check and the removal.
 //
 // Generation n is free when `<n>.released` exists, when its holder is not
-// alive any more, or when it is older than `staleMs` (a recycled pid). Only
+// alive any more, or when it is older than `staleMs`. A holder is its pid and
+// the time that process started: a pid the system gave to another process, or
+// one from before a reboot, is not the holder. Only
 // the holder of a higher generation removes an old one, and never the one
 // just below its own. A process that listed the directory before such a
 // removal can create a generation that is already gone; so after creating
 // one it checks that none is above it.
+//
+// A holder that lost the lock by age does not know: before every step that
+// changes something it asks `assertHeld()`.
+//
+// templates/bootstrap.sh takes the same lock with the same files from bash,
+// and hands it to the launcher it starts (adoptDirLock).
 
 export class LockTimeoutError extends Error {}
+/** The lock was taken over (this holder got older than `staleMs`) or released. */
+export class LockLostError extends Error {}
+
+/** The release of a held lock; calling it more than once is fine. */
+export interface DirLock {
+  (): void;
+  readonly dir: string;
+  readonly generation: number;
+  /** False once released, or once another process holds a higher generation. */
+  held(): boolean;
+  /** Throws LockLostError when the lock is not held any more. */
+  assertHeld(): void;
+}
 
 export interface DirLockOptions {
   /** How long to wait for a holder that is alive; default 15 minutes. 0: one try. */
@@ -45,6 +67,7 @@ export interface DirLockOptions {
   // Test seams.
   pid?: number;
   alive?: (pid: number) => boolean;
+  startedAt?: (pid: number) => string | undefined;
   now?: () => number;
   pause?: (ms: number) => void;
 }
@@ -53,6 +76,8 @@ interface Holder {
   pid: number;
   at: number;
   token: string;
+  /** When the process started, as `ps -o lstart=` prints it. Absent: pid only. */
+  started?: string;
 }
 
 const GENERATION_RE = /^(\d+)\.json$/;
@@ -74,6 +99,40 @@ export function processAlive(pid: number): boolean {
   }
 }
 
+/**
+ * When the process started (`ps -o lstart=`, whitespace collapsed), or
+ * undefined when it does not exist or ps cannot say. The same pid with another
+ * start time is another process.
+ */
+export function processStartedAt(pid: number): string | undefined {
+  try {
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, LC_ALL: "C" },
+      timeout: 5_000,
+    });
+    return out.trim().replace(/\s+/g, " ") || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the process a record names (pid and, when recorded, its start time)
+ * is still that process. When ps cannot say, the pid decides.
+ */
+export function sameProcessAlive(
+  record: { pid: number; started?: string },
+  alive: (pid: number) => boolean = processAlive,
+  startedAt: (pid: number) => string | undefined = processStartedAt,
+): boolean {
+  if (!alive(record.pid)) return false;
+  if (record.started === undefined) return true;
+  const now = startedAt(record.pid);
+  return now === undefined || now === record.started;
+}
+
 function highestGeneration(dir: string): number {
   let max = 0;
   for (const name of readdirSync(dir)) {
@@ -92,6 +151,7 @@ function holderOf(
   alive: (pid: number) => boolean,
   now: number,
   staleMs: number,
+  startedAt: (pid: number) => string | undefined,
 ): Holder | undefined {
   if (n === 0 || exists(join(dir, `${n}.released`))) return undefined;
   let holder: Holder;
@@ -102,7 +162,7 @@ function holderOf(
   }
   if (!Number.isInteger(holder?.pid) || typeof holder.at !== "number") return undefined;
   if (now - holder.at > staleMs) return undefined;
-  return alive(holder.pid) ? holder : undefined;
+  return sameProcessAlive(holder, alive, startedAt) ? holder : undefined;
 }
 
 /** Atomic: true when generation n is now ours, false when another process got it first. */
@@ -139,7 +199,7 @@ function attempt(
   o: Required<Omit<DirLockOptions, "onWait">>,
 ): Attempt {
   const n = highestGeneration(dir) + 1;
-  const current = holderOf(dir, n - 1, o.alive, o.now(), o.staleMs);
+  const current = holderOf(dir, n - 1, o.alive, o.now(), o.staleMs, o.startedAt);
   if (current) return { heldBy: current.pid };
   if (!createGeneration(dir, n, holder)) return "raced";
   if (highestGeneration(dir) !== n) {
@@ -157,29 +217,32 @@ function attempt(
  * release, which may be called more than once. Throws LockTimeoutError when
  * the holder outlasts `timeoutMs`.
  */
-export function acquireDirLock(dir: string, options: DirLockOptions = {}): () => void {
+export function acquireDirLock(dir: string, options: DirLockOptions = {}): DirLock {
   const o = {
     timeoutMs: 15 * 60_000,
     pollMs: 200,
     staleMs: 60 * 60_000,
     pid: process.pid,
     alive: processAlive,
+    startedAt: processStartedAt,
     now: Date.now,
     pause: pauseSync,
     ...options,
   };
   mkdirSync(dir, { recursive: true });
-  const holder: Holder = { pid: o.pid, at: o.now(), token: `${o.pid}-${randomUUID()}` };
+  const started = o.startedAt(o.pid);
+  const holder: Holder = {
+    pid: o.pid,
+    at: o.now(),
+    token: `${o.pid}-${randomUUID()}`,
+    ...(started === undefined ? {} : { started }),
+  };
   const deadline = o.now() + o.timeoutMs;
   let announced = false;
   for (;;) {
     const result = attempt(dir, { ...holder, at: o.now() }, o);
-    if (result !== "raced" && "generation" in result) {
-      const marker = join(dir, `${result.generation}.released`);
-      return () => {
-        if (!exists(marker)) writeFileSync(marker, holder.token);
-      };
-    }
+    if (result !== "raced" && "generation" in result)
+      return lockHandle(dir, result.generation, holder.token);
     if (result !== "raced") {
       if (!announced) options.onWait?.(result.heldBy);
       announced = true;
@@ -193,10 +256,56 @@ export function acquireDirLock(dir: string, options: DirLockOptions = {}): () =>
   }
 }
 
-/** Runs `fn` holding the lock. `fn` gets the release, for a hand-over that must free the lock before it returns. */
+function lockHandle(dir: string, generation: number, token: string): DirLock {
+  const marker = join(dir, `${generation}.released`);
+  const held = (): boolean => {
+    if (exists(marker)) return false;
+    try {
+      const holder = JSON.parse(readFileSync(join(dir, `${generation}.json`), "utf8")) as Holder;
+      return holder.token === token && highestGeneration(dir) === generation;
+    } catch {
+      return false;
+    }
+  };
+  const release = (): void => {
+    if (!exists(marker)) writeFileSync(marker, token);
+  };
+  return Object.assign(release, {
+    dir,
+    generation,
+    held,
+    assertHeld: (): void => {
+      if (!held())
+        throw new LockLostError(
+          `${dir} is not held by this process any more (generation ${generation} was released or taken over); nothing further was changed.`,
+        );
+    },
+  });
+}
+
+/**
+ * The lock another program took for this one and named by its generation
+ * (bootstrap.sh for the launcher, a launcher for the copy it hands over to):
+ * the handle of that generation when it is still the held one, otherwise
+ * undefined. The holder's pid stays the one that took it, which is this
+ * process (exec) or its waiting parent.
+ */
+export function adoptDirLock(dir: string, generation: number): DirLock | undefined {
+  if (!Number.isInteger(generation) || generation < 1) return undefined;
+  try {
+    const holder = JSON.parse(readFileSync(join(dir, `${generation}.json`), "utf8")) as Holder;
+    if (typeof holder?.token !== "string") return undefined;
+    const lock = lockHandle(dir, generation, holder.token);
+    return lock.held() ? lock : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Runs `fn` holding the lock. `fn` gets the lock, for a hand-over that passes it on or frees it before it returns. */
 export function withDirLock<T>(
   dir: string,
-  fn: (release: () => void) => T,
+  fn: (lock: DirLock) => T,
   options: DirLockOptions = {},
 ): T {
   const release = acquireDirLock(dir, options);
@@ -210,9 +319,15 @@ export function withDirLock<T>(
 /** Lock of everything a start changes in the shared clone: its checkout and the harness install. */
 export const UPDATE_LOCK_PATH = `${LOGS_DIR}/update-lock`;
 
+/** Lock of the image check and build of a start (cli.mts): one build of a tag at a time. */
+export const IMAGE_LOCK_PATH = `${LOGS_DIR}/image-lock`;
+
+/** Carries the generation of an update lock taken for the process that reads it. */
+export const UPDATE_LOCK_ENV = "SANDCASTLE_UPDATE_LOCK";
+
 export function withUpdateLock<T>(
   rootDir: string,
-  fn: (release: () => void) => T,
+  fn: (lock: DirLock) => T,
   options: DirLockOptions = {},
 ): T {
   return withDirLock(join(rootDir, UPDATE_LOCK_PATH), fn, options);
