@@ -179,7 +179,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
 | `switchAccountAt` | `{ "fiveHour": 85, "sevenDay": 95 }` | Percent of a subscription window at which an account gets no new agent call: the loop moves to the next account before the window runs out mid-call. The 5-hour window resets within hours and gets the wider margin; a 7-day one parked early keeps the account off for days. A number sets both. Integers 1-100 |
-| `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (limit waits and backoffs count). The loop stops with a `stopped` notification before a run or a wait that would end past the deadline. `SANDCASTLE_MAX_HOURS` overrides |
+| `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (failure backoffs count). The loop stops with a `stopped` notification before a run or a backoff that would end past the deadline. A usage limit wait never stops it: after the reset the deadline starts again. `SANDCASTLE_MAX_HOURS` overrides |
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
 | `autoCompactWindow` | `750000` | Context size in tokens at which Claude Code compacts (at least 100000; the model's window when that is smaller), written into the agent's settings.json. A value of 1 to 99 from an older config is read as the percentage of a 1M window left and converted (`25` is `750000`) — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git`, one after another; the first failure stops the run (dependencies, placeholders) |
@@ -805,8 +805,8 @@ as extra usage; the supervisor reads that report from the agent's stream:
   `account-switch` says so. A run cut short by a limit ends and the next run
   goes on on the new account; a review or fix round runs again there.
 - With every account out, the loop waits for the earliest reset
-  (`limit-wait`) and goes on on that account. `maxHours` still applies: a
-  wait past the deadline stops the loop instead.
+  (`limit-wait`) and goes on on that account. The wait does not count
+  against `maxHours`: after the reset the deadline starts again.
 - An account whose token Claude rejects is dropped for the rest of the loop
   when another one is left; with none left the loop stops.
 - Seven waits in a row without an agent call finishing stop the loop: that

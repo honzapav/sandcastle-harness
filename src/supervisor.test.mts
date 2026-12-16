@@ -280,7 +280,7 @@ test("maxHours stops the loop instead of starting a run past the deadline", asyn
   ]);
 });
 
-test("maxHours stops instead of a limit wait that would end past the deadline", async () => {
+test("maxHours starts again after a limit wait instead of stopping the loop", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
   const config = normalizeConfig({
@@ -294,9 +294,14 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
   });
   const sleeps: number[] = [];
   let clock = 0;
+  let calls = 0;
   const runAgent = async (): Promise<AgentRunResult> => {
     clock += 50 * 60_000;
-    throw new Error("claude-code exited with code 1:\nYou've hit your usage limit, try later");
+    calls++;
+    if (calls === 1) {
+      throw new Error("claude-code exited with code 1:\nYou've hit your usage limit, try later");
+    }
+    return okResult();
   };
   await assert.rejects(
     runSupervisor(config, root, {
@@ -305,17 +310,58 @@ test("maxHours stops instead of a limit wait that would end past the deadline", 
       now: () => clock,
       sleep: async (ms) => {
         sleeps.push(ms);
+        clock += ms;
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(calls, 2, "the run after the wait starts although the first deadline has passed");
+  assert.ok(sleeps.length > 0, "the loop waits for the reset instead of stopping");
+  assert.ok(
+    !eventLines(events).some((line) => line.startsWith("stopped")),
+    eventLines(events).join("\n"),
+  );
+});
+
+test("maxHours still stops a loop whose clock runs out without a limit wait after the reset", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 5,
+    maxHours: 1,
+    notify: `printf '%s %s\\n' "$SANDCASTLE_EVENT" "$SANDCASTLE_RUN" >> ${events}`,
+    notifyEvents: EVERY_LOOP_EVENT,
+  });
+  let clock = 0;
+  let calls = 0;
+  const runAgent = async (): Promise<AgentRunResult> => {
+    clock += 50 * 60_000;
+    calls++;
+    if (calls === 1) {
+      throw new Error("claude-code exited with code 1:\nYou've hit your usage limit, try later");
+    }
+    return incompleteResult();
+  };
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
       },
     }),
     (e: unknown) => e instanceof ExitError && e.code === 1,
   );
-  assert.deepEqual(eventLines(events), [
-    "run-started 1/5",
-    "run-failed 1/5",
-    "stopped 1/5",
-    "batch-summary 1/5",
-  ]);
-  assert.deepEqual(sleeps, [], "the 30-minute fallback wait would end past the 1-hour deadline");
+  assert.equal(
+    calls,
+    3,
+    "two 50-minute runs after the reset: the second ends past the restarted deadline",
+  );
+  assert.ok(eventLines(events).some((line) => line.startsWith("stopped")));
 });
 
 // The file-level pin (see the top) skips the theme choice; these tests are about it.

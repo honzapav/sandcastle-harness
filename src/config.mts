@@ -61,10 +61,12 @@ export interface HarnessConfig {
   /** Runs per supervisor lifetime. `SANDCASTLE_MAX_RUNS` overrides. */
   maxRuns: number;
   /**
-   * Wall-clock cap on the supervisor, in hours from its start. maxRuns caps
-   * attempts, not time: limit waits and failure backoffs can stretch a loop
-   * over days. Past the deadline the loop stops instead of starting or
-   * waiting for another run. `SANDCASTLE_MAX_HOURS` overrides; unset: no cap.
+   * Wall-clock cap on the supervisor, in hours from its start or from the
+   * last usage limit reset it waited for. maxRuns caps attempts, not time:
+   * failure backoffs can stretch a loop over days. Past the deadline the loop
+   * stops instead of starting a run or a backoff; a limit wait never stops
+   * it, the deadline starts again after the reset. `SANDCASTLE_MAX_HOURS`
+   * overrides; unset: no cap.
    */
   maxHours?: number;
   /**
