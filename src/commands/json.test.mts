@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { CleanupBusyError, RunAliveError } from "../cleanup.mts";
+import { ConfigError } from "../config.mts";
+import { SessionRunningError, StartError } from "../launch.mts";
+import { RunIdError } from "../run-id.mts";
+import { RunPortsError } from "../run-ports.mts";
+import { RetryableStartError } from "../start-update.mts";
+import { LockTimeoutError } from "../update-lock.mts";
+import { CommandError, describeError, errorReply } from "./json.mts";
+
+const fixture = (name: string): unknown =>
+  JSON.parse(
+    readFileSync(new URL(`../../fixtures/contract/${name}.json`, import.meta.url), "utf8"),
+  );
+
+test("a refusal the caller should repeat: exit 75 and the reason, as in the contract", () => {
+  const refusal = new RetryableStartError(
+    "Run r27 is already being started by process 48100; wait for that start to end.",
+    "run-starting",
+  );
+  const described = describeError(refusal);
+  assert.equal(described.exitCode, 75);
+  assert.deepEqual(errorReply(described), fixture("error"));
+});
+
+test("every error has a reason and an exit code: 75 to repeat, 2 for the arguments, 1 otherwise", () => {
+  const of = (e: unknown) => {
+    const d = describeError(e);
+    return [d.reason, d.exitCode, d.retryable];
+  };
+  assert.deepEqual(of(new RetryableStartError("x")), ["refused", 75, true]);
+  assert.deepEqual(of(new RetryableStartError("x", "shared-stack")), ["shared-stack", 75, true]);
+  assert.deepEqual(of(new LockTimeoutError("x")), ["lock-timeout", 75, true]);
+  assert.deepEqual(of(new CleanupBusyError("x")), ["cleanup-busy", 75, true]);
+  assert.deepEqual(of(new RunAliveError("x")), ["run-alive", 75, true]);
+  assert.deepEqual(of(new RunPortsError("x")), ["ports", 75, true]);
+  assert.deepEqual(of(new CommandError("github-unreadable", "x", { retryable: true })), [
+    "github-unreadable",
+    75,
+    true,
+  ]);
+  assert.deepEqual(of(new CommandError("usage", "x", { exitCode: 2 })), ["usage", 2, false]);
+  assert.deepEqual(of(new RunIdError("x")), ["usage", 2, false]);
+  assert.deepEqual(of(new ConfigError("x")), ["config", 1, false]);
+  assert.deepEqual(of(new StartError("x")), ["start-failed", 1, false]);
+  assert.deepEqual(of(new SessionRunningError("x")), ["run-exists", 1, false]);
+  assert.deepEqual(of(new Error("boom")), ["internal", 1, false]);
+  assert.equal(describeError(new Error("boom")).message, "boom");
+});

@@ -128,10 +128,12 @@ if [[ ! -x "$LAUNCHER" ]]; then
   # exactly that (npm ci). Every other repo has no lockfile: package.json
   # names the newest release (#semver:*) and no lockfile is written, so the
   # clone stays clean and the next fresh install is the newest release again.
+  # npm's output goes to stderr: stdout is the launcher's alone (the
+  # Dispatcher's commands print one JSON object there).
   if [[ -f "$HERE/package-lock.json" ]]; then
-    npm ci --prefix "$HERE"
+    npm ci --prefix "$HERE" >&2
   else
-    npm install --prefix "$HERE" --no-package-lock
+    npm install --prefix "$HERE" --no-package-lock >&2
   fi
 fi
 if [[ ! -x "$LAUNCHER" ]]; then

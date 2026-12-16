@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "runId": "r27",
+  "state": "preparing",
+  "phase": "prepare",
+  "startedAt": "2026-12-16T10:00:00.000Z",
+  "endedAt": null,
+  "branch": "backlog/issue-14",
+  "pr": null,
+  "changedFiles": null,
+  "costUsd": null,
+  "usage": null,
+  "outcome": null,
+  "reason": null,
+  "blocked": [],
+  "blockFailed": [],
+  "account": null,
+  "harnessUpdatePending": false,
+  "wip": null
+}

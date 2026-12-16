@@ -32,7 +32,14 @@ import { DEFAULT_RUN_ID } from "./run-id.mts";
  * start holds something, or runs are going on. The launcher exits with
  * RETRYABLE_EXIT_CODE.
  */
-export class RetryableStartError extends Error {}
+export class RetryableStartError extends Error {
+  /** Machine-readable, for a caller that reads the launcher's JSON (commands/json.mts). */
+  readonly reason: string;
+  constructor(message: string, reason = "refused") {
+    super(message);
+    this.reason = reason;
+  }
+}
 /** EX_TEMPFAIL: start again later, nothing is wrong with the repo. */
 export const RETRYABLE_EXIT_CODE = 75;
 
@@ -77,6 +84,7 @@ function handOverIfReplaced(steps: Pick<UpdateSteps, "launcherReplaced" | "reexe
   if (steps.reexec)
     throw new RetryableStartError(
       "The harness install changed again right after this start was handed over to it; start again.",
+      "install-changed",
     );
   steps.handOver("self", REPLACED);
 }
@@ -89,12 +97,14 @@ function refuseStart(steps: UpdateSteps, active: ActiveRun[]): void {
   if (same)
     throw new RetryableStartError(
       `Run ${runId} is already being started${same.pid === undefined ? "" : ` by process ${same.pid}`}; wait for that start to end.`,
+      "run-starting",
     );
   const others = active.filter((run) => run.runId !== runId);
   const hooks = config.hostPreStart.length + config.hostPostStop.length > 0;
   if (runId !== DEFAULT_RUN_ID && hooks && !config.perRunDatabase && others.length > 0)
     throw new RetryableStartError(
       `Run ${runId} is not started: this repo has hostPreStart/hostPostStop commands and perRunDatabase is false, so its runs share one stack, and the hostPostStop of one run would take it down under the other. Going on: ${describeRuns(others)}. Start again when it is over, or make the stack per run (perRunDatabase: true, see README, Runs).`,
+      "shared-stack",
     );
 }
 
@@ -180,6 +190,7 @@ export function updateForUnreadableConfig(
     throw new RetryableStartError(
       `The installed harness v${steps.installedVersion} cannot read .sandcastle/config.json: ${steps.message}\n` +
         `A newer harness may read it, but none is installed while a run of this repo is going on (${describeRuns(active)}). Start again when it is over.`,
+      "config-unreadable",
     );
   steps.followLatestRelease();
 }

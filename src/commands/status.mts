@@ -1,0 +1,146 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { RESOURCES_FILE } from "../cleanup.mts";
+import type { RunPaths } from "../run-dir.mts";
+import { DEFAULT_RUN_ID } from "../run-id.mts";
+import {
+  LAUNCH_FILE,
+  type LaunchRecord,
+  RESULT_FILE,
+  type RunPhase,
+  type RunProgress,
+  type RunState,
+  type RunStatus,
+  readJsonFile,
+  readUpdatePending,
+  runFile,
+  STATE_FILE,
+} from "../run-result.mts";
+import { SCHEMA } from "./json.mts";
+
+// `status --run <id> --json`: where a run stands, from what it wrote about
+// itself (run-result.mts) and from what is alive. It reads and never writes.
+//
+// - result.json is the run's end, whatever else is there.
+// - Otherwise state.json counts only while the supervisor that wrote it is
+//   alive (pid and start time): a supervisor that is gone without a result
+//   is a failed run, also when its tmux session still stands.
+// - Without state.json a run that is alive is being prepared: its launcher
+//   is starting it, or its session is up and the supervisor has not written
+//   yet.
+// - A run with something on record and nothing alive is failed; a run with
+//   nothing at all is unknown.
+
+export interface StatusDeps {
+  /** The shared clone. */
+  repoRoot: string;
+  paths: RunPaths;
+  /** Why the run counts as going on (cleanup.mts, runAliveReason), or undefined. */
+  aliveReason: () => string | undefined;
+  /** Whether the recorded process is still that process (update-lock.mts, sameProcessAlive). */
+  processAlive: (record: { pid: number; started?: string }) => boolean;
+}
+
+const STATE_OF: Record<RunPhase, RunState> = {
+  prepare: "preparing",
+  implement: "working",
+  review: "working",
+  fix: "working",
+  "hand-over": "handing-over",
+};
+
+export function runStatus(deps: StatusDeps): RunStatus {
+  const { repoRoot, paths } = deps;
+  const file = (name: string): string => runFile(repoRoot, paths, name);
+  const result = readJsonFile<RunStatus>(file(RESULT_FILE));
+  if (result?.schema === SCHEMA && typeof result.state === "string") return result;
+
+  const base: RunStatus = {
+    schema: SCHEMA,
+    runId: paths.runId,
+    state: "unknown",
+    phase: null,
+    startedAt: null,
+    endedAt: null,
+    branch: null,
+    pr: null,
+    changedFiles: null,
+    costUsd: null,
+    usage: null,
+    outcome: null,
+    reason: null,
+    blocked: [],
+    blockFailed: [],
+    account: null,
+    harnessUpdatePending: readUpdatePending(repoRoot),
+    wip: null,
+  };
+  const state = readJsonFile<RunProgress>(file(STATE_FILE));
+  if (state && Number.isInteger(state.pid) && state.phase in STATE_OF) {
+    const known: RunStatus = {
+      ...base,
+      startedAt: state.startedAt ?? null,
+      branch: state.branch ?? null,
+      pr: state.pr ?? null,
+      costUsd: state.costUsd ?? null,
+      usage: state.usage ?? null,
+      account: state.account ?? null,
+    };
+    if (deps.processAlive({ pid: state.pid, started: state.pidStartedAt ?? undefined }))
+      return { ...known, state: STATE_OF[state.phase], phase: state.phase };
+    return {
+      ...known,
+      state: "failed",
+      outcome: "failed",
+      reason: `The run's supervisor (process ${state.pid}) is gone and left no result.`,
+      // What the account stood at when the supervisor died says nothing of now.
+      account: null,
+    };
+  }
+
+  const launch = readJsonFile<LaunchRecord>(file(LAUNCH_FILE));
+  const launched: RunStatus = {
+    ...base,
+    startedAt: launch?.launchedAt ?? null,
+    branch: launch?.theme ?? null,
+  };
+  if (deps.aliveReason() !== undefined) {
+    // Run r0 writes no state: its session is all there is to see.
+    return paths.runId === DEFAULT_RUN_ID
+      ? { ...launched, state: "working" }
+      : { ...launched, state: "preparing", phase: "prepare" };
+  }
+  const trace =
+    launch !== undefined ||
+    (paths.runId !== DEFAULT_RUN_ID && existsSync(join(repoRoot, paths.dir, RESOURCES_FILE)));
+  if (trace)
+    return {
+      ...launched,
+      state: "failed",
+      outcome: "failed",
+      reason: `Run ${paths.runId} was started, is not going on and left no result.`,
+    };
+  return { ...base, reason: `Nothing on this machine is on record for run ${paths.runId}.` };
+}
+
+/** The status for a human at the terminal. */
+export function statusLines(status: RunStatus): string[] {
+  const lines = [
+    `run ${status.runId}: ${status.state}${status.outcome ? ` (${status.outcome})` : ""}`,
+  ];
+  if (status.branch)
+    lines.push(
+      `branch ${status.branch}${status.pr ? `, PR #${status.pr.number} ${status.pr.url}` : ""}`,
+    );
+  const spend: string[] = [];
+  if (status.costUsd !== null) spend.push(`cost $${status.costUsd.toFixed(2)}`);
+  if (status.account) {
+    const pct = (value: number | null): string => (value === null ? "?" : `${value}%`);
+    spend.push(
+      `account ${status.account.name} (5h ${pct(status.account.fiveHour)}, 7d ${pct(status.account.sevenDay)})`,
+    );
+  }
+  if (spend.length > 0) lines.push(spend.join(", "));
+  if (status.reason) lines.push(status.reason);
+  return lines;
+}

@@ -178,16 +178,48 @@ function readyIssue(
   return issue;
 }
 
+/** A ready issue as the Dispatcher's `themes` lists it; the title of an untrusted author is not given. */
+export interface ReadyIssueDetail {
+  number: number;
+  title: string | null;
+  labels: string[];
+  author: string;
+  updatedAt: string | null;
+}
+
 /** The backlog from gh; undefined when gh fails or prints no list. */
 export function readBacklog(
   gh: GhOutput,
   labels: HarnessConfig["labels"],
   trusted: string[],
 ): Backlog | undefined {
-  const byTrusted = (issue: Record<string, unknown>): boolean => {
+  return readBacklogWith(gh, labels, trusted, "number,author,body,labels,updatedAt")?.backlog;
+}
+
+/**
+ * The backlog with what `themes` says about each ready issue, from the same
+ * two calls. Text by anyone but a trusted author stays out: no body, no title.
+ */
+export function readBacklogDetails(
+  gh: GhOutput,
+  labels: HarnessConfig["labels"],
+  trusted: string[],
+): { backlog: Backlog; details: ReadyIssueDetail[] } | undefined {
+  return readBacklogWith(gh, labels, trusted, "number,title,author,body,labels,updatedAt");
+}
+
+function readBacklogWith(
+  gh: GhOutput,
+  labels: HarnessConfig["labels"],
+  trusted: string[],
+  readyFields: string,
+): { backlog: Backlog; details: ReadyIssueDetail[] } | undefined {
+  const loginOf = (issue: Record<string, unknown>): string => {
     const author = issue.author as { login?: unknown } | null | undefined;
-    return trusted.includes(String(author?.login ?? "").toLowerCase());
+    return String(author?.login ?? "");
   };
+  const byTrusted = (issue: Record<string, unknown>): boolean =>
+    trusted.includes(loginOf(issue).toLowerCase());
   const ready = ghJsonList(gh, [
     "issue",
     "list",
@@ -200,7 +232,7 @@ export function readBacklog(
     "--limit",
     String(READY_ISSUE_LIMIT),
     "--json",
-    "number,author,body,labels,updatedAt",
+    readyFields,
   ]);
   const tracking = ghJsonList(gh, [
     "issue",
@@ -215,7 +247,7 @@ export function readBacklog(
     "number,author,body,updatedAt",
   ]);
   if (!ready || !tracking) return undefined;
-  return {
+  const backlog: Backlog = {
     ready: ready.map((issue) =>
       readyIssue(issue, byTrusted(issue) ? String(issue.body ?? "") : "", labels.priority),
     ),
@@ -228,6 +260,14 @@ export function readBacklog(
       };
     }),
   };
+  const details = ready.map((issue) => ({
+    number: Number(issue.number),
+    title: byTrusted(issue) && typeof issue.title === "string" ? issue.title : null,
+    labels: labelNames(issue),
+    author: loginOf(issue),
+    updatedAt: stampOf(issue) ?? null,
+  }));
+  return { backlog, details };
 }
 
 /** Issue numbers a text lists: `#12`, not `other/repo#12` or `a#12`. */

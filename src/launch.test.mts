@@ -17,9 +17,10 @@ const config = normalizeConfig({
   keychain: { claudeToken: "c.default", githubToken: "g.token" },
 });
 
-function command(runId: string, runVars: Record<string, string>): string {
+function command(runId: string, runVars: Record<string, string>, theme?: string): string {
   return loopCommand({
     config,
+    theme,
     claudeService: "c.default",
     accounts: [],
     runVars,
@@ -41,8 +42,17 @@ test("the session command of a start without a run id is the one it always was: 
   assert.ok(!lines.some((line) => /^export SANDCASTLE_(RUN_ID|DB_|PORT_)/.test(line)));
   assert.equal(
     lines.at(-1),
-    " '/opt/harness/bin/sandcastle-loop' run 2>&1 | tee -a .sandcastle/logs/loop.log",
+    " '/opt/harness/bin/sandcastle-loop' supervise 2>&1 | tee -a .sandcastle/logs/loop.log",
   );
+  // Which branch the loop works on stays what the launcher's environment says.
+  assert.ok(!lines.some((line) => line.includes("SANDCASTLE_BRANCH")));
+});
+
+test("the session command of a run on a theme pins the supervisor to the theme's branch", () => {
+  const vars = runEnv("shop", "r7", { dbPort: 21022, portBase: 21023 });
+  const lines = command("r7", vars, "sandcastle/issue-14").split("\n");
+  assert.ok(lines.includes("export SANDCASTLE_BRANCH='sandcastle/issue-14'"));
+  assert.throws(() => command("r7", vars, "sandcastle/issue-14'; rm -rf ~; '"), /theme/);
 });
 
 test("the session command of a numbered run carries its id and ports and writes its own log", () => {

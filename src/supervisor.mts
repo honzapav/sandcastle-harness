@@ -124,6 +124,17 @@ import {
 import { runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId, RUN_ID_ENV } from "./run-id.mts";
 import { DB_NAME_ENV, DB_PORT_ENV, expandRunEnv, runEnvFrom } from "./run-ports.mts";
+import {
+  type AccountUse,
+  accountUse,
+  createRunReport,
+  NO_FACTS,
+  phaseOfAgent,
+  type RunFacts,
+  type RunPhase,
+  stopRequested,
+  type WipResult,
+} from "./run-result.mts";
 import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
 import {
   redact,
@@ -163,6 +174,7 @@ import {
   startHeartbeat,
   takeWebhookSecret,
 } from "./webhook.mts";
+import { pushWip } from "./wip.mts";
 
 // Supervisor: run() in a limit-survival loop. The loop never runs on extra
 // usage: a call that bills as extra usage or hits a Claude subscription limit
@@ -495,6 +507,8 @@ export interface SupervisorDeps {
   predecessorFacts?: (backlog: Backlog) => PredecessorFacts;
   /** The loop's GitHub identity (token from the launcher or the App's renewed tokens); production: startGithubAuth. */
   startGithubAuth?: typeof startGithubAuth;
+  /** Pushes a stopped run's unfinished work to its branch; production: wip.mts. */
+  pushWip?: typeof pushWip;
 }
 
 /** Set by the loop once its notifier exists; reports nothing for the loop's own exit. */
@@ -565,11 +579,19 @@ export async function runSupervisor(
       }).trim());
   const now = deps.now ?? Date.now;
   const loopStartedAt = new Date(now());
-  const config = applyEnvOverrides(baseConfig);
+  const ownConfig = applyEnvOverrides(baseConfig);
   // The run this supervisor is (run-dir.mts): the launcher passes its id and,
   // when it reserved ports for it, the run's variables. Without an id it is
   // run r0, with the paths and names of a loop before runs were numbered.
-  const paths = runPaths(config.project, parseRunId(process.env[RUN_ID_ENV]));
+  const paths = runPaths(ownConfig.project, parseRunId(process.env[RUN_ID_ENV]));
+  // A numbered run is the Dispatcher's: it orders the themes and reads the
+  // run's state and result (run-result.mts), so the run asks no model for an
+  // order (`plan`) and sends no webhook report. The repo's notify command
+  // still hears of it.
+  const config: HarnessConfig =
+    paths.runId === DEFAULT_RUN_ID
+      ? ownConfig
+      : { ...ownConfig, plan: undefined, webhook: undefined };
   const runVars = runEnvFrom(process.env);
   const promptsDir = paths.runId === DEFAULT_RUN_ID ? undefined : paths.prompts;
   const writePrompt = (
@@ -594,6 +616,14 @@ export async function runSupervisor(
         ? { name: runVars[DB_NAME_ENV], port: Number(runVars[DB_PORT_ENV]) }
         : null,
   });
+  // What `status` reads of a numbered run: where it stands (state.json) and
+  // how it ended (result.json). `runFacts` grows as the loop learns its
+  // branch, PR and account; an end before that reports what there is.
+  const report = createRunReport(repoRoot, paths, { now, warn: log });
+  let runPhase: RunPhase = "prepare";
+  let runFacts: () => RunFacts = () => NO_FACTS;
+  let runWip: WipResult | null = null;
+  report.update(runPhase, runFacts());
   // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
   resetHostPostStopClaim(repoRoot, paths.claim);
   // The loop end in progress: every way out waits for it instead of starting
@@ -786,8 +816,20 @@ export async function runSupervisor(
   // Set when the loop ends with themes left that wait for a merge: the PRs.
   let batchWaitingPrs: number[] | undefined;
   let openAtStart: number | undefined;
-  const addCost = (usd: number | undefined): void => {
+  let batchUsage: TokenUsage | undefined;
+  // The account the loop is on, once there is a pool of them.
+  let accountNow: () => AccountUse | null = () => null;
+  runFacts = () => ({
+    branch,
+    pr: batchPr ? { number: batchPr.number, url: batchPr.url } : null,
+    costUsd: batchCostUsd === undefined ? null : Math.round(batchCostUsd * 1e4) / 1e4,
+    usage: batchUsage ?? null,
+    account: accountNow(),
+  });
+  const addCost = (usd: number | undefined, usage?: TokenUsage): void => {
     if (usd !== undefined) batchCostUsd = (batchCostUsd ?? 0) + usd;
+    if (usage) batchUsage = addUsage(batchUsage ?? ZERO_USAGE, usage);
+    report.update(runPhase, runFacts());
   };
   const progress = (): string => {
     const done = closedEarlier + closedInBatch.size;
@@ -903,6 +945,14 @@ export async function runSupervisor(
     const reason = error instanceof Error ? error.message : String(error);
     const message = `The supervisor crashed: ${secretFree(reason).slice(0, 300)}`;
     log(message);
+    report.finish(runFacts(), {
+      end: `crashed: ${secretFree(reason).slice(0, 300)}`,
+      ok: false,
+      blocked: [],
+      blockFailed: [],
+      changedFiles: null,
+      wip: null,
+    });
     await notifier.crashed(message, lastRunId);
   };
   if (config.webhook && !webhookOn) {
@@ -996,6 +1046,7 @@ export async function runSupervisor(
     );
   for (const account of fromEnv.accounts) rememberSecret(account.token);
   const pool = new AccountPool(fromEnv.accounts, now);
+  accountNow = () => accountUse(pool.current);
   log(
     `Claude accounts: ${pool.accounts.map((account) => account.name).join(" > ")} (never on extra usage; switch at ${config.switchAccountAt.fiveHour}% of the 5-hour, ${config.switchAccountAt.sevenDay}% of a 7-day window).`,
   );
@@ -1173,6 +1224,27 @@ export async function runSupervisor(
       log(`Could not record the run's containers: ${(e as Error).message}`);
     }
   };
+  // A numbered run says which phase it is in when an agent call starts, and
+  // keeps its state fresh from the call's stream (at most once a minute):
+  // the stream is also where the account's windows come from (LimitGuard).
+  type AgentOptions = Parameters<typeof baseRunAgent>[0];
+  const reported = (options: AgentOptions): AgentOptions => {
+    if (!report.active) return options;
+    runPhase = phaseOfAgent(options.name ?? "");
+    report.update(runPhase, runFacts());
+    const logging = options.logging;
+    if (logging?.type !== "file") return options;
+    return {
+      ...options,
+      logging: {
+        ...logging,
+        onAgentStreamEvent: (event) => {
+          logging.onAgentStreamEvent?.(event);
+          report.touch(runFacts);
+        },
+      },
+    };
+  };
   const runAgent: typeof baseRunAgent = async (options) => {
     egress?.ensure();
     recordContainers();
@@ -1183,7 +1255,7 @@ export async function runSupervisor(
     recording.unref();
     const offset = egress?.mark() ?? 0;
     try {
-      return await baseRunAgent(options);
+      return await baseRunAgent(reported(options));
     } finally {
       clearTimeout(first);
       clearInterval(recording);
@@ -1492,7 +1564,7 @@ export async function runSupervisor(
         subagents: facts.subagents,
         prompt: promptHash,
       });
-      addCost(costUsd);
+      addCost(costUsd, facts.usage);
       log(line);
       await notify("issue-done", line);
     }
@@ -1718,7 +1790,7 @@ export async function runSupervisor(
       });
       const reviewMs = Date.now() - startedAt;
       const usage = usageOfRun(result);
-      addCost(costOf(usage, resolveModelPrice(model, config.pricing)));
+      addCost(costOf(usage, resolveModelPrice(model, config.pricing)), usage);
       const sessions = result.iterations.map((iteration) =>
         readSessionText(iteration.sessionFilePath),
       );
@@ -1838,7 +1910,7 @@ export async function runSupervisor(
           });
         });
         const usage = usageOfRun(result);
-        addCost(costOf(usage, price));
+        addCost(costOf(usage, price), usage);
         const fixMs = Date.now() - startedAt;
         const line = formatIterationLine({
           iteration: round,
@@ -1994,6 +2066,80 @@ export async function runSupervisor(
   }
 
   async function endLoop(outcome: string, runId: string, ok: boolean): Promise<void> {
+    runPhase = "hand-over";
+    report.update(runPhase, runFacts());
+    try {
+      await endLoopBody(outcome, runId, ok);
+    } finally {
+      writeRunResult(outcome, ok);
+    }
+  }
+
+  // A numbered run's result.json: written last, after hostPostStop, so a
+  // reader that finds it finds a run with nothing left to do.
+  function writeRunResult(end: string, ok: boolean): void {
+    if (!report.active) return;
+    const facts = runFacts();
+    // An end before the batch was set up has no reason, files or blocked issues.
+    const reason = summaryReady ? batchReason : undefined;
+    report.finish(
+      // A draft closed as empty is no PR of the run.
+      reason?.startsWith("Empty batch:") ? { ...facts, pr: null } : facts,
+      {
+        end,
+        ok,
+        reason,
+        blocked: summaryReady ? batchBlocked : [],
+        blockFailed: summaryReady ? batchBlockFailed : [],
+        changedFiles: summaryReady ? changedFiles() : null,
+        wip: runWip,
+      },
+    );
+  }
+
+  // Files the batch branch changes against mainBranch, by GitHub's compare;
+  // null when gh could not tell.
+  function changedFiles(): string[] | null {
+    try {
+      const listed: unknown = JSON.parse(
+        ghBatch([
+          "api",
+          `repos/{owner}/{repo}/compare/${config.mainBranch}...${branch}`,
+          "--jq",
+          "[.files[].filename]",
+        ]),
+      );
+      return Array.isArray(listed) ? listed.map(String) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // `stop --run <id> --json` leaves a request before it ends the session:
+  // what the agent had not committed or pushed goes to the batch branch, so
+  // the run's clone can be removed. Any other stop pushes nothing.
+  function pushStoppedWork(): WipResult {
+    const none = (reason: string): WipResult => ({ pushed: false, commit: null, reason });
+    if (!summaryReady) return none("the run was stopped before it started to work");
+    const repo = checkoutRepo();
+    if (!repo) return none("the run has no checkout of the repo yet");
+    const result = (deps.pushWip ?? pushWip)({
+      repo,
+      branch,
+      message: `${config.commitPrefix}: work in progress, run ${paths.runId} stopped`,
+      trustedWorktree: !inContainer,
+    });
+    log(
+      result.pushed
+        ? `Stop requested: the work on ${branch} is on origin${result.commit ? ` (commit ${result.commit} holds what was not committed)` : ""}.`
+        : `Stop requested, but the work on ${branch} was not pushed: ${result.reason}`,
+    );
+    return result;
+  }
+
+  async function endLoopBody(outcome: string, runId: string, ok: boolean): Promise<void> {
+    if (report.active && outcome.startsWith("stopped by ") && stopRequested(repoRoot, paths))
+      runWip = pushStoppedWork();
     if (summaryReady) await sendBatchSummary(outcome, runId, ok);
     // Themes left waiting for a merge: the phone's end message is a stop that
     // needs a human, not a finished backlog.
@@ -2448,7 +2594,7 @@ export async function runSupervisor(
       const planMs = Date.now() - startedAt;
       const usage = usageOfRun(result);
       const costUsd = costOf(usage, resolveModelPrice(plan.model, config.pricing));
-      addCost(costUsd);
+      addCost(costUsd, usage);
       recordCall(result, {
         run,
         phase: "plan",

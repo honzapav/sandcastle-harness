@@ -964,6 +964,122 @@ A numbered run writes `.sandcastle/runs/r27/resources.json` at its start:
 `containers` (full ids seen on its network or mounting its clone),
 `network`, `proxy` and `db` (`name`, `port`).
 
+### Dispatcher commands
+
+Four commands are made for a program, the Dispatcher, that starts runs and
+follows them. Call them through `bootstrap.sh`, like every other command:
+
+```bash
+./.sandcastle/bootstrap.sh themes --json
+./.sandcastle/bootstrap.sh run --theme backlog/issue-14 --run-id r27 [--account tempo]
+./.sandcastle/bootstrap.sh status --run r27 --json
+./.sandcastle/bootstrap.sh stop --run r27 --json
+```
+
+Each prints exactly one JSON object with `"schema": 1` on stdout, in one
+line, and nothing else there; every other line of the launcher and of the
+tools it runs goes to stderr. A copy of `bootstrap.sh` from before these
+commands prints npm's output on stdout when it installs the harness: copy
+the template again. `fixtures/contract/` holds one example of every reply;
+the tests compare the commands with them.
+
+An error is a reply too:
+
+```json
+{ "schema": 1, "error": { "reason": "run-starting", "message": "Run r27 is already being started by process 48100; wait for that start to end.", "retryable": true } }
+```
+
+| Exit code | Meaning | `reason` |
+|---|---|---|
+| 0 | The reply is the command's answer. | |
+| 75 | Nothing is wrong and nothing was changed that the same call would not change again: repeat the call later. `retryable` is true. | `lock-timeout`, `lock-lost`, `run-starting`, `shared-stack`, `install-changed`, `config-unreadable`, `ports`, `github-unreadable`, `stop-timeout`, `cleanup-busy`, `run-alive`, `refused` |
+| 2 | The call itself is wrong. | `usage`, `invalid-theme`, `unknown-account` |
+| 1 | Any other error. | `config`, `start-failed`, `run-exists`, `stop-failed`, `internal` |
+
+**`themes --json`** lists what the repo has for a run to work on: the themes
+a start would find (see Themes), each with its ready issues, the branches of
+other themes it waits for (`dependsOn`), its open PR and whether a run can
+work on it now (`workable`; `wait` says what it waits for). It reads GitHub
+and nothing else: it starts nothing, takes no lock, writes no file and asks
+no model, and the order is the rules' alone (a theme with an open PR first,
+then by lowest issue number). It makes four `gh` calls (the caller's own
+login, the ready issues, the tracking issues, the open PRs), a fifth for the
+states of all predecessors outside the ready list when there are any, and
+two more in a repo that does not set `trustedAuthors`. The title of an issue
+whose author is not trusted is `null`: text by others is never passed on.
+`harness` is the installed version, `perRunDatabase` the repo's setting.
+Without `--json` it prints one line a theme.
+
+**`run --theme <branch> --run-id r<number> [--account <name>]`** starts one
+run on one theme and returns once its tmux session is up; the run goes on
+there, whatever becomes of the caller. It is a `start` with the same checks,
+update, ports and `hostPreStart`, and it always prints JSON. The supervisor
+is pinned to the theme's branch: it works on that theme and ends.
+`--account` is a key of `keychain.claudeTokens`; the run then works on that
+account and no other. The reply names the `runId`, the `branch`, the
+`account`, the `tmux` socket, the `pid` of the session's process, the run's
+log directory (`logs`, absolute), the `harness` version and
+`harnessUpdatePending`. A run id whose session exists is refused
+(`run-exists`); the records of an earlier run of the same id are replaced.
+
+Every numbered run (`--run-id`, also with `start`) leaves the theme order to
+its caller and reports to its caller alone: it runs no `plan` phase and
+sends no webhook report. The repo's `notify` command still hears of it.
+
+**`status --run r<number> --json`** says where the run stands. It reads the
+run's records and looks at what is alive; it never starts, changes or
+cleans anything.
+
+| `state` | Meaning |
+|---|---|
+| `preparing` | The launcher is starting the run, or the supervisor is setting up (`phase: "prepare"`). |
+| `working` | An agent call is going on: `phase` is `implement`, `review` or `fix`. |
+| `handing-over` | The run is ending: summary, `hostPostStop` (`phase: "hand-over"`). |
+| `done` | The run ended by itself: `outcome` is `pr` or `no-change`. |
+| `stopped` | The run was stopped (`outcome: "stopped"`). |
+| `failed` | The run ended on an error, or its supervisor is gone without a result (`outcome: "failed"`, `reason` says which). |
+| `unknown` | Nothing on this machine is on record for the run. Not an error. |
+
+`outcome` is `null` while the run goes on. `pr` is `{ number, url }` of the
+run's PR. `no-change` comes with the `reason` (it starts with `Empty batch:`
+or `No new commit:`, as in the batch summary), with `blocked`, the issues the
+run labelled as blocked, and `blockFailed`, the ones it could not label.
+`changedFiles` lists the files the branch changes against the main branch
+(GitHub's compare, at the end of the run; `null` when not read). `costUsd`
+and `usage` are the run's totals so far. `account` is the Claude account the
+run is on: `{ name, fiveHour, sevenDay, at }`, percent of the 5-hour and of
+the fullest 7-day window as Claude Code's own stream last said, and when
+that was (`at`). A number the stream has not given is `null`; nothing is
+estimated. While an agent call runs the record follows the stream by at most
+a minute. `harnessUpdatePending` is true when the last `start`, `check` or
+`run` of the repo found a newer harness waiting for the repo's runs to end.
+`wip` is set by a `stop` (below).
+
+The supervisor writes `state.json` while the run goes on and `result.json`
+at its end, both in the run's log directory
+(`.sandcastle/logs/runs/r27/`), which a cleanup leaves. `result.json` has
+the shape of the `status` reply and is written last, after `hostPostStop`.
+A `state.json` whose supervisor (pid and start time) is no longer alive is a
+failed run, also while its tmux session still stands. Run `r0` writes
+neither.
+
+**`stop --run r<number> --json`** ends the run and leaves nothing of it on
+the machine. It asks the supervisor for the unfinished work, ends the tmux
+session, waits until nothing of the run is alive and then runs the cleanup
+(see Cleanup). The supervisor commits what the agent had not committed and
+pushes it, with any commit that was not pushed yet, to the run's branch
+(one commit, `<commitPrefix>: work in progress, run r27 stopped`, never
+forced); `wip` says whether that worked (`pushed`, the `commit` made, the
+`reason` when not). The reply is the `status` reply (`state: "stopped"`,
+`outcome: "stopped"`, the `branch`) plus `cleanup` with what was `removed`,
+`left` and `skipped`. Calling it twice, or on a run that already ended, is
+safe: nothing is signalled, the cleanup finds nothing and the reply is the
+run's status. A run that is still being started is refused with exit 75
+(`run-starting`), and so is a supervisor that has not ended in time
+(`stop-timeout`); in both cases nothing was cleaned and the call is repeated.
+`stop` without `--json` behaves as before: it ends the session, pushes
+nothing and cleans nothing.
+
 ### Claude accounts and limits
 
 The loop never runs on extra usage. Claude Code reports, at every API call,

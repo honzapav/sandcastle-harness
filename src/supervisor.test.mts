@@ -6094,3 +6094,329 @@ test("a numbered run whose network is another run's ends before any agent run, a
   assert.match(logged.join("\n"), /exists and is not run r7's/);
   assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8").trim().split(" ")[0], "r7");
 });
+
+// The Dispatcher's runs (src/commands/, ADR-0004): a numbered run reports to
+// nobody but its own state.json and result.json, which `status` reads.
+async function withEnv<T>(
+  vars: Record<string, string | undefined>,
+  body: () => Promise<T>,
+): Promise<T> {
+  const before = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+  const set = (values: Record<string, string | undefined>): void => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  set(vars);
+  try {
+    return await body();
+  } finally {
+    set(before);
+  }
+}
+
+const dispatchConfig = (root: string, extra: Record<string, unknown> = {}) =>
+  normalizeConfig({
+    review: false,
+    plan: { model: "claude-sonnet-4-5" },
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 3,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+    notify: `printf '%s\\n' "$SANDCASTLE_EVENT" >> ${join(root, "events.txt")}`,
+    notifyEvents: EVERY_LOOP_EVENT,
+    ...extra,
+  });
+
+const runRecord = (root: string, runId: string, file: string): Record<string, unknown> =>
+  JSON.parse(readFileSync(join(root, ".sandcastle", "logs", "runs", runId, file), "utf8"));
+const hasRunRecord = (root: string, runId: string, file: string): boolean =>
+  existsSync(join(root, ".sandcastle", "logs", "runs", runId, file));
+
+const THEME_3_PIN = { SANDCASTLE_RUN_ID: "r7", SANDCASTLE_BRANCH: THEME_3 };
+const COMPARE_FILES_3 = `${COMPARE_ISSUE_3} --jq [.files[].filename]`;
+
+for (const row of [
+  { name: "a start without a run id", env: {}, planned: true },
+  { name: "a numbered run", env: { SANDCASTLE_RUN_ID: "r7" }, planned: false },
+]) {
+  test(`the plan phase and the webhook report: ${row.name} ${row.planned ? "has both" : "has neither"}`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root);
+    const open = new Set([3, 4]);
+    const branches: string[] = [];
+    const posted: Posted[] = [];
+    await withHookSecret(() =>
+      withEnv({ SANDCASTLE_BRANCH: undefined, SANDCASTLE_RUN_ID: undefined, ...row.env }, () =>
+        assert.rejects(
+          runSupervisor(config, root, {
+            ...baseDeps,
+            ...hookDeps,
+            fetch: captureFetch(posted),
+            ghOutput: ghWithPrs([]),
+            backlog: () => ({ ready: [...open].map((number) => ({ number })), tracking: [] }),
+            runAgent: async (options) => {
+              const branch = (options.branchStrategy as { branch: string }).branch;
+              branches.push(branch);
+              if (branch === PLAN_BRANCH) return planResult("4 3");
+              open.delete(issueOf(branch));
+              return issueDoneResult();
+            },
+          }),
+          (e: unknown) => e instanceof ExitError && e.code === 0,
+        ),
+      ),
+    );
+    assert.equal(branches.includes(PLAN_BRANCH), row.planned, branches.join(" "));
+    assert.equal(posted.length > 0, row.planned, `${posted.length} webhook posts`);
+    // The notify command is the repo's own and hears of both.
+    assert.ok(eventLines(join(root, "events.txt")).includes("batch-summary"));
+    assert.deepEqual([...branches].filter((b) => b !== PLAN_BRANCH).sort(), [THEME_3, THEME_4]);
+    // Run r0 keeps no record of itself.
+    assert.equal(hasRunRecord(root, "r7", "result.json"), !row.planned);
+    assert.ok(!existsSync(join(root, ".sandcastle", "logs", "state.json")));
+    assert.ok(!existsSync(join(root, ".sandcastle", "logs", "result.json")));
+  });
+}
+
+test("a run on one theme writes where it stands while it works and its result at the end: a PR", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  let clock = Date.parse("2026-12-16T10:00:20Z");
+  const reset = clock / 1000 + 3600;
+  const seen: Record<string, unknown>[] = [];
+  const branches: string[] = [];
+  const restore = withAccounts({ tempo: "tok-tempo" });
+  try {
+    await withEnv(THEME_3_PIN, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          now: () => clock,
+          ghOutput: batchGhWith(
+            [],
+            [
+              ["pr list --state open", "[]"],
+              [COMPARE_FILES_3, '["src/a.ts","src/a.test.ts"]'],
+              [COMPARE_ISSUE_3, "2"],
+            ],
+          ),
+          backlog: () => ({ ready: [{ number: 3 }, { number: 4 }], tracking: [] }),
+          commitMessage: () => "RALPH: x\n\nCloses #3",
+          runAgent: async (options) => {
+            branches.push((options.branchStrategy as { branch: string }).branch);
+            if (branches.length > 1) return okResult();
+            seen.push(runRecord(root, "r7", "state.json"));
+            // A minute into the call the stream says how full the account is.
+            clock += 61_000;
+            rateLimit(options, {
+              status: "allowed",
+              resetsAt: reset,
+              rateLimitType: "five_hour",
+              unifiedWindows: {
+                five_hour: { utilization: 0.4212, resetsAt: reset },
+                seven_day: { utilization: 0.61, resetsAt: reset + 86_400 },
+              },
+            });
+            seen.push(runRecord(root, "r7", "state.json"));
+            return { ...issueDoneResult(), commits: [{ sha: "a1" }] };
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    );
+  } finally {
+    restore();
+  }
+  // One theme, then the end: the other ready issue is another run's.
+  assert.deepEqual([...new Set(branches)], [THEME_3]);
+  const pr = { number: 9, url: "https://github.com/honzapav/portuni/pull/9" };
+  assert.equal(seen[0].phase, "implement");
+  assert.equal(seen[0].branch, THEME_3);
+  assert.deepEqual(seen[0].pr, pr);
+  assert.equal(seen[0].pid, process.pid);
+  // The account is known, how full it is only once the stream has said.
+  assert.deepEqual(seen[0].account, { name: "tempo", fiveHour: null, sevenDay: null, at: null });
+  assert.deepEqual(seen[1].account, {
+    name: "tempo",
+    fiveHour: 42.12,
+    sevenDay: 61,
+    at: "2026-12-16T10:01:21.000Z",
+  });
+  const result = runRecord(root, "r7", "result.json");
+  assert.deepEqual(
+    {
+      schema: result.schema,
+      runId: result.runId,
+      state: result.state,
+      phase: result.phase,
+      branch: result.branch,
+      pr: result.pr,
+      changedFiles: result.changedFiles,
+      outcome: result.outcome,
+      reason: result.reason,
+      blocked: result.blocked,
+      blockFailed: result.blockFailed,
+      harnessUpdatePending: result.harnessUpdatePending,
+      wip: result.wip,
+    },
+    {
+      schema: 1,
+      runId: "r7",
+      state: "done",
+      phase: null,
+      branch: THEME_3,
+      pr,
+      changedFiles: ["src/a.ts", "src/a.test.ts"],
+      outcome: "pr",
+      reason: null,
+      blocked: [],
+      blockFailed: [],
+      harnessUpdatePending: false,
+      wip: null,
+    },
+  );
+  assert.equal(result.startedAt, "2026-12-16T10:00:20.000Z");
+  assert.equal((result.account as { name: string }).name, "tempo");
+  // result.json is the `status` reply of the contract, key for key.
+  const contract = JSON.parse(
+    readFileSync(new URL("../fixtures/contract/status-pr.json", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(Object.keys(result), Object.keys(contract));
+});
+
+test("a run that ends its theme without a change says so: no-change, with the issues it blocked and could not block", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  const base = batchGhWith(
+    [],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_FILES_3, "[]"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+  );
+  await withEnv({ ...THEME_3_PIN, SANDCASTLE_BRANCH: "backlog/tracking-10" }, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: (args) => {
+          if (args.slice(0, 3).join(" ") === "issue edit 12") throw new Error("HTTP 502");
+          return base(args.map((arg) => arg.replace("backlog/tracking-10", THEME_3)));
+        },
+        backlog: () => ({
+          ready: [{ number: 11 }, { number: 12 }],
+          tracking: [{ number: 10, body: "- #11\n- #12" }],
+        }),
+        commitMessage: () => "",
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.state, "done");
+  assert.equal(result.outcome, "no-change");
+  assert.match(
+    String(result.reason),
+    /^Empty batch: backlog\/tracking-10 has no change against main\./,
+  );
+  assert.deepEqual(result.blocked, [11]);
+  assert.deepEqual(result.blockFailed, [12]);
+  // The draft was closed as empty: the run has no PR.
+  assert.equal(result.pr, null);
+  assert.deepEqual(result.changedFiles, []);
+});
+
+for (const row of [
+  { name: "asked by `stop --json`", requested: true },
+  { name: "ended any other way", requested: false },
+]) {
+  test(`a run stopped by a signal, ${row.name}: stopped, the unfinished work ${row.requested ? "pushed" : "left alone"}`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root, { sandbox: "host" });
+    const probe: SignalProbe = {};
+    const pushes: Record<string, unknown>[] = [];
+    const logs = join(root, ".sandcastle", "logs", "runs", "r7");
+    await withEnv(THEME_3_PIN, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          onStopSignal: (handler) => {
+            probe.handler = handler;
+          },
+          ghOutput: batchGhWith(
+            [],
+            [
+              ["pr list --state open", "[]"],
+              [COMPARE_FILES_3, '["src/a.ts"]'],
+              [COMPARE_ISSUE_3, "1"],
+            ],
+          ),
+          backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+          pushWip: (options) => {
+            pushes.push({ ...options });
+            return { pushed: true, commit: "3f9c2b7", reason: null };
+          },
+          runAgent: async () => {
+            if (row.requested) {
+              mkdirSync(logs, { recursive: true });
+              writeFileSync(join(logs, "stop-request.json"), '{"schema":1,"runId":"r7"}\n');
+            }
+            await sendSigterm(probe);
+            return incompleteResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError,
+      ),
+    );
+    assert.equal(probe.exit, 143);
+    const result = runRecord(root, "r7", "result.json");
+    assert.equal(result.state, "stopped");
+    assert.equal(result.outcome, "stopped");
+    assert.equal(result.reason, "stopped by SIGTERM");
+    assert.equal(result.branch, THEME_3);
+    assert.deepEqual(result.changedFiles, ["src/a.ts"]);
+    if (row.requested) {
+      assert.deepEqual(pushes, [
+        {
+          repo: root,
+          branch: THEME_3,
+          message: "RALPH: work in progress, run r7 stopped",
+          trustedWorktree: true,
+        },
+      ]);
+      assert.deepEqual(result.wip, { pushed: true, commit: "3f9c2b7", reason: null });
+    } else {
+      assert.deepEqual(pushes, []);
+      assert.equal(result.wip, null);
+    }
+  });
+}
+
+test("a run whose supervisor crashes leaves a failed result with the reason", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  await withEnv(THEME_3_PIN, () =>
+    assert.rejects(
+      runSupervisorReportingCrash(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+        runAgent: async () => {
+          throw new Error("boom");
+        },
+        sleep: async () => {
+          throw new Error("timer broke");
+        },
+      }),
+      /timer broke/,
+    ),
+  );
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.state, "failed");
+  assert.equal(result.outcome, "failed");
+  assert.match(String(result.reason), /crashed: timer broke/);
+  assert.equal(result.branch, THEME_3);
+});

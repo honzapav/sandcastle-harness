@@ -204,3 +204,19 @@ test("the launcher reads every account's token inside the tmux command", () => {
     ],
   );
 });
+
+test("the guard records when the stream last said how full the account is; a released account says nothing", () => {
+  let now = NOW;
+  const account: Account = { name: "tempo", token: "a", exhaustedUntil: 0 };
+  const pool = new AccountPool([account], () => now);
+  const seen = () => account.infoAt;
+  assert.equal(seen(), undefined);
+  new LimitGuard(account, () => now).watch(new AbortController())({ type: "raw", line: LIVE_LINE });
+  assert.equal(seen(), NOW);
+  now = NOW + 90_000;
+  new LimitGuard(account, () => now).watch(new AbortController())({ type: "raw", line: LIVE_LINE });
+  assert.equal(seen(), NOW + 90_000);
+  pool.release(account);
+  assert.equal(seen(), undefined);
+  assert.equal(account.info, undefined);
+});

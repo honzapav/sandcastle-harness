@@ -15,6 +15,12 @@ import { webhookExportLines } from "./webhook.mts";
 
 export class StartError extends Error {}
 
+/** The run this start is for already has a session. */
+export class SessionRunningError extends StartError {}
+
+/** Pins the supervisor to a branch (batch.mts, resolveBatchBranch). */
+export const BRANCH_ENV = "SANDCASTLE_BRANCH";
+
 /** The Keychain entry of the loop's GitHub identity: the App's private key or the token. */
 export function githubService(config: HarnessConfig): string {
   return config.githubApp?.privateKeyKeychainService ?? (config.keychain.githubToken as string);
@@ -28,11 +34,13 @@ export interface LoopCommandOptions {
   runVars: Record<string, string>;
   profile?: string;
   reviewOnly?: boolean;
+  /** The theme branch a dispatched run works on (`run --theme`); the supervisor is pinned to it. */
+  theme?: string;
   /** The run's loop.log. */
   logPath: string;
   /** PATH of the launcher. */
   path: string;
-  /** The launcher the session runs `run` with. */
+  /** The launcher the session runs `supervise` with. */
   bin: string;
   /** Prefix that keeps the machine awake (secretstore.mts). */
   keepAwake: string;
@@ -48,6 +56,8 @@ export function loopCommand(o: LoopCommandOptions): string {
   const { config, logPath } = o;
   if (o.path.includes("'"))
     throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
+  if (o.theme !== undefined && !/^[A-Za-z0-9._/-]+$/.test(o.theme))
+    throw new StartError(`The theme branch '${o.theme}' cannot be passed to tmux safely.`);
   // The OTLP header is a secret and travels like the tokens: read inside the
   // session, never in argv, config or the log.
   // With an App the launcher hands over its private key; the supervisor
@@ -61,6 +71,8 @@ export function loopCommand(o: LoopCommandOptions): string {
     `export ${PROFILE_ENV}='${o.profile ?? "default"}'`,
     // The run the supervisor is, and the ports reserved for it (run-ports.mts).
     ...runEnvShellLines(o.runVars),
+    // A pin to a theme branch: the supervisor works on that theme and ends.
+    ...(o.theme === undefined ? [] : [`export ${BRANCH_ENV}='${o.theme}'`]),
     `export CLAUDE_CODE_OAUTH_TOKEN="$(${secretReadShell(o.claudeService)})"`,
     // Every account the loop may switch to on a limit; the start one first.
     ...accountExportLines(o.accounts),
@@ -77,7 +89,10 @@ export function loopCommand(o: LoopCommandOptions): string {
     ...secretGuardLines(config.keychain.sandboxSecrets, logPath),
     ...secretGuardLines(config.keychain.notifySecrets, logPath, "notifySecrets"),
     ...webhookExportLines(config, logPath),
-    `${o.keepAwake} '${o.bin}' run 2>&1 | tee -a ${logPath}`,
+    // `supervise` and not `run`: `run` with arguments is the Dispatcher's
+    // command (cli.mts). A bare `run` still starts the supervisor, for a
+    // session opened by a launcher from before the rename.
+    `${o.keepAwake} '${o.bin}' supervise 2>&1 | tee -a ${logPath}`,
   ].join("\n");
 }
 
@@ -165,7 +180,9 @@ export async function runStart(steps: StartSteps): Promise<void> {
   try {
     claudeService = steps.preflight();
     if (steps.sessionAlive())
-      throw new StartError(`Session ${steps.session} is already running: sandcastle-loop watch`);
+      throw new SessionRunningError(
+        `Session ${steps.session} is already running: sandcastle-loop watch`,
+      );
     await steps.settleLastPostStop();
     steps.prepare();
     const runVars = await steps.reserve();

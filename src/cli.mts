@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { type StdioOptions, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +16,13 @@ import {
   cleanupRun,
   createRunDocker,
   parseCleanupArgs,
+  runAliveReason,
 } from "./cleanup.mts";
+import { CommandError, describeError, errorReply, printJson } from "./commands/json.mts";
+import { isSupervisorCall, parseRunArgs, runReply, takeRunFlag } from "./commands/run.mts";
+import { runStatus, type StatusDeps, statusLines } from "./commands/status.mts";
+import { stopRun } from "./commands/stop.mts";
+import { ghCli, readThemes, themeLines } from "./commands/themes.mts";
 import {
   CLAUDE_HOME_PATH,
   ConfigError,
@@ -79,7 +85,17 @@ import {
   runEnv,
   withRunEnv,
 } from "./run-ports.mts";
-import { writeStartMarker } from "./run-state.mts";
+import {
+  clearRunRecords,
+  LAUNCH_FILE,
+  type LaunchRecord,
+  readUpdatePending,
+  runFile,
+  STOP_REQUEST_FILE,
+  writeJsonFile,
+  writeUpdatePending,
+} from "./run-result.mts";
+import { liveStartMarker, writeStartMarker } from "./run-state.mts";
 import {
   keepAwakePrefix,
   platformTools,
@@ -92,6 +108,7 @@ import {
   launcherAdoptsLock,
   RETRYABLE_EXIT_CODE,
   RetryableStartError,
+  UPDATE_PENDING,
   updateForUnreadableConfig,
   updateSharedClone,
 } from "./start-update.mts";
@@ -102,6 +119,7 @@ import {
   IMAGE_LOCK_PATH,
   LockLostError,
   LockTimeoutError,
+  sameProcessAlive,
   UPDATE_LOCK_ENV,
   UPDATE_LOCK_PATH,
   withDirLock,
@@ -110,8 +128,13 @@ import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
-// supervisor (`run`). Everything prints to the operator's terminal; token
-// values never do.
+// supervisor (`supervise`). Everything prints to the operator's terminal;
+// token values never do.
+//
+// The Dispatcher's commands (`themes --json`, `run`, `status --json`,
+// `stop --json`; src/commands/) print one JSON object on stdout and nothing
+// else there: in that mode every other line of the launcher and the output
+// of the processes it runs go to stderr.
 
 const BIN = fileURLToPath(new URL("../bin/sandcastle-loop", import.meta.url));
 const ENV_FILE = ".sandcastle/.env";
@@ -145,6 +168,14 @@ let removeStartMarker: (() => void) | undefined;
 // Dispatcher, otherwise r0, whose paths and names are the ones the harness
 // always had (run-dir.mts).
 let RUN_ID = DEFAULT_RUN_ID;
+
+// Set when stdout is the one JSON object of a Dispatcher's command.
+let JSON_MODE = false;
+
+/** stdio of a child whose output the operator should see: never on stdout in JSON mode. */
+function shown(): StdioOptions {
+  return JSON_MODE ? ["inherit", 2, 2] : "inherit";
+}
 
 function paths(config: HarnessConfig): RunPaths {
   return runPaths(config.project, RUN_ID);
@@ -180,7 +211,7 @@ function tmux(
 ): { status: number | null; stdout: string } {
   const result = spawnSync("tmux", ["-L", socket(config), ...args], {
     encoding: "utf8",
-    stdio: opts.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
+    stdio: opts.inherit ? shown() : ["ignore", "pipe", "pipe"],
   });
   return { status: result.status, stdout: result.stdout ?? "" };
 }
@@ -234,7 +265,7 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   spawnSync(
     "security",
     ["unlock-keychain", resolve(homedir(), "Library/Keychains/login.keychain-db")],
-    { stdio: "inherit" },
+    { stdio: shown() },
   );
   for (const service of services) {
     if (!keychainReadable(service)) {
@@ -270,6 +301,9 @@ function runsGoingOn(project: string | undefined) {
 // (start-update.mts has the order and the reasons).
 function syncSharedClone(config: HarnessConfig, command: "start" | "check"): void {
   let reinstalled = false;
+  // Whether a newer harness waits for the repo's runs to end: `run` and
+  // `status` pass it on to the Dispatcher (run-result.mts).
+  let pending: string | undefined;
   updateSharedClone({
     command,
     runId: RUN_ID,
@@ -290,14 +324,22 @@ function syncSharedClone(config: HarnessConfig, command: "start" | "check"): voi
         : harnessInstallState(process.cwd()),
     npmCi: () => {
       reinstalled = true;
-      return spawnSync("npm", ["ci"], { cwd: SANDCASTLE_DIR, stdio: "inherit" }).status;
+      return spawnSync("npm", ["ci"], { cwd: SANDCASTLE_DIR, stdio: shown() }).status;
     },
     pendingRelease: () => newerRelease(config.harnessUpdates)?.version ?? null,
     followLatestRelease: () => followLatestRelease(config.harnessUpdates),
     handOver: (to, reason) => handOver(to === "self" ? BIN : INSTALLED_LAUNCHER, reason),
     assertHeld: () => heldLock?.assertHeld(),
-    log: (line) => console.log(line),
+    log: (line) => {
+      if (line.startsWith(UPDATE_PENDING)) pending = line;
+      console.log(line);
+    },
   });
+  try {
+    writeUpdatePending(process.cwd(), pending !== undefined, pending);
+  } catch (e) {
+    console.error(`Could not record whether a harness update is pending: ${(e as Error).message}`);
+  }
 }
 
 // harnessUpdates "latest": install the newest release tag of the harness
@@ -351,7 +393,7 @@ function upgradeTo(source: string, version: string, installed: string): void {
   heldLock?.assertHeld();
   const install = spawnSync("npm", ["install", "--no-save", "--no-audit", "--no-fund", spec], {
     cwd: SANDCASTLE_DIR,
-    stdio: "inherit",
+    stdio: shown(),
   });
   if (install.status === 0 && installedHarnessVersion(resolve(INSTALLED_PACKAGE_JSON)) === version)
     handOver(INSTALLED_LAUNCHER, `Harness v${version} installed`);
@@ -484,7 +526,7 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
     noCache,
   });
   const built = spawnSync("docker", args, {
-    stdio: "inherit",
+    stdio: shown(),
     env: dockerBuildEnv(process.env, createAnonymousDockerConfig(), currentDockerHost()),
   });
   if (built.status !== 0) {
@@ -587,9 +629,26 @@ function preflight(config: HarnessConfig, command: "start" | "check", profile?: 
   return claudeService;
 }
 
-async function start(config: HarnessConfig, profile?: string, reviewOnly = false): Promise<void> {
+/** What makes a start a dispatched run (`run --theme`): one theme, one account, a JSON reply. */
+interface Dispatched {
+  theme: string;
+  /** Set once this start's launch record is written. */
+  launched: boolean;
+}
+
+async function start(
+  config: HarnessConfig,
+  profile?: string,
+  reviewOnly = false,
+  dispatched?: Dispatched,
+): Promise<void> {
   const run = paths(config);
   const session = socket(config);
+  // A dispatched run works on the account the Dispatcher chose and on no other.
+  const accounts = (): { name: string; service: string }[] => {
+    const order = claudeAccountOrder(config, profile);
+    return dispatched && profile !== undefined ? order.slice(0, 1) : order;
+  };
   await runStart({
     session,
     preflight: () => preflight(config, "start", profile),
@@ -621,6 +680,19 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
     prepare: () => {
       mkdirSync(run.dir, { recursive: true });
       mkdirSync(run.logs, { recursive: true });
+      if (!dispatched) return;
+      // The run's records start with this launch, whatever an earlier use
+      // of the id left.
+      clearRunRecords(process.cwd(), run);
+      const record: LaunchRecord = {
+        schema: 1,
+        runId: RUN_ID,
+        theme: dispatched.theme,
+        account: profile ?? null,
+        launchedAt: new Date().toISOString(),
+      };
+      writeJsonFile(runFile(process.cwd(), run, LAUNCH_FILE), record);
+      dispatched.launched = true;
     },
     reserve: () => reserveRunVars(config),
     hostPreStart: (runVars) => runHostPreStart(config, runVars),
@@ -628,10 +700,11 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
       const command = loopCommand({
         config,
         claudeService,
-        accounts: claudeAccountOrder(config, profile),
+        accounts: accounts(),
         runVars,
         profile,
         reviewOnly,
+        theme: dispatched?.theme,
         logPath: loopLog(config),
         path: process.env.PATH ?? "",
         bin: BIN,
@@ -651,6 +724,22 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
       }
     },
     report: (claudeService) => {
+      if (dispatched) {
+        const pane = tmux(config, ["list-panes", "-t", session, "-F", "#{pane_pid}"]);
+        const pid = Number(pane.stdout.trim().split("\n")[0]);
+        printJson(
+          runReply({
+            repoRoot: process.cwd(),
+            paths: run,
+            theme: dispatched.theme,
+            account: profile,
+            pid: pane.status === 0 && Number.isInteger(pid) && pid > 0 ? pid : null,
+            harness: installedHarnessVersion(),
+            harnessUpdatePending: readUpdatePending(process.cwd()),
+          }),
+        );
+        return;
+      }
       const where =
         config.sandbox === "host"
           ? `on the host (Claude config in ${CLAUDE_HOME_PATH})`
@@ -742,14 +831,9 @@ function status(config: HarnessConfig): void {
   }
 }
 
-// What a run left on this machine goes away: `--run <id>` for one run,
-// `--orphans` for every numbered run of this clone with nothing alive
-// (cleanup.mts). With --json stdout is one JSON object and everything else
-// goes to stderr. A run that is going on is refused, exit 1.
-async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
-  const args = parseCleanupArgs(argv);
-  const say = (line: string): void => console.error(line);
-  const deps: CleanupDeps = {
+/** What the cleanup works with on this machine (cleanup.mts). */
+function cleanupDeps(config: HarnessConfig, say: (line: string) => void): CleanupDeps {
+  return {
     repoRoot: process.cwd(),
     docker: config.sandbox === "host" ? undefined : createRunDocker(),
     perRunDatabase: config.perRunDatabase,
@@ -765,6 +849,16 @@ async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
               log: say,
             }),
   };
+}
+
+// What a run left on this machine goes away: `--run <id>` for one run,
+// `--orphans` for every numbered run of this clone with nothing alive
+// (cleanup.mts). With --json stdout is one JSON object and everything else
+// goes to stderr. A run that is going on is refused, exit 1.
+async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
+  const args = parseCleanupArgs(argv);
+  const say = (line: string): void => console.error(line);
+  const deps = cleanupDeps(config, say);
   const describe = (result: CleanupResult): void => {
     if (result.refused) {
       say(result.refused);
@@ -801,9 +895,102 @@ async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
   describe(result);
 }
 
+// ---- The Dispatcher's commands (src/commands/). ----
+
+const needsNumberedRun = (command: string): CommandError =>
+  new CommandError(
+    "usage",
+    `${command} --json needs a numbered run: --run r<number>. Run r0, the manual start, keeps no record of itself.`,
+    { exitCode: 2 },
+  );
+
+/** `themes [--json]`: reads GitHub, changes nothing. */
+function themes(config: HarnessConfig, rest: string[]): void {
+  const reply = readThemes(config, ghCli(process.cwd()), installedHarnessVersion());
+  if (rest.includes("--json")) printJson(reply);
+  else for (const line of themeLines(reply)) console.log(line);
+}
+
+/** `run --theme <branch> --run-id r<number> [--account <name>]`: a start on one theme; prints JSON. */
+async function runTheme(config: HarnessConfig, rest: string[]): Promise<void> {
+  const args = parseRunArgs(config, RUN_ID, rest);
+  const dispatched: Dispatched = { theme: args.theme, launched: false };
+  try {
+    await start(config, args.account, false, dispatched);
+  } catch (e) {
+    // A refusal is repeated with the same id: the run was never there. Any
+    // other failure leaves the launch record, and `status` says failed.
+    if (dispatched.launched && describeError(e).retryable)
+      clearRunRecords(process.cwd(), paths(config));
+    throw e;
+  }
+}
+
+function statusDeps(config: HarnessConfig, deps: CleanupDeps): StatusDeps {
+  return {
+    repoRoot: process.cwd(),
+    paths: paths(config),
+    aliveReason: () => runAliveReason(config.project, RUN_ID, deps),
+    processAlive: (record) => sameProcessAlive(record),
+  };
+}
+
+/** What `status --json` reads with: no docker, no host command, nothing that changes anything. */
+function readOnlyDeps(config: HarnessConfig): CleanupDeps {
+  return { repoRoot: process.cwd(), perRunDatabase: config.perRunDatabase };
+}
+
+/** `status --run <id> --json`: reads the run's records and what is alive; changes nothing. */
+function statusJson(config: HarnessConfig): void {
+  printJson(runStatus(statusDeps(config, readOnlyDeps(config))));
+}
+
+// On top of the supervisor's own end: the summary, the push of the
+// unfinished work and what the cleanup waits for.
+const STOP_MARGIN_MS = 5 * 60_000;
+
+/** `stop --run <id> --json`: ends the run, has its unfinished work pushed, cleans up. */
+async function stopJson(config: HarnessConfig): Promise<void> {
+  if (RUN_ID === DEFAULT_RUN_ID) throw needsNumberedRun("stop");
+  const run = paths(config);
+  const say = (line: string): void => console.error(line);
+  const deps = cleanupDeps(config, say);
+  const request = runFile(process.cwd(), run, STOP_REQUEST_FILE);
+  printJson(
+    await stopRun({
+      runId: RUN_ID,
+      starting: () => liveStartMarker(process.cwd(), RUN_ID)?.pid,
+      sessionAlive: () => sessionAlive(config),
+      requestStop: () =>
+        writeJsonFile(request, { schema: 1, runId: RUN_ID, at: new Date().toISOString() }),
+      killSession: () => {
+        const killed = tmux(config, ["kill-session", "-t", socket(config)]).status === 0;
+        // A run that goes on was not asked to push anything by a later, plain stop.
+        if (!killed && sessionAlive(config)) rmSync(request, { force: true });
+        return killed;
+      },
+      aliveReason: () => runAliveReason(config.project, RUN_ID, deps),
+      timeoutMs:
+        hostPostStopBudgetMs(config.hostPostStop.length, config.hostPostStopTimeoutSeconds) +
+        STOP_MARGIN_MS,
+      cleanup: () => cleanupRun(config.project, RUN_ID, deps),
+      status: () => runStatus(statusDeps(config, readOnlyDeps(config))),
+      sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+      now: Date.now,
+      log: say,
+    }),
+  );
+}
+
 function usage(): never {
   console.error(
     "usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only] [--run-id r<number>]",
+  );
+  console.error(
+    "       sandcastle-loop themes --json | run --theme <branch> --run-id r<number> [--account <name>] | status --run r<number> --json | stop --run r<number> --json",
+  );
+  console.error(
+    "  themes, run, status --json, stop --json: the Dispatcher's commands. Each prints one JSON object (schema 1) on stdout, also for an error; exit 75 means the same call can be repeated later. See README, Dispatcher commands",
   );
   console.error(
     "       sandcastle-loop cleanup --run r<number> [--json] | cleanup --orphans [--json]",
@@ -823,7 +1010,7 @@ function usage(): never {
   process.exit(2);
 }
 
-const SELF_UPDATING_COMMANDS = ["start", "check"];
+const SELF_UPDATING_COMMANDS = ["start", "check", "run"];
 
 /** `project` of a config that could not be loaded, when that much of it can be read. */
 function rawProject(): string | undefined {
@@ -886,25 +1073,54 @@ type Command = (
 ) => void | Promise<void>;
 
 const COMMANDS: Record<string, Command> = {
-  start,
-  stop: (config) => stop(config),
+  start: (config, profile, reviewOnly) => start(config, profile, reviewOnly),
+  stop: (config, _profile, _reviewOnly, rest) =>
+    rest.includes("--json") ? stopJson(config) : stop(config),
   watch: (config) => watch(config),
-  status: (config) => status(config),
+  status: (config, _profile, _reviewOnly, rest) => {
+    if (rest.includes("--json")) return statusJson(config);
+    status(config);
+    // A numbered run also says what it wrote about itself.
+    if (RUN_ID !== DEFAULT_RUN_ID)
+      for (const line of statusLines(runStatus(statusDeps(config, readOnlyDeps(config)))))
+        console.log(line);
+  },
+  themes: (config, _profile, _reviewOnly, rest) => themes(config, rest),
+  // With arguments: the Dispatcher's start of one run on one theme. A bare
+  // `run` never gets here (main): it is the supervisor of a session opened
+  // by a launcher from before `supervise`.
+  run: (config, _profile, _reviewOnly, rest) => runTheme(config, rest),
   check: (config, profile) => check(config, profile),
   cleanup: (config, _profile, _reviewOnly, rest) => cleanup(config, rest),
   // Internal: the tmux command runs this in the session.
-  run: async (config) => {
+  supervise: async (config) => {
     const { runSupervisorReportingCrash } = await import("./supervisor.mts");
     await runSupervisorReportingCrash(config);
   },
 };
 
+/** The commands that name their run with `--run`; `--run-id` means the same there. */
+const RUN_FLAG_COMMANDS = ["status", "stop"];
+/** The commands whose stdout is one JSON object: always for `run`, with `--json` for the others. */
+const JSON_COMMANDS = ["themes", "status", "stop"];
+
 async function main(): Promise<void> {
-  const taken = takeRunId(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const supervisor = isSupervisorCall(argv);
+  JSON_MODE =
+    !supervisor &&
+    (argv[0] === "run" || (JSON_COMMANDS.includes(argv[0] ?? "") && argv.includes("--json")));
+  // In JSON mode stdout is the reply's alone (printJson writes to it directly).
+  if (JSON_MODE) console.log = (...line: unknown[]) => console.error(...line);
+  let taken = takeRunId(argv);
+  if (RUN_FLAG_COMMANDS.includes(argv[0] ?? "")) {
+    const flag = takeRunFlag(taken.args);
+    if (flag.runId !== undefined) taken = { runId: flag.runId, args: flag.args };
+  }
   RUN_ID = taken.runId;
   const args = taken.args.filter((arg) => arg !== "--review-only");
   const reviewOnly = taken.args.includes("--review-only");
-  const command = args[0];
+  const command = supervisor ? "supervise" : args[0];
   const run =
     command !== undefined && Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
   if (!run) usage();
@@ -918,6 +1134,20 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
+  if (JSON_MODE) {
+    // The error is the reply: one object with a reason, and the exit code
+    // that says whether the same call can be repeated.
+    const described = describeError(e);
+    console.error(
+      described.reason === "internal" && e instanceof Error ? e.stack : described.message,
+    );
+    printJson(errorReply(described));
+    process.exit(described.exitCode);
+  }
+  if (e instanceof CommandError) {
+    console.error(e.message);
+    process.exit(e.exitCode);
+  }
   // Nothing is wrong with the repo: another start holds a lock, or runs are
   // going on. The caller starts again later.
   if (

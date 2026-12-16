@@ -1,0 +1,203 @@
+import { execFileSync } from "node:child_process";
+import { ghAuthorLookup, resolveTrustedAuthors } from "../authors.mts";
+import {
+  listOpenPullRequests,
+  planThemes,
+  type ReadyIssueDetail,
+  readBacklogDetails,
+} from "../batch.mts";
+import type { HarnessConfig } from "../config.mts";
+import {
+  describeWait,
+  listClosingReferences,
+  type PredecessorFacts,
+  predecessorMap,
+  workableThemes,
+} from "../predecessors.mts";
+import { CommandError, SCHEMA } from "./json.mts";
+
+// `themes --json`: what the repo has for a run to work on, for the
+// Dispatcher. It reads GitHub and nothing else: no agent, no ordering model,
+// no clone, no lock, no file written. The themes are the ones a run would
+// find (planThemes, the predecessor rule), in the order of the rules alone:
+// a theme with an open PR first, then by lowest issue number. The Dispatcher
+// orders them itself.
+//
+// gh calls: the caller's own login, the ready issues, the tracking issues and
+// the open PRs (four), plus one for the states of all predecessors outside
+// the ready list when there are any, plus the lookups of the default trusted
+// authors (visibility, then the access list or the owner) in a repo that does
+// not set `trustedAuthors`.
+
+export interface ThemeEntry {
+  branch: string;
+  issues: ReadyIssueDetail[];
+  /** Branches of the other themes that hold a predecessor of one of this theme's issues. */
+  dependsOn: string[];
+  openPr: number | null;
+  /** False when every issue of the theme waits for a predecessor. */
+  workable: boolean;
+  /** What a theme that is not workable waits for. */
+  wait: string | null;
+}
+
+export interface ThemesReply {
+  schema: 1;
+  harness: string;
+  perRunDatabase: boolean;
+  themes: ThemeEntry[];
+}
+
+type Gh = (args: string[]) => string;
+
+const GH_TIMEOUT_MS = 60_000;
+
+/** gh in `cwd`. A failed call throws with what gh printed (`stdout`): a GraphQL answer can be partial. */
+export function ghCli(cwd: string): Gh {
+  return (args) =>
+    execFileSync("gh", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GH_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      maxBuffer: 64 * 1024 * 1024,
+    }).trim();
+}
+
+const unreadable = (what: string): CommandError =>
+  new CommandError("github-unreadable", `${what} could not be read from GitHub (gh).`, {
+    retryable: true,
+  });
+
+/** OPEN and CLOSED of the issues, from one GraphQL call; an issue gh says nothing of is left out. */
+function issueStates(gh: Gh, issues: number[]): Map<number, boolean> {
+  const states = new Map<number, boolean>();
+  if (issues.length === 0) return states;
+  const fields = issues
+    .map(
+      (issue) =>
+        `i${issue}: issueOrPullRequest(number: ${issue}) { ... on Issue { state } ... on PullRequest { state } }`,
+    )
+    .join(" ");
+  let out: string;
+  try {
+    out = gh([
+      "api",
+      "graphql",
+      "-F",
+      "owner={owner}",
+      "-F",
+      "name={repo}",
+      "-f",
+      `query=query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`,
+    ]);
+  } catch (e) {
+    // gh fails the call when one number names nothing, and still prints the rest.
+    out = String((e as { stdout?: unknown }).stdout ?? "");
+  }
+  let found: Record<string, { state?: unknown } | null> = {};
+  try {
+    found = (JSON.parse(out) as { data?: { repository?: typeof found } }).data?.repository ?? {};
+  } catch {
+    return states;
+  }
+  for (const issue of issues) {
+    const state = found[`i${issue}`]?.state;
+    if (state === "OPEN") states.set(issue, true);
+    else if (state === "CLOSED") states.set(issue, false);
+  }
+  return states;
+}
+
+/** Throws CommandError `github-unreadable` (exit 75) when the issues or PRs cannot be read. */
+export function readThemes(config: HarnessConfig, gh: Gh, harness: string): ThemesReply {
+  const lookup = (args: string[]): string | undefined => {
+    try {
+      return gh(args).trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const trusted = resolveTrustedAuthors(config.trustedAuthors, ghAuthorLookup(lookup)).logins;
+  if (trusted.length === 0) throw unreadable("The trusted issue authors");
+  const read = readBacklogDetails(gh, config.labels, trusted);
+  if (!read) throw unreadable("The issues");
+  const { backlog, details } = read;
+
+  // One listing serves both readers: the open PRs and the issues they close.
+  let listed: string;
+  try {
+    listed = gh([
+      "pr",
+      "list",
+      "--state",
+      "open",
+      "--limit",
+      "100",
+      "--json",
+      "number,headRefName,headRefOid,isCrossRepository,closingIssuesReferences",
+    ]);
+  } catch {
+    throw unreadable("The open PRs");
+  }
+  const prs = listOpenPullRequests(() => listed);
+  const closing = listClosingReferences(() => listed);
+  if (!prs || !closing) throw unreadable("The open PRs");
+
+  const themes = planThemes(config, backlog, prs);
+  const predecessors = predecessorMap(backlog);
+  const ready = new Set(backlog.ready.map((issue) => issue.number));
+  const inThemes = themes.flatMap((theme) => theme.issues);
+  const outside = [...new Set(inThemes.flatMap((issue) => predecessors.get(issue) ?? []))].filter(
+    (issue) => !ready.has(issue),
+  );
+  const states = issueStates(
+    gh,
+    outside.sort((a, b) => a - b),
+  );
+  const facts: PredecessorFacts = {
+    isOpen: (issue) => (ready.has(issue) ? true : states.get(issue)),
+    openPrsClosing: (issue) => closing.filter((pr) => pr.closes.includes(issue)),
+  };
+  const choice = workableThemes(themes, predecessors, facts);
+  const waits = new Map(choice.skipped.map((skip) => [skip.theme.branch, skip.waits]));
+  const branchOf = new Map(
+    themes.flatMap((theme) => theme.issues.map((issue) => [issue, theme.branch] as const)),
+  );
+  const detailOf = new Map(details.map((detail) => [detail.number, detail]));
+
+  return {
+    schema: SCHEMA,
+    harness,
+    perRunDatabase: config.perRunDatabase,
+    themes: themes.map((theme) => {
+      const waiting = waits.get(theme.branch);
+      const dependsOn = theme.issues
+        .flatMap((issue) => predecessors.get(issue) ?? [])
+        .map((issue) => branchOf.get(issue))
+        .filter((branch): branch is string => branch !== undefined && branch !== theme.branch);
+      return {
+        branch: theme.branch,
+        issues: theme.issues
+          .map((issue) => detailOf.get(issue))
+          .filter((detail): detail is ReadyIssueDetail => detail !== undefined),
+        dependsOn: [...new Set(dependsOn)],
+        openPr: prs.find((pr) => pr.head === theme.branch)?.number ?? null,
+        workable: waiting === undefined,
+        wait: waiting === undefined ? null : waiting.map(describeWait).join("; "),
+      };
+    }),
+  };
+}
+
+/** `themes` without `--json`: one line a theme. */
+export function themeLines(reply: ThemesReply): string[] {
+  if (reply.themes.length === 0) return ["No theme: no ready issue."];
+  return reply.themes.map((theme) => {
+    const issues = theme.issues.map((issue) => `#${issue.number}`).join(" ");
+    const pr = theme.openPr === null ? "" : `, PR #${theme.openPr}`;
+    const wait = theme.wait === null ? "" : `, waits: ${theme.wait}`;
+    return `${theme.branch}: ${issues}${pr}${wait}`;
+  });
+}
