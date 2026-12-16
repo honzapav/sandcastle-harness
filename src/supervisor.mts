@@ -95,7 +95,7 @@ import {
   predecessorMap,
   type ThemeChoice,
   type Wait,
-  waitOf,
+  waitOrUnknown,
   workableThemes,
 } from "./predecessors.mts";
 import { resolveModelPrice, type TokenUsage } from "./pricing.mts";
@@ -168,6 +168,8 @@ const LIMIT_FALLBACK_MS = 30 * 60_000;
 const FAILURE_BACKOFFS_MIN = [5, 10, 20, 40, 80, 160];
 /** How long a run's detailed logs stay on the machine. */
 const LOG_MAX_AGE_MONTHS = 12;
+/** How long the log housekeeping may hold a loop start up. */
+const LOG_PRUNE_BUDGET_MS = 30_000;
 
 function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${secretFree(message)}`);
@@ -751,8 +753,13 @@ export async function runSupervisor(
   let summarySince = loopStartedAt;
   let batchCostUsd: number | undefined;
   let batchOk: boolean | undefined;
-  // Why the batch ended empty, for the batch-summary event (closeEmptyDraft).
+  // Why the batch ended without work from this start, and what happened to
+  // its issues, for the batch-summary event (endWithoutWork).
   let batchReason: string | undefined;
+  let batchBlocked: number[] = [];
+  let batchBlockFailed: number[] = [];
+  // Commits the agent made for the current theme in this start.
+  let themeCommits = 0;
   // Set when the loop ends with themes left that wait for a merge: the PRs.
   let batchWaitingPrs: number[] | undefined;
   let openAtStart: number | undefined;
@@ -831,7 +838,14 @@ export async function runSupervisor(
             event,
             message,
             run,
-            ...(event === "batch-summary" ? { ok: batchOk, reason: batchReason } : {}),
+            ...(event === "batch-summary"
+              ? {
+                  ok: batchOk,
+                  reason: batchReason,
+                  blocked: batchBlocked,
+                  blockFailed: batchBlockFailed,
+                }
+              : {}),
           },
           eventContext,
           {
@@ -991,16 +1005,22 @@ export async function runSupervisor(
   // The logs of earlier runs: compressed once the run is over, removed after
   // LOG_MAX_AGE_MONTHS. This run's own are named and stay as they are.
   try {
-    const pruned = (deps.pruneLogs ?? pruneLogs)(resolve(repoRoot, paths.logs), {
+    // The shared logs directory, whichever run this is: the logs of numbered
+    // runs are in it (run-dir.mts) and no later start of theirs would prune them.
+    // One pass is bounded (LOG_PRUNE_BUDGET_MS) and works in streams, so a
+    // stop signal is heard while it runs; what is left waits for the next start.
+    const pruned = await (deps.pruneLogs ?? pruneLogs)(resolve(repoRoot, LOGS_DIR), {
       now: new Date(now()),
       maxAgeMonths: LOG_MAX_AGE_MONTHS,
       running: [runLog.loop],
+      budgetMs: LOG_PRUNE_BUDGET_MS,
+      stop: () => ending !== undefined,
     });
     log(
-      `Logs: ${pruned.compressed.length} compressed, ${pruned.removed.length} removed (older than ${LOG_MAX_AGE_MONTHS} months)${pruned.failed.length > 0 ? `, ${pruned.failed.length} failed: ${pruned.failed.slice(0, 3).join("; ")}` : ""}.`,
+      `Logs: ${pruned.compressed.length} compressed, ${pruned.removed.length} removed (older than ${LOG_MAX_AGE_MONTHS} months, or left by an interrupted pass)${pruned.failed.length > 0 ? `, ${pruned.failed.length} failed: ${pruned.failed.slice(0, 3).join("; ")}` : ""}${pruned.unfinished ? "; the pass ran out of time, the next start goes on" : ""}.`,
     );
   } catch (e) {
-    log(`Logs: could not prune ${paths.logs} (${(e as Error).message}); the loop goes on.`);
+    log(`Logs: could not prune ${LOGS_DIR} (${(e as Error).message}); the loop goes on.`);
   }
 
   // One record per agent session, its transcript copied out of Claude Code's
@@ -1964,29 +1984,73 @@ export async function runSupervisor(
     exit(code);
   }
 
-  // Safety net for a batch that ended with nothing beyond the harness's own
-  // `open batch` commit (0 files against mainBranch). Returns the reason,
-  // undefined when the batch is not empty or gh could not tell.
-  // - The draft this start opened is closed with the reason, the branch
-  //   stays. A resumed PR (one this start did not open) is never closed.
-  // - A theme the agent ended itself (`ok`) would be taken again by the next
-  //   start with the same result, so its workable issues get labels.blocked
-  //   and the reason, whoever opened the PR and even without one. A stopped
-  //   or failed batch says nothing about the issues and leaves them ready.
-  function closeEmptyDraft(ok: boolean): string | undefined {
-    const ownDraft = openedDraft && batchPr !== undefined;
-    const blocking = ok && theme !== undefined;
-    if (!trackPr || !(ownDraft || blocking) || !batchIsEmpty()) return undefined;
-    const state = themeState();
-    const reason = `Empty batch: ${branch} has no change against ${config.mainBranch}. ${emptyBatchCause(state)}`;
-    if (ownDraft && batchPr) closeDraft(batchPr.number, reason, blocking);
-    if (blocking) blockEmptyTheme(reason, state);
-    return reason;
+  // What a batch end without work from this start leads to.
+  interface IdleEnd {
+    /** For the summary and `duvod`: the cause and what happened to the issues. */
+    reason: string;
+    blocked: number[];
+    blockFailed: number[];
+    /** The PR is not to be marked ready: it was closed as empty, or the push failed. */
+    keepDraft: boolean;
   }
 
-  // True when the batch branch has no change against mainBranch: 0 files in
-  // GitHub's compare, or no such branch on origin (the draft path failed and
-  // the agent pushed nothing). False when gh could not tell.
+  // The end of a batch this start added nothing to; undefined when it did,
+  // or when gh could not tell. Two things follow, each on its own condition:
+  // - The draft is closed when this start opened it and the branch has no
+  //   difference against mainBranch (0 files in GitHub's compare, so nothing
+  //   beyond the `open batch` commit). The branch stays; a resumed PR is
+  //   never closed.
+  // - The theme's workable issues get labels.blocked when the agent ended
+  //   the theme itself (`ok`) and this start made no commit and closed no
+  //   issue for it: the next start would take the theme again with the same
+  //   result. What the branch held before does not matter, nor who opened
+  //   the PR. A stopped or failed batch says nothing about the issues.
+  // Commits the agent made that origin does not have are a failed push:
+  // nothing is closed or labelled, and the reason says so.
+  function endWithoutWork(ok: boolean): IdleEnd | undefined {
+    const ownDraft = openedDraft ? batchPr : undefined;
+    const blocking = ok && theme !== undefined;
+    if (!trackPr || !(ownDraft || blocking)) return undefined;
+    if (themeCommits > 0) return failedPush(ownDraft !== undefined);
+    const emptyDraft = ownDraft !== undefined && batchIsEmpty() ? ownDraft : undefined;
+    // An issue closed without a commit the supervisor saw is work all the same.
+    const idle = blocking && closedInBatch.size === 0;
+    return emptyDraft || idle ? idleEnd(emptyDraft, idle) : undefined;
+  }
+
+  // `emptyDraft`: the draft to close; `idle`: the theme's issues are to be blocked.
+  function idleEnd(emptyDraft: BatchPr | undefined, idle: boolean): IdleEnd {
+    const state = themeState();
+    const cause = emptyBatchCause(state);
+    const reason = emptyDraft
+      ? `Empty batch: ${branch} has no change against ${config.mainBranch}. ${cause}`
+      : `No new commit: this start left ${branch} as it was. ${cause}`;
+    const outcome = idle ? blockIdleTheme(reason, state) : undefined;
+    const note = outcome?.note ?? "The theme's open issues stay ready for a later start.";
+    if (emptyDraft) closeDraft(emptyDraft.number, reason, note);
+    return {
+      reason: outcome ? `${reason} ${outcome.note}` : reason,
+      blocked: outcome?.blocked ?? [],
+      blockFailed: outcome?.failed ?? [],
+      keepDraft: emptyDraft !== undefined,
+    };
+  }
+
+  // Commits of this start that origin lacks: its branch holds none of them
+  // (the draft's branch equals mainBranch) or does not exist (no PR either).
+  function failedPush(ownDraft: boolean): IdleEnd | undefined {
+    let missing: string | undefined;
+    if (ownDraft) missing = batchIsEmpty() ? "origin's branch has none of them" : undefined;
+    else if (!batchPr)
+      missing = branchOnOrigin() === false ? "origin has no such branch" : undefined;
+    if (!missing) return undefined;
+    const reason = `Push failed: this start made ${themeCommits} commits for ${branch}, but ${missing}. No issue labelled \`${config.labels.blocked}\`.`;
+    log(reason);
+    return { reason, blocked: [], blockFailed: [], keepDraft: true };
+  }
+
+  // True when GitHub's compare of mainBranch and the batch branch lists no
+  // file; false when it lists some or gh could not tell.
   function batchIsEmpty(): boolean {
     try {
       const files = ghBatch([
@@ -1997,27 +2061,30 @@ export async function runSupervisor(
       ]).trim();
       return files === "0";
     } catch (e) {
-      try {
-        if (remoteBranchSha(ghBatch, branch) === "") return true;
-      } catch {
-        // The compare's own failure is the one to report.
-      }
       log(`Could not compare ${branch} with ${config.mainBranch}: ${reasonOf(e)}`);
       return false;
     }
   }
 
-  function closeDraft(pr: number, reason: string, blocking: boolean): void {
-    const issuesNote = blocking
-      ? `the theme's workable issues get \`${config.labels.blocked}\`.`
-      : "the theme's open issues stay ready for a later start.";
+  // Whether origin has the batch branch; undefined when gh could not tell.
+  function branchOnOrigin(): boolean | undefined {
+    try {
+      return remoteBranchSha(ghBatch, branch) !== "";
+    } catch (e) {
+      log(`Could not look up ${branch} on origin: ${reasonOf(e)}`);
+      return undefined;
+    }
+  }
+
+  // The comment says what happened to the issues, so it is written last.
+  function closeDraft(pr: number, reason: string, note: string): void {
     try {
       ghBatch([
         "pr",
         "close",
         String(pr),
         "--comment",
-        `Closed by the harness. ${reason} The branch stays, and ${issuesNote}`,
+        `Closed by the harness. ${reason} The branch stays. ${note}`,
       ]);
       log(`Closed the empty draft PR #${pr}, branch ${branch} kept. ${reason}`);
     } catch (e) {
@@ -2026,57 +2093,93 @@ export async function runSupervisor(
   }
 
   // The theme's issues that are still in the ready list (open, not blocked,
-  // not human-only), and which of them wait by the predecessor rule.
-  // Undefined without a theme or when the backlog cannot be read.
-  function themeState(): { open: number[]; waits: Wait[] } | undefined {
+  // not human-only), split by the predecessor rule: `waits` are held back by
+  // a predecessor, `unknown` have one whose state could not be read, and
+  // `workable` are the rest. Undefined without a theme or when the backlog
+  // cannot be read.
+  interface ThemeState {
+    open: number[];
+    workable: number[];
+    waits: Wait[];
+    unknown: number[];
+  }
+  function themeState(): ThemeState | undefined {
     const current = theme;
     const backlog = current ? backlogNow() : undefined;
     if (!current || !backlog) return undefined;
     const predecessors = predecessorMap(backlog);
     const facts = factsOf(backlog);
     const ready = new Set(backlog.ready.map((issue) => issue.number));
-    const open = current.issues.filter((issue) => ready.has(issue));
-    const waits = open
-      .map((issue) => waitOf(issue, branch, predecessors, facts))
-      .filter((wait): wait is Wait => wait !== undefined);
-    return { open, waits };
+    const state: ThemeState = { open: [], workable: [], waits: [], unknown: [] };
+    for (const issue of current.issues.filter((number) => ready.has(number))) {
+      state.open.push(issue);
+      const wait = waitOrUnknown(issue, branch, predecessors, facts);
+      if (wait === undefined) state.workable.push(issue);
+      else if (wait === "unknown") state.unknown.push(issue);
+      else state.waits.push(wait);
+    }
+    return state;
   }
 
-  // Labelling is bookkeeping, like markBlocked: a gh failure is logged,
-  // never thrown. An issue gets the label when it was workable and still
-  // produced no change: it is in the ready list and waits for no
-  // predecessor. One that only waits is taken again once the predecessor is
-  // done, so it keeps its state.
-  function blockEmptyTheme(reason: string, state: ReturnType<typeof themeState>): void {
-    if (!state) {
-      log(
-        `Could not read the issues of ${branch}, so none got ${config.labels.blocked}; the next start takes the theme again.`,
+  // Labels the issues that were workable and still got no change. One that
+  // waits for a predecessor is taken again once the predecessor is done, and
+  // one whose predecessor could not be read may be such a one: both keep
+  // their state. Labelling is bookkeeping, like markBlocked: a gh failure is
+  // logged and reported, never thrown. `note` says what happened, for the
+  // summary and the PR comment.
+  function blockIdleTheme(
+    reason: string,
+    state: ThemeState | undefined,
+  ): { note: string; blocked: number[]; failed: number[] } {
+    const label = config.labels.blocked;
+    const none = (why: string) => {
+      const note = `No issue labelled \`${label}\`: ${why}`;
+      log(`Empty theme ${branch}: ${note}`);
+      return { note, blocked: [], failed: [] };
+    };
+    if (!state)
+      return none(
+        "the theme's issues could not be read, so the theme is not blocked and a later start takes it again.",
       );
-      return;
-    }
-    const waiting = new Set(state.waits.map((wait) => wait.issue));
-    const workable = state.open.filter((issue) => !waiting.has(issue));
-    if (workable.length === 0) {
+    if (state.open.length === 0) return none("the theme has no open issue left.");
+    if (state.workable.length === 0 && state.unknown.length === 0) {
       log(
-        state.open.length > 0
-          ? `Empty theme ${branch}: every open issue waits for a predecessor, none labelled ${config.labels.blocked}.`
-          : `Empty theme ${branch}: no open issue left, none labelled ${config.labels.blocked}.`,
+        `Empty theme ${branch}: every open issue waits for a predecessor, none labelled ${label}.`,
       );
-      return;
+      return {
+        note: `No issue labelled \`${label}\`: every open issue waits for a predecessor.`,
+        blocked: [],
+        failed: [],
+      };
     }
     const comment =
-      `The harness worked on this issue's theme (\`${branch}\`) and the theme ended with no code change, ` +
-      `so it added \`${config.labels.blocked}\` and no run takes the issue. ${reason} Remove the label to have it taken again.`;
-    const blocked = blockIssues(ghBatch, workable, config.labels.blocked, comment, (issue, why) =>
-      log(`Could not block issue #${issue} as ${config.labels.blocked}: ${why}`),
-    );
-    log(
-      `Empty theme ${branch}: ${blocked.length > 0 ? `issues ${formatIssues(blocked)} labelled ${config.labels.blocked}` : `no issue labelled ${config.labels.blocked}`}.`,
-    );
+      `The harness worked on this issue's theme (\`${branch}\`) and this start ended it with no code change, ` +
+      `so it added \`${label}\` and no run takes the issue. ${reason} Remove the label to have it taken again.`;
+    const result = blockIssues(ghBatch, state.workable, label, comment);
+    const parts: string[] = [];
+    if (result.blocked.length > 0)
+      parts.push(`Labelled \`${label}\`: ${formatIssues(result.blocked)}.`);
+    if (state.waits.length > 0)
+      parts.push(
+        `Not labelled, waiting for a predecessor: ${formatIssues(state.waits.map((w) => w.issue))}.`,
+      );
+    if (state.unknown.length > 0)
+      parts.push(
+        `Not labelled, the state of a predecessor could not be read: ${formatIssues(state.unknown)}.`,
+      );
+    for (const { issue, reason: why } of result.failed)
+      parts.push(
+        `Could not label #${issue} (${secretFree(why).slice(0, 200)}): the theme is not blocked and a later start takes it again.`,
+      );
+    if (result.uncommented.length > 0)
+      log(`Could not comment on ${formatIssues(result.uncommented)} after labelling.`);
+    const note = parts.join(" ");
+    log(`Empty theme ${branch}: ${note}`);
+    return { note, blocked: result.blocked, failed: result.failed.map((f) => f.issue) };
   }
 
   // What the theme's open issues wait for, by the predecessor rule.
-  function emptyBatchCause(state: ReturnType<typeof themeState>): string {
+  function emptyBatchCause(state: ThemeState | undefined): string {
     if (!state) return "The agent left the theme without a commit.";
     return state.waits.length > 0
       ? `${state.waits.map(describeWait).join("; ")}.`
@@ -2086,8 +2189,11 @@ export async function runSupervisor(
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
     runLog.append({ type: "loop-end", outcome });
-    batchReason = closeEmptyDraft(ok);
-    if (ok && !batchReason) readyBatchPr();
+    const idle = endWithoutWork(ok);
+    batchReason = idle?.reason;
+    batchBlocked = idle?.blocked ?? [];
+    batchBlockFailed = idle?.blockFailed ?? [];
+    if (ok && !idle?.keepDraft) readyBatchPr();
     // Themes left waiting for a merge are no finished backlog, whatever the
     // last theme's own end was.
     batchOk = ok && batchWaitingPrs === undefined;
@@ -2431,6 +2537,7 @@ export async function runSupervisor(
     batchPr = undefined;
     trackPr = false;
     openedDraft = false;
+    themeCommits = 0;
     log(`Next theme: ${branch}, issues ${formatIssues(next.issues)}.`);
     promptFile = writePrompt(config, repoRoot, trusted.logins, undefined, next.issues);
     promptHash = runLog.archivePrompt(promptFile);
@@ -2629,6 +2736,7 @@ export async function runSupervisor(
         limitWaits = 0;
         iterations += result.iterations.length;
         commits += result.commits.length;
+        themeCommits += result.commits.length;
         // A call that somehow reports no iteration still costs one, otherwise
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);

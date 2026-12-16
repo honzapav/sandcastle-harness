@@ -189,6 +189,32 @@ export function waitOf(
   return undefined;
 }
 
+/**
+ * waitOf for a decision that must not guess: "unknown" when no predecessor
+ * is known to hold the issue back but the state of one could not be read (the
+ * issue itself, or the PRs that may still carry a closed one's code).
+ */
+export function waitOrUnknown(
+  issue: number,
+  branch: string,
+  predecessors: ReadonlyMap<number, number[]>,
+  facts: PredecessorFacts,
+): Wait | "unknown" | undefined {
+  let unknown = false;
+  for (const predecessor of predecessors.get(issue) ?? []) {
+    const open = facts.isOpen(predecessor);
+    if (open === true) return { issue, predecessor };
+    const prs = open === false ? facts.openPrsClosing(predecessor) : undefined;
+    if (!prs) {
+      unknown = true;
+      continue;
+    }
+    const pr = prs.find((p) => p.head !== branch);
+    if (pr) return { issue, predecessor, pr: pr.number };
+  }
+  return unknown ? "unknown" : undefined;
+}
+
 export interface ThemeChoice {
   workable: Theme[];
   /** Themes none of whose issues is workable, with the wait of each issue. */

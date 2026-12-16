@@ -320,33 +320,50 @@ export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
   return true;
 }
 
+export interface BlockResult {
+  /** Issues that got the label. */
+  blocked: number[];
+  /** Issues gh refused to label, with gh's reason: they are not blocked. */
+  failed: { issue: number; reason: string }[];
+  /** Labelled issues whose comment failed. */
+  uncommented: number[];
+}
+
 /**
- * Adds `label` to each issue and leaves `comment` on it; returns the issues
- * labelled. An issue gh refuses is reported through `failed` and the rest
- * goes on; the comment goes only to an issue that got the label, and a
- * comment that fails leaves the issue labelled.
+ * Adds `label` to each issue and leaves `comment` on it. gh refuses a label
+ * the repo lacks, so the label is created first (`gh label create` refuses
+ * one that exists and leaves it as it is). An issue gh refuses is reported
+ * and the rest goes on; the comment goes only to an issue that got the label.
  */
-export function blockIssues(
-  gh: Gh,
-  issues: number[],
-  label: string,
-  comment: string,
-  failed: (issue: number, reason: string) => void,
-): number[] {
-  const blocked: number[] = [];
+export function blockIssues(gh: Gh, issues: number[], label: string, comment: string): BlockResult {
+  const result: BlockResult = { blocked: [], failed: [], uncommented: [] };
+  if (issues.length === 0) return result;
+  try {
+    gh([
+      "label",
+      "create",
+      label,
+      "--color",
+      "B60205",
+      "--description",
+      "The agent could not get this done; a human has to look before it is taken again.",
+    ]);
+  } catch {
+    // It exists, or gh is failing: the labelling below tells which.
+  }
   for (const issue of issues) {
     try {
       gh(["issue", "edit", String(issue), "--add-label", label]);
     } catch (e) {
-      failed(issue, (e as Error).message);
+      result.failed.push({ issue, reason: (e as Error).message });
       continue;
     }
-    blocked.push(issue);
+    result.blocked.push(issue);
     try {
       gh(["issue", "comment", String(issue), "--body", comment]);
-    } catch (e) {
-      failed(issue, (e as Error).message);
+    } catch {
+      result.uncommented.push(issue);
     }
   }
-  return blocked;
+  return result;
 }
