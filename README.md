@@ -36,7 +36,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
    | `config.json` | `templates/config.json` — see Config |
    | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
    | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |
-   | `bootstrap.sh` | `templates/bootstrap.sh` — the one command the loop is driven with; installs the harness when it is missing (keep it executable: `chmod +x`) |
+   | `bootstrap.sh` | `templates/bootstrap.sh` — the one command the loop is driven with; installs the harness when it is missing, holding the update lock the launcher's own updates take (keep it executable: `chmod +x`; copy it again when the harness changes it, see Upgrade) |
    | `README.md` | optional, repo-specific notes |
 
    Add to the repo `.gitignore`:
@@ -207,7 +207,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
 | `egress` | `{ "enabled": true, "allow": [], "hostPorts": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `hostPorts` opens single TCP ports of the Docker host as `egress-proxy:<port>` (a scratch database), `enabled: false` turns the fence off — see Network egress |
 | `perRunDatabase` | `false` | The repo's `hostPreStart`, `hostPostStop` and `sandboxEnv` use the run's variables, so every run brings up a database of its own and several runs may go on at once — see Runs |
-| `runPorts` | `{ "from": 55000, "to": 55999 }` | Host ports a run's database port and port block are taken from — see Runs |
+| `runPorts` | `{ "from": 21000, "to": 21999 }` | Host ports a run's database port and port block are taken from — see Runs |
 
 Unknown keys are refused at start (`unknown config key: ...`, with the known
 keys listed), so a typo cannot silently leave a default in force. This holds
@@ -816,8 +816,9 @@ numbered runs, several at once in one repo:
 ```
 
 A numbered run shares the clone it is started in (config, Dockerfile, the
-harness install; the fast-forward and the install run one start at a time)
-and keeps everything else to itself:
+harness install; the fast-forward and the install run one start at a time,
+under the update lock `.sandcastle/logs/update-lock`) and keeps everything
+else to itself:
 
 | | run `r0` | run `r27` |
 |---|---|---|
@@ -825,6 +826,8 @@ and keeps everything else to itself:
 | agent's clone (docker) | `.sandcastle/agent-repo/` | `.sandcastle/runs/r27/agent-repo/` |
 | logs | `.sandcastle/logs/` | `.sandcastle/logs/runs/r27/` |
 | generated prompts | `.sandcastle/` | `.sandcastle/runs/r27/prompts/` |
+| reserved ports | `.sandcastle/logs/run-ports.json` (only with `perRunDatabase`) | `.sandcastle/runs/r27/ports.json` |
+| start marker | `.sandcastle/logs/starts/r0.json` | `.sandcastle/logs/starts/r27.json` |
 | tmux socket and session | `sandcastle-<project>` | `sandcastle-<project>-r27` |
 | Docker network | `sandcastle-egress-<project>` | `sandcastle-egress-<project>-r27` |
 | proxy container | `sandcastle-egress-proxy-<project>` | `sandcastle-egress-proxy-<project>-r27` |
@@ -834,13 +837,36 @@ directory is removed after the run. The log pruning at every start covers
 them: finished runs are compressed, and a numbered run's log directory is
 removed whole once nothing in it changed for 12 months.
 
-`stop`, `watch` and `status` take the same `--run-id`. A project must not be
-named `<another project>-r<number>`: the names would collide.
+`stop`, `watch` and `status` take the same `--run-id`. A project whose name
+ends in `-r<number>` cannot have numbered runs (the names would collide with
+another project's runs), and two projects named `shop` and `shop-r1` must not
+share a machine.
+
+A run is going on from the moment its start holds the update lock (the
+start marker, written under the lock and removed once the tmux session is
+up) until its session ends. While any run of the repo is going on:
+
+- the harness install is not replaced. A start still pulls and reads the
+  pulled config, and prints `Harness update pending: ...` when a newer
+  harness waits; it is installed by the first start after every run of the
+  repo has ended.
+- a second start of the same run id is refused.
+- in a repo with `hostPreStart`/`hostPostStop` and without `perRunDatabase`,
+  a numbered start is refused: the runs would share one stack.
+
+A start that cannot go on now but can simply be repeated exits with **75**:
+the update lock did not come free in time (`SANDCASTLE_LOCK_WAIT_SECONDS`,
+default 900), the same run is already starting, one of the refusals above, or
+a config the installed harness cannot read while a run is going on. Exit 1
+is an error that a retry does not fix.
 
 A repo whose loop needs a database gives each run its own. The launcher
 reserves a database port and the ten ports after it from `runPorts`, never
 the same ones for two runs on the machine, and passes four variables to
-`hostPreStart`, `hostPostStop` and the sandbox:
+`hostPreStart`, `hostPostStop` and the sandbox. The ports are also written to
+the run's `ports.json` before `hostPreStart` runs
+(`{ runId, dbName, dbPort, portBase, reservedAt }`); a restart of the same run
+gets the same ports again, and `stop` reads them there:
 
 | Variable | Value |
 |---|---|
@@ -864,7 +890,7 @@ the same ones for two runs on the machine, and passes four variables to
 (`SANDCASTLE_RUN_ID=r0`); without it such a start reserves nothing and
 passes none. In a repo without `perRunDatabase` every run shares the one
 stack of `hostPreStart`, and the `hostPostStop` of any of them takes it down:
-run one at a time there.
+a numbered start is refused there while another run is going on.
 
 ### Claude accounts and limits
 
@@ -1379,7 +1405,11 @@ version. A repo that still carries a version tag and a lockfile from before
 0.17 treats the tag as the floor a fresh `npm ci` installs; replace the tag
 with `#semver:*` and delete `.sandcastle/package-lock.json`. A running
 loop keeps its version until its next `start`: `check` and `start` neither
-reinstall nor update the harness while the loop's session is alive. A config with a field the
+reinstall nor update the harness while any run of the repo is running or
+starting (see Runs). A repo started before numbered runs has a
+`bootstrap.sh` that installs outside the update lock: copy
+`templates/bootstrap.sh` over it once. The old copy keeps working for a
+single loop. A config with a field the
 running version does not know makes `start` and `check` update first and read
 it again on the newer version; when no release knows the field, the config
 error stands. Only a release whose tag is on the harness repo's default
