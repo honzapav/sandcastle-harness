@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  CLEANUP_EXIT,
   CleanupBusyError,
   type CleanupDeps,
   type ContainerInfo,
@@ -14,15 +15,23 @@ import {
   containersMounting,
   createRunDocker,
   findOrphans,
+  GH_DIR_MARKER,
+  LivenessUnknownError,
   type NetworkInfo,
+  networkContainers,
   parseCleanupArgs,
+  pendingStartPath,
   RunAliveError,
   type RunDocker,
   readRunResources,
   recordRunContainers,
+  runCleanupCommand,
   runLabels,
+  writeGhDirMarker,
+  writePendingStart,
   writeRunResources,
 } from "./cleanup.mts";
+import { hostPostStopState, runHostPostStop } from "./host.mts";
 import { runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_PORTS, reservedRunPorts, reserveRunPorts } from "./run-ports.mts";
 import { startMarkerPath, writeStartMarker } from "./run-state.mts";
@@ -33,6 +42,8 @@ const hex = (seed: string): string => seed.repeat(64).slice(0, 64);
 interface World {
   networks: NetworkInfo[];
   containers: ContainerInfo[];
+  /** What docker answers when asked which containers mount the run's clone. */
+  mounting?: string[];
 }
 
 /** A docker that holds networks and containers in memory; never the real one. */
@@ -63,6 +74,11 @@ function fakeDocker(world: World, options: { loose?: boolean; down?: boolean } =
         .filter((n) => Object.entries(labels).every(([k, v]) => n.labels[k] === v))
         .map((n) => n.name);
     },
+    async containersMounting(dirs) {
+      check();
+      calls.push(`mounting ${dirs[0]}`);
+      return world.mounting ?? [];
+    },
     removeContainer(id) {
       check();
       calls.push(`rm ${id}`);
@@ -78,6 +94,26 @@ function fakeDocker(world: World, options: { loose?: boolean; down?: boolean } =
   };
   return { docker, calls };
 }
+
+/** The docker calls that removed something. */
+const removals = (s: { calls: string[] }): string[] =>
+  s.calls.filter((call) => !call.startsWith("mounting "));
+
+/**
+ * hostPostStop as the cleanup command wires it: the real claim and the real
+ * commands, run again when the loop's own try failed.
+ */
+const realPostStop =
+  (root: string, commands: string[]): NonNullable<CleanupDeps["hostPostStop"]> =>
+  (vars, claimPath) =>
+    runHostPostStop(commands, {
+      repoRoot: root,
+      claimPath,
+      env: { ...process.env, ...vars },
+      timeoutSeconds: 5,
+      log: () => {},
+      retryFailed: true,
+    });
 
 interface Setup {
   root: string;
@@ -103,6 +139,7 @@ function setup(extra: Partial<CleanupDeps> = {}, dockerOptions = {}): Setup {
     stateDir,
     docker,
     perRunDatabase: true,
+    runPorts: DEFAULT_RUN_PORTS,
     hostPostStop: async (vars) => {
       posts.push(vars);
       return { ran: true, failure: null };
@@ -154,6 +191,7 @@ async function leaveRun(s: Setup, project: string, runId: string, pid = 4242) {
       processStart: () => "Wed Dec 16 10:00:00 2026",
     });
     mkdirSync(paths.ghDir, { recursive: true });
+    writeGhDirMarker(paths.ghDir, project, runId, s.root);
   }
   mkdirSync(join(s.root, paths.logs), { recursive: true });
   writeFileSync(join(s.root, paths.logs, "loop.log"), "log\n");
@@ -279,7 +317,7 @@ test("project shop-r1 is not run r1 of project shop: same names, other labels, n
 
   assert.deepEqual(s.world.networks, [network]);
   assert.deepEqual(s.world.containers, [proxy, agent]);
-  assert.deepEqual(s.calls, []);
+  assert.deepEqual(removals(s), []);
   assert.equal(result.skipped.length, 2);
   assert.match(result.skipped.join("\n"), /network sandcastle-egress-shop-r1/);
   assert.match(result.skipped.join("\n"), /proxy sandcastle-egress-proxy-shop-r1/);
@@ -321,7 +359,7 @@ test("cleanup refuses a run whose supervisor is alive", async () => {
     assert.match(e.message, /r7.*4242/);
     return true;
   });
-  assert.deepEqual(s.calls, []);
+  assert.deepEqual(removals(s), []);
   assert.deepEqual(s.posts, []);
   assert.equal(s.world.containers.length, 2);
   assert.equal(existsSync(join(s.root, run.paths.dir, "resources.json")), true);
@@ -332,7 +370,7 @@ test("cleanup refuses a run whose tmux session is alive", async () => {
   const s = setup({ tmuxAlive: (socket) => socket === "sandcastle-shop-r7" });
   await leaveRun(s, "shop", "r7");
   await assert.rejects(cleanupRun("shop", "r7", s.deps), RunAliveError);
-  assert.deepEqual(s.calls, []);
+  assert.deepEqual(removals(s), []);
 });
 
 test("a run that is still starting is alive: a live start marker refuses the cleanup and hides the run from the orphans", async () => {
@@ -356,7 +394,7 @@ test("a run that is still starting is alive: a live start marker refuses the cle
   writeStartMarker(s.root, "r9", { pid: 777, startedAt: () => "Wed Dec 16 10:00:00 2026" });
 
   assert.deepEqual(findOrphans("shop", s.deps), []);
-  assert.deepEqual(await cleanupOrphans("shop", s.deps), []);
+  assert.deepEqual(await cleanupOrphans("shop", s.deps), { runs: [], dockerUnavailable: false });
   await assert.rejects(cleanupRun("shop", "r9", s.deps), (e: unknown) => {
     assert.ok(e instanceof RunAliveError);
     assert.match(e.message, /starting.*777/);
@@ -449,7 +487,7 @@ test("egress off: the agent's container is on Docker's default network and goes 
   assert.deepEqual(s.world.containers, [other]);
 });
 
-test("containersMounting names the containers that mount something of the given directory, whole path segments only", () => {
+test("containersMounting names the containers that mount something of the given directory, whole path segments only", async () => {
   const dir = "/repos/shop/.sandcastle/runs/r1/agent-repo";
   const mounts: Record<string, string> = {
     [hex("1")]: `${dir}/.sandcastle/worktrees/batch\n/home/x/.cache/gh\n`,
@@ -460,23 +498,61 @@ test("containersMounting names the containers that mount something of the given 
     [hex("5")]: "/var/lib/postgres\n",
   };
   const calls: string[][] = [];
-  const exec = (args: string[]): string => {
+  const exec = async (args: string[]): Promise<string> => {
     calls.push(args);
     if (args[0] === "ps") return `${Object.keys(mounts).join("\n")}\nnot-an-id\n`;
     return mounts[args.at(-1) as string] ?? "";
   };
-  assert.deepEqual(containersMounting([dir], exec), [hex("1"), hex("2")]);
+  assert.deepEqual(await containersMounting([dir], exec), [hex("1"), hex("2")]);
   assert.deepEqual(calls[0], ["ps", "-a", "--no-trunc", "--format", "{{.ID}}"]);
   // A container looked at once is not inspected again: its mounts do not change.
   calls.length = 0;
-  assert.deepEqual(containersMounting([dir], exec), [hex("1"), hex("2")]);
+  assert.deepEqual(await containersMounting([dir], exec), [hex("1"), hex("2")]);
   assert.deepEqual(calls.length, 1);
-  assert.deepEqual(
-    containersMounting([dir], () => {
+  // A docker that cannot say is not a docker with no such container.
+  await assert.rejects(
+    containersMounting([dir], async () => {
       throw new Error("Cannot connect to the Docker daemon");
     }),
-    [],
+    /Cannot connect/,
   );
+});
+
+test("networkContainers lists the full ids of the containers attached to the network and nothing else", async () => {
+  const net = "a".repeat(64);
+  const proxy = "d".repeat(64);
+  const agent = "e".repeat(64);
+  const foreign = "f".repeat(64);
+  const calls: string[][] = [];
+  let down = false;
+  const exec = async (args: string[]): Promise<string> => {
+    calls.push(args);
+    if (down) throw new Error("Cannot connect to the Docker daemon");
+    if (args[0] === "network" && args[1] === "inspect") return net;
+    if (args[0] === "ps") return `${proxy}\n${agent}\n${foreign}`;
+    if (args[0] === "container" && args[1] === "inspect")
+      return args.at(-1) === foreign ? "b".repeat(64) : `${"b".repeat(64)} ${net} `;
+    return "";
+  };
+  assert.deepEqual(await networkContainers("sandcastle-egress-shop-r7", exec), [proxy, agent]);
+  assert.deepEqual(calls[1], [
+    "ps",
+    "-a",
+    "--no-trunc",
+    "--filter",
+    `network=${net}`,
+    "--format",
+    "{{.ID}}",
+  ]);
+  // A container checked once is not inspected again.
+  calls.length = 0;
+  assert.deepEqual(await networkContainers("sandcastle-egress-shop-r7", exec), [proxy, agent]);
+  assert.deepEqual(
+    calls.filter((args) => args[0] === "container").map((args) => args.at(-1)),
+    [foreign],
+  );
+  down = true;
+  await assert.rejects(networkContainers("sandcastle-egress-shop-r7", exec), /Cannot connect/);
 });
 
 test("a pid that another process got after the run died does not keep the run alive", async () => {
@@ -546,8 +622,9 @@ test("cleanup --orphans after a reboot clears every numbered run of the repo and
   s.world.networks.push(...bookEngine.world.networks);
   s.world.containers.push(...bookEngine.world.containers);
 
-  const results = await cleanupOrphans("shop", s.deps);
+  const { runs: results, dockerUnavailable } = await cleanupOrphans("shop", s.deps);
 
+  assert.equal(dockerUnavailable, false);
   assert.deepEqual(
     results.map((r) => r.runId),
     ["r3", "r4"],
@@ -563,7 +640,7 @@ test("cleanup --orphans after a reboot clears every numbered run of the repo and
   );
   assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r4")), false);
   assert.equal(existsSync(join(s.root, ".sandcastle")), true);
-  assert.deepEqual(await cleanupOrphans("shop", s.deps), []);
+  assert.deepEqual(await cleanupOrphans("shop", s.deps), { runs: [], dockerUnavailable: false });
 });
 
 test("cleanup of r0 on request removes its labelled network and proxy and never the .sandcastle directory", async () => {
@@ -590,7 +667,7 @@ test("the network and proxy of a loop started before runs were labelled are left
   assert.deepEqual(s.world.networks, [run.network]);
   assert.deepEqual(s.world.containers, [run.proxy, run.agent]);
   assert.equal(result.skipped.length, 2);
-  assert.deepEqual(s.calls, []);
+  assert.deepEqual(removals(s), []);
 });
 
 test("docker that cannot be asked leaves the folder, so the run is found again", async () => {
@@ -751,7 +828,8 @@ test("createRunDocker reads docker's answers and tells a missing object from a d
     "{{.Name}}",
   ]);
   docker.removeContainer(hex("2"));
-  assert.deepEqual(calls[calls.length - 1], ["rm", "-f", hex("2")]);
+  // With its anonymous volumes.
+  assert.deepEqual(calls[calls.length - 1], ["rm", "-f", "-v", hex("2")]);
   docker.removeNetwork(hex("1"));
   assert.deepEqual(calls[calls.length - 1], ["network", "rm", hex("1")]);
 });
@@ -821,7 +899,7 @@ test("a folder holding only a hostPostStop claim is an orphan and goes without r
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "host-post-stop.claim"), "done\n");
   assert.deepEqual(findOrphans("shop", s.deps), ["r4"]);
-  const [result] = await cleanupOrphans("shop", s.deps);
+  const [result] = (await cleanupOrphans("shop", s.deps)).runs;
   assert.deepEqual(result?.removed, ["dir .sandcastle/runs/r4"]);
   assert.deepEqual(s.posts, []);
   assert.equal(existsSync(dir), false);
@@ -840,11 +918,551 @@ test("names are compared whole: r1 is not r10, shop is not shop-api", async () =
 
   assert.deepEqual(result.removed, ["dir .sandcastle/runs/r1"]);
   assert.deepEqual(result.skipped, []);
-  assert.deepEqual(s.calls, []);
+  assert.deepEqual(removals(s), []);
   assert.deepEqual(s.world.networks, [r10.network, apiRun.network]);
   assert.equal(s.world.containers.length, 4);
   assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r10", "resources.json")), true);
   assert.ok(reservedRunPorts({ repoRoot: s.root, runId: "r10", stateDir: s.stateDir }));
   assert.equal(existsSync(r10.paths.ghDir), true);
   assert.deepEqual(findOrphans("shop", s.deps), ["r10"]);
+});
+
+// hostPostStop with the real claim and real commands (host.mts).
+
+const STARTED = "Wed Dec 16 10:00:00 2026";
+
+test("perRunDatabase off: hostPostStop is not run while another run of the repo is going on; the run's own things still go", async () => {
+  const others: [string, (s: Setup) => void, Partial<CleanupDeps>][] = [
+    ["r0 (running)", () => {}, { tmuxAlive: (socket) => socket === runPaths("shop", "r0").tmux }],
+    [
+      "r9 (starting)",
+      (s) => void writeStartMarker(s.root, "r9", { pid: 777, startedAt: () => STARTED }),
+      { processAlive: (pid) => pid === 777, processStart: () => STARTED },
+    ],
+    [
+      "r8 (stopping)",
+      (s) => {
+        mkdirSync(join(s.root, ".sandcastle", "runs", "r8"), { recursive: true });
+        writeRunResources(s.root, "shop", "r8", {
+          pid: 555,
+          db: null,
+          processStart: () => STARTED,
+        });
+      },
+      { processAlive: (pid) => pid === 555, processStart: () => STARTED },
+    ],
+    [
+      "r5 (starting)",
+      (s) => void writePendingStart(s.root, "r5", { pid: 888, startedAt: () => STARTED }),
+      { processAlive: (pid) => pid === 888, processStart: () => STARTED },
+    ],
+    [
+      // tmux cannot say whether r0 is going on: not known to be over.
+      "r0 (running)",
+      () => {},
+      { tmuxAlive: (socket) => (socket === runPaths("shop", "r0").tmux ? undefined : false) },
+    ],
+  ];
+  for (const [named, arrange, extra] of others) {
+    const s = setup({ perRunDatabase: false, ...extra });
+    const mark = join(mkdtempSync(join(tmpdir(), "cleanup-mark-")), "ran");
+    s.deps.hostPostStop = realPostStop(s.root, [`echo down >> '${mark}'`]);
+    const run = await leaveRun(s, "shop", "r7");
+    arrange(s);
+    const result = await cleanupRun("shop", "r7", s.deps);
+    assert.equal(existsSync(mark), false, named);
+    assert.equal(result.skipped.length, 1, named);
+    assert.match(result.skipped[0] as string, /^hostPostStop: not run, .*perRunDatabase is off/);
+    assert.ok(result.skipped[0]?.includes(named), `${named}: ${result.skipped[0]}`);
+    assert.deepEqual(result.left, [], named);
+    assert.deepEqual(s.world.containers, [], named);
+    assert.deepEqual(s.world.networks, [], named);
+    assert.equal(existsSync(join(s.root, run.paths.dir)), false, named);
+    assert.equal(
+      reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }),
+      undefined,
+      named,
+    );
+  }
+  // Nothing else going on: the one stack is this run's to take down.
+  const s = setup({ perRunDatabase: false });
+  const mark = join(mkdtempSync(join(tmpdir(), "cleanup-mark-")), "ran");
+  s.deps.hostPostStop = realPostStop(s.root, [`echo "down $SANDCASTLE_DB_NAME" >> '${mark}'`]);
+  await leaveRun(s, "shop", "r7");
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.skipped, []);
+  assert.ok(result.removed.includes("hostPostStop ran"));
+  assert.equal(readFileSync(mark, "utf8"), "down shop-r7\n");
+});
+
+test("perRunDatabase on: another run going on does not hold this run's hostPostStop back", async () => {
+  const s = setup({ tmuxAlive: (socket) => socket === runPaths("shop", "r0").tmux });
+  const mark = join(mkdtempSync(join(tmpdir(), "cleanup-mark-")), "ran");
+  s.deps.hostPostStop = realPostStop(s.root, [`echo down >> '${mark}'`]);
+  await leaveRun(s, "shop", "r7");
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.skipped, []);
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+});
+
+test("a hostPostStop that failed stays to be run again: the claim says failed, ports and folder stay until it succeeds", async () => {
+  const s = setup();
+  const tmp = mkdtempSync(join(tmpdir(), "cleanup-mark-"));
+  const mark = join(tmp, "ran");
+  const broken = join(tmp, "broken");
+  writeFileSync(broken, "");
+  s.deps.hostPostStop = realPostStop(s.root, [`echo try >> '${mark}'; test ! -e '${broken}'`]);
+  const run = await leaveRun(s, "shop", "r7");
+
+  const first = await cleanupRun("shop", "r7", s.deps);
+  assert.equal(first.left.length, 1);
+  assert.match(first.left[0] as string, /^hostPostStop: hostPostStop command failed \(exit 1\)/);
+  assert.equal(hostPostStopState(s.root, run.paths.claim), "failed");
+  assert.equal(existsSync(join(s.root, run.paths.dir, "resources.json")), true);
+  assert.ok(reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }));
+  // The run's containers went all the same.
+  assert.deepEqual(s.world.containers, []);
+
+  // Still broken: it is tried again, and stays.
+  const second = await cleanupRun("shop", "r7", s.deps);
+  assert.equal(second.left.length, 1);
+  assert.equal(readFileSync(mark, "utf8"), "try\ntry\n");
+  assert.ok(reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }));
+
+  rmSync(broken);
+  const third = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(third.left, []);
+  assert.ok(third.removed.includes("hostPostStop ran"));
+  assert.equal(readFileSync(mark, "utf8"), "try\ntry\ntry\n");
+  assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+  assert.equal(
+    reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }),
+    undefined,
+  );
+});
+
+test("the supervisor's own hostPostStop failed or timed out at the run's end: the cleanup runs it again", async () => {
+  for (const [command, seconds] of [
+    ["exit 1", 5],
+    ["sleep 5", 0.2],
+  ] as const) {
+    const s = setup();
+    const mark = join(mkdtempSync(join(tmpdir(), "cleanup-mark-")), "ran");
+    const run = await leaveRun(s, "shop", "r7");
+    // What the supervisor does at the end of its loop, with no retry.
+    const own = await runHostPostStop([command], {
+      repoRoot: s.root,
+      claimPath: run.paths.claim,
+      timeoutSeconds: seconds,
+      killGraceMs: 50,
+      log: () => {},
+    });
+    assert.ok(own.failure);
+    assert.equal(hostPostStopState(s.root, run.paths.claim), "failed");
+    s.deps.hostPostStop = realPostStop(s.root, [`echo down >> '${mark}'`]);
+    const result = await cleanupRun("shop", "r7", s.deps);
+    assert.deepEqual(result.left, []);
+    assert.equal(readFileSync(mark, "utf8"), "down\n");
+    assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+  }
+});
+
+test("a hostPostStop the run finished itself is not run a second time", async () => {
+  const s = setup();
+  const mark = join(mkdtempSync(join(tmpdir(), "cleanup-mark-")), "ran");
+  const run = await leaveRun(s, "shop", "r7");
+  const commands = [`echo down >> '${mark}'`];
+  await runHostPostStop(commands, {
+    repoRoot: s.root,
+    claimPath: run.paths.claim,
+    timeoutSeconds: 5,
+    log: () => {},
+  });
+  s.deps.hostPostStop = realPostStop(s.root, commands);
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.left, []);
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+  assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+});
+
+test("the run's folder is gone while its ports are on record: the folder is put back for the claim and hostPostStop runs before the ports go", async () => {
+  const s = setup();
+  const tmp = mkdtempSync(join(tmpdir(), "cleanup-mark-"));
+  const mark = join(tmp, "ran");
+  const broken = join(tmp, "broken");
+  writeFileSync(broken, "");
+  s.deps.hostPostStop = realPostStop(s.root, [
+    `echo "down $SANDCASTLE_DB_PORT" >> '${mark}'; test ! -e '${broken}'`,
+  ]);
+  const run = await leaveRun(s, "shop", "r7");
+  rmSync(join(s.root, run.paths.dir), { recursive: true });
+
+  const first = await cleanupRun("shop", "r7", s.deps);
+  assert.equal(readFileSync(mark, "utf8"), `down ${run.ports.dbPort}\n`);
+  assert.match(first.left.join("\n"), /^hostPostStop: /);
+  // The stack may still be up: its ports stay, and the claim is there to be retried.
+  assert.ok(reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }));
+  assert.equal(hostPostStopState(s.root, run.paths.claim), "failed");
+
+  rmSync(broken);
+  const second = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(second.left, []);
+  assert.equal(
+    reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }),
+    undefined,
+  );
+  assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+});
+
+// Unknown is not dead.
+
+test("tmux that cannot be asked: the run's liveness is unknown and nothing is removed, r0 included", async () => {
+  const s = setup({ tmuxAlive: () => undefined });
+  const r0 = await leaveRun(s, "shop", "r0");
+  const r7 = await leaveRun(s, "shop", "r7");
+  for (const id of ["r0", "r7"])
+    await assert.rejects(cleanupRun("shop", id, s.deps), (e: unknown) => {
+      assert.ok(e instanceof LivenessUnknownError);
+      assert.match(e.message, /tmux could not be asked/);
+      return true;
+    });
+  assert.deepEqual(removals(s), []);
+  assert.deepEqual(s.posts, []);
+  assert.equal(s.world.containers.length, 4);
+  assert.equal(existsSync(join(s.root, r7.paths.dir, "resources.json")), true);
+  assert.ok(s.world.networks.some((n) => n.name === r0.network.name));
+  // Not an orphan either, and --orphans says why it was passed over.
+  assert.deepEqual(findOrphans("shop", s.deps), []);
+  const orphans = await cleanupOrphans("shop", s.deps);
+  assert.deepEqual(
+    orphans.runs.map((r) => [r.runId, r.removed, /tmux could not be asked/.test(r.refused ?? "")]),
+    [["r7", [], true]],
+  );
+});
+
+test("the markers are asked before tmux: a starting run is alive even when tmux cannot say", async () => {
+  const s = setup({
+    tmuxAlive: () => undefined,
+    processAlive: (pid) => pid === 777,
+    processStart: () => STARTED,
+  });
+  await leaveRun(s, "shop", "r7");
+  writeStartMarker(s.root, "r7", { pid: 777, startedAt: () => STARTED });
+  await assert.rejects(cleanupRun("shop", "r7", s.deps), (e: unknown) => {
+    assert.ok(e instanceof RunAliveError);
+    assert.match(e.message, /starting, launcher process 777/);
+    return true;
+  });
+});
+
+test("a launcher that has begun a start and waits for the update lock keeps its run from the cleanup", async () => {
+  const s = setup({ processAlive: (pid) => pid === 888, processStart: () => STARTED });
+  // A restart of r7: its folder is there from the last loop, no start marker yet.
+  const run = await leaveRun(s, "shop", "r7");
+  const remove = writePendingStart(s.root, "r7", { pid: 888, startedAt: () => STARTED });
+  assert.equal(existsSync(pendingStartPath(s.root, "r7")), true);
+  assert.deepEqual(findOrphans("shop", s.deps), []);
+  assert.deepEqual((await cleanupOrphans("shop", s.deps)).runs, []);
+  await assert.rejects(
+    cleanupRun("shop", "r7", s.deps),
+    /starting, launcher process 888 has begun/,
+  );
+  assert.equal(existsSync(join(s.root, run.paths.agentRepo, "file.txt")), true);
+  // The start ended: the marker is gone and the run is an orphan again.
+  remove();
+  assert.equal(existsSync(pendingStartPath(s.root, "r7")), false);
+  assert.deepEqual(findOrphans("shop", s.deps), ["r7"]);
+});
+
+test("the pending marker of a launcher that died goes with the run, and another launcher's is not removed by the first", async () => {
+  const s = setup();
+  await leaveRun(s, "shop", "r7");
+  const removeFirst = writePendingStart(s.root, "r7", { pid: 888, startedAt: () => STARTED });
+  writePendingStart(s.root, "r7", { pid: 999, startedAt: () => STARTED });
+  removeFirst();
+  assert.equal(existsSync(pendingStartPath(s.root, "r7")), true);
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.left, []);
+  assert.equal(existsSync(pendingStartPath(s.root, "r7")), false);
+});
+
+// The ports on record are checked before hostPostStop acts on them.
+
+test("ports that another run now holds: hostPostStop is not run on them, and the run stays to be looked at", async () => {
+  const s = setup({ portHolderAlive: (holder) => holder.runId === "r2" });
+  const run = await leaveRun(s, "shop", "r7");
+  // The registry gave the dead run's ports to run r2 of another clone.
+  const registry = join(s.stateDir, "ports.json");
+  const holders = JSON.parse(readFileSync(registry, "utf8")) as {
+    reservations: Record<string, unknown>[];
+  };
+  holders.reservations = holders.reservations.map((h) => ({
+    ...h,
+    project: "book",
+    runId: "r2",
+    repoRoot: "/repos/book",
+    tmux: "sandcastle-book-r2",
+  }));
+  writeFileSync(registry, JSON.stringify(holders));
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(s.posts, []);
+  assert.equal(result.left.length, 1);
+  assert.match(
+    result.left[0] as string,
+    new RegExp(
+      `^hostPostStop: not run, ports from ${run.ports.dbPort} are now held by run r2 of /repos/book`,
+    ),
+  );
+  assert.equal(existsSync(join(s.root, run.paths.dir, "ports.json")), true);
+  // The other run's reservation is not this run's to release.
+  assert.equal(JSON.parse(readFileSync(registry, "utf8")).reservations.length, 1);
+
+  // That run is over: the ports are nobody's and the stack on them is this run's.
+  const later = await cleanupRun("shop", "r7", { ...s.deps, portHolderAlive: () => false });
+  assert.deepEqual(later.left, []);
+  assert.equal(
+    (s.posts as Record<string, string>[])[0]?.SANDCASTLE_DB_PORT,
+    String(run.ports.dbPort),
+  );
+});
+
+test("ports on record that are not what a start of the run writes are refused: another database name, a port outside runPorts", async () => {
+  for (const record of [
+    { runId: "r9", dbName: "book-r9", dbPort: 21011, portBase: 21012 },
+    { runId: "r9", dbName: "shop-r90", dbPort: 21011, portBase: 21012 },
+    { runId: "r9", dbName: "shop-r9", dbPort: 5432, portBase: 5433 },
+    { runId: "r9", dbName: "shop-r9", dbPort: 21995, portBase: 21996 },
+    { runId: "r9", dbName: "shop-r9", dbPort: 21011, portBase: 8080 },
+    { runId: "r8", dbName: "shop-r9", dbPort: 21011, portBase: 21012 },
+  ]) {
+    const s = setup();
+    const dir = join(s.root, ".sandcastle", "runs", "r9");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "ports.json"), JSON.stringify(record));
+    const result = await cleanupRun("shop", "r9", s.deps);
+    assert.deepEqual(s.posts, [], JSON.stringify(record));
+    assert.equal(result.left.length, 1);
+    assert.match(result.left[0] as string, /^hostPostStop: not run, the ports on record are not/);
+    assert.equal(existsSync(join(dir, "ports.json")), true);
+  }
+});
+
+// Egress off: no network to find the agent's container by.
+
+test("egress off: a container that mounts the run's clone and is on no record goes before the folder it mounts", async () => {
+  const s = setup();
+  const run = await leaveRun(s, "shop", "r7");
+  const late: ContainerInfo = {
+    id: hex("9"),
+    name: "sandcastle-late",
+    labels: {},
+    networks: { bridge: hex("b") },
+  };
+  const stranger: ContainerInfo = { ...late, id: hex("8"), name: "postgres" };
+  s.world.containers.push(late, stranger);
+  // docker names the late one; a name or a short id in the answer is not taken.
+  s.world.mounting = [late.id, "postgres", hex("8").slice(0, 12)];
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.left, []);
+  assert.ok(s.calls.includes(`mounting ${join(s.root, run.paths.agentRepo)}`));
+  assert.deepEqual(s.world.containers, [stranger]);
+  assert.ok(s.calls.indexOf(`rm ${late.id}`) >= 0);
+  assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+});
+
+// The gh config directory's name alone does not say whose it is.
+
+test("a gh config directory without this run's marker stays: it is also run r0's of project shop-r7", async () => {
+  const s = setup();
+  const run = await leaveRun(s, "shop", "r7");
+  // The same path, as r0 of project `shop-r7` has it.
+  assert.equal(run.paths.ghDir, runPaths("shop-r7", "r0", s.home).ghDir);
+  rmSync(join(run.paths.ghDir, GH_DIR_MARKER));
+  writeFileSync(join(run.paths.ghDir, "hosts.yml"), "github.com:\n");
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(result.left, []);
+  assert.equal(result.skipped.length, 1);
+  assert.match(result.skipped[0] as string, /^gh-config .*not marked as run r7 of this clone/);
+  assert.equal(existsSync(join(run.paths.ghDir, "hosts.yml")), true);
+  assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+
+  // Marked by another clone's run of the same name: not this run's either.
+  const again = await leaveRun(s, "shop", "r7");
+  writeGhDirMarker(again.paths.ghDir, "shop", "r7", "/repos/another-clone");
+  const second = await cleanupRun("shop", "r7", s.deps);
+  assert.equal(second.skipped.length, 1);
+  assert.equal(existsSync(join(again.paths.ghDir, "hosts.yml")), true);
+});
+
+// The command: what it prints and how it exits.
+
+function io() {
+  const out: string[] = [];
+  const err: string[] = [];
+  return {
+    out,
+    err,
+    io: { out: (l: string) => void out.push(l), err: (l: string) => void err.push(l) },
+  };
+}
+const one = { runId: "r7", orphans: false, json: true };
+const all = { runId: undefined, orphans: true, json: true };
+
+test("cleanup --run --json prints one object and exits 0 only when nothing is left", async () => {
+  const s = setup();
+  await leaveRun(s, "shop", "r7");
+  const clean = io();
+  assert.equal(await runCleanupCommand(one, "shop", s.deps, clean.io), CLEANUP_EXIT.clean);
+  assert.equal(CLEANUP_EXIT.clean, 0);
+  assert.equal(clean.out.length, 1);
+  const printed = JSON.parse(clean.out[0] as string);
+  assert.deepEqual(Object.keys(printed), ["schema", "runId", "removed", "left", "skipped"]);
+  assert.equal(printed.schema, 1);
+  assert.equal(printed.runId, "r7");
+  assert.ok(printed.removed.includes("dir .sandcastle/runs/r7"));
+  assert.deepEqual([printed.left, printed.skipped], [[], []]);
+  // Nothing there at all is clean too.
+  assert.equal(await runCleanupCommand(one, "shop", s.deps, io().io), 0);
+
+  // Something left: its own code, with the reason in `left`.
+  const failing = setup({
+    hostPostStop: async () => ({ ran: true, failure: "hostPostStop command failed (exit 1)" }),
+  });
+  await leaveRun(failing, "shop", "r7");
+  const left = io();
+  assert.equal(await runCleanupCommand(one, "shop", failing.deps, left.io), CLEANUP_EXIT.left);
+  assert.equal(CLEANUP_EXIT.left, 3);
+  assert.deepEqual(JSON.parse(left.out[0] as string).left, [
+    "hostPostStop: hostPostStop command failed (exit 1)",
+  ]);
+  assert.ok(left.err.some((line) => line.startsWith("r7: LEFT hostPostStop")));
+});
+
+test("cleanup --run exits 75 when it is refused: the run is going on, tmux cannot be asked, another cleanup is at work", async () => {
+  assert.equal(CLEANUP_EXIT.refused, 75);
+  const alive = setup({ tmuxAlive: (socket) => socket === "sandcastle-shop-r7" });
+  await leaveRun(alive, "shop", "r7");
+  const a = io();
+  assert.equal(await runCleanupCommand(one, "shop", alive.deps, a.io), 75);
+  const printed = JSON.parse(a.out[0] as string);
+  assert.deepEqual(Object.keys(printed), [
+    "schema",
+    "runId",
+    "removed",
+    "left",
+    "skipped",
+    "refused",
+  ]);
+  assert.match(printed.refused, /Run r7 of shop is going on \(tmux session sandcastle-shop-r7\)/);
+  assert.deepEqual(printed.removed, []);
+
+  const unknown = setup({ tmuxAlive: () => undefined });
+  await leaveRun(unknown, "shop", "r7");
+  const u = io();
+  assert.equal(await runCleanupCommand(one, "shop", unknown.deps, u.io), 75);
+  assert.match(JSON.parse(u.out[0] as string).refused, /tmux could not be asked/);
+  assert.deepEqual(removals(unknown), []);
+
+  const busy = setup();
+  await leaveRun(busy, "shop", "r7");
+  const lock = acquireDirLock(join(busy.root, ".sandcastle", "logs", "cleanup-lock", "r7"));
+  try {
+    const b = io();
+    assert.equal(await runCleanupCommand(one, "shop", busy.deps, b.io), 75);
+    assert.match(JSON.parse(b.out[0] as string).refused, /Another cleanup of run r7/);
+  } finally {
+    lock();
+  }
+});
+
+test("cleanup --run with ports held by another run exits 3 and names it in left", async () => {
+  const s = setup({ portHolderAlive: (holder) => holder.repoRoot === "/repos/book" });
+  await leaveRun(s, "shop", "r7");
+  const registry = join(s.stateDir, "ports.json");
+  const holders = JSON.parse(readFileSync(registry, "utf8"));
+  holders.reservations[0].repoRoot = "/repos/book";
+  writeFileSync(registry, JSON.stringify(holders));
+  const c = io();
+  assert.equal(await runCleanupCommand(one, "shop", s.deps, c.io), 3);
+  assert.match(JSON.parse(c.out[0] as string).left[0], /now held by run r7 of \/repos\/book/);
+});
+
+test("cleanup --orphans --json with docker down says so: dockerUnavailable, exit 3, never an empty clean answer", async () => {
+  const s = setup({}, { down: true });
+  const none = io();
+  assert.equal(await runCleanupCommand(all, "shop", s.deps, none.io), 3);
+  assert.deepEqual(JSON.parse(none.out[0] as string), {
+    schema: 1,
+    runs: [],
+    dockerUnavailable: true,
+  });
+  assert.ok(none.err.some((line) => line.startsWith("LEFT docker could not be asked")));
+
+  // With a run's folder there: found by the folder, and its docker things are reported as left.
+  await leaveRun(s, "shop", "r7");
+  const some = io();
+  assert.equal(await runCleanupCommand(all, "shop", s.deps, some.io), 3);
+  const printed = JSON.parse(some.out[0] as string);
+  assert.equal(printed.dockerUnavailable, true);
+  assert.equal(printed.runs[0].runId, "r7");
+  assert.match(printed.runs[0].left[0], /^docker: .*Cannot connect/);
+
+  // Docker up and nothing left: the clean answer.
+  const up = setup();
+  const clean = io();
+  assert.equal(await runCleanupCommand(all, "shop", up.deps, clean.io), 0);
+  assert.deepEqual(JSON.parse(clean.out[0] as string), {
+    schema: 1,
+    runs: [],
+    dockerUnavailable: false,
+  });
+});
+
+test("cleanup --orphans mixes: a refused run gives 75, anything left gives 3 before that", async () => {
+  const s = setup({ tmuxAlive: (socket) => (socket === "sandcastle-shop-r4" ? undefined : false) });
+  await leaveRun(s, "shop", "r3");
+  await leaveRun(s, "shop", "r4");
+  const c = io();
+  assert.equal(await runCleanupCommand(all, "shop", s.deps, c.io), 75);
+  const printed = JSON.parse(c.out[0] as string);
+  assert.deepEqual(
+    printed.runs.map((r: { runId: string; refused?: string }) => [
+      r.runId,
+      r.refused !== undefined,
+    ]),
+    [
+      ["r3", false],
+      ["r4", true],
+    ],
+  );
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r3")), false);
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r4", "resources.json")), true);
+
+  const both = setup({
+    tmuxAlive: (socket) => (socket === "sandcastle-shop-r4" ? undefined : false),
+    hostPostStop: async () => ({ ran: true, failure: "hostPostStop command failed (exit 1)" }),
+  });
+  await leaveRun(both, "shop", "r3");
+  await leaveRun(both, "shop", "r4");
+  assert.equal(await runCleanupCommand(all, "shop", both.deps, io().io), 3);
+});
+
+test("cleanup --orphans that hits an error after cleaning some runs still prints what it did, with the error, and exits 1", async () => {
+  const s = setup();
+  await leaveRun(s, "shop", "r3");
+  await leaveRun(s, "shop", "r4");
+  // The lock of r4 cannot be taken or waited for: not a directory.
+  mkdirSync(join(s.root, ".sandcastle", "logs", "cleanup-lock"), { recursive: true });
+  writeFileSync(join(s.root, ".sandcastle", "logs", "cleanup-lock", "r4"), "");
+  const c = io();
+  assert.equal(await runCleanupCommand(all, "shop", s.deps, c.io), CLEANUP_EXIT.error);
+  assert.equal(c.out.length, 1);
+  const printed = JSON.parse(c.out[0] as string);
+  assert.deepEqual(
+    printed.runs.map((r: { runId: string }) => r.runId),
+    ["r3"],
+  );
+  assert.ok(printed.runs[0].removed.includes("dir .sandcastle/runs/r3"));
+  assert.equal(typeof printed.error, "string");
+  assert.equal(printed.dockerUnavailable, false);
 });

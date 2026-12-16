@@ -917,15 +917,21 @@ that has a folder or a network and nothing alive: after a crash, a
 `kill -9`, a reboot. Run `r0` is cleaned only by `--run r0`, never as an
 orphan, and its directory (`.sandcastle/`) is never removed.
 
-A run that is going on is refused (exit 1, nothing removed). It is going on
-while its tmux session exists, while its start is under way (a live start
-marker in `.sandcastle/logs/starts/`: the launcher may be in `hostPreStart`,
-with ports reserved and no session yet), or while the supervisor in its
-`resources.json` is alive. For both processes the pid and the start time
-`ps` reports must match, so another process that got the pid later does not
-count. The marker of a launcher that died goes with the run. A start of the
-same run that begins while a cleanup works stops the cleanup before
-`hostPostStop` and before the folder; what it left is in `left`.
+A run that is going on is refused (exit 75, nothing removed). It is going
+on while a launcher is starting it, while its tmux session exists, or while
+the supervisor in its `resources.json` is alive. A start is known by two
+notes in `.sandcastle/logs/starts/`: `<run>.pending.json`, which the
+launcher writes before it waits for the update lock, and the start marker
+`<run>.json` it writes under that lock (it may be in `hostPreStart`, with
+ports reserved and no session yet). For every process the pid and its start
+time must match, so another process that got the pid later does not count.
+The notes of a launcher that died go with the run. A start of the same run
+that begins while a cleanup works stops the cleanup before `hostPostStop`
+and before the folder; what it left is in `left`.
+
+When tmux cannot be asked (not installed, not runnable), whether the run is
+going on is not known: the run is refused the same way, `r0` included, and
+`--orphans` passes it over and reports it.
 
 One cleanup of a run works at a time (lock
 `.sandcastle/logs/cleanup-lock/<run>`); a second one is refused like a run
@@ -936,10 +942,10 @@ What a cleanup removes, and how it knows the thing is the run's:
 | Thing | It is the run's when |
 |---|---|
 | network, proxy container | it has the run's name and the labels `sandcastle.project`, `sandcastle.run` and `sandcastle.repo` (the clone's path) the harness put on it |
-| other containers (the agent's) | attached to that network, or their full id is in the run's `resources.json` |
-| the stack of `hostPreStart` | `hostPostStop` runs with the run's four variables, taken from the run's `ports.json`, then `resources.json`, then the port registry; once per run |
+| other containers (the agent's) | attached to that network, their full id is in the run's `resources.json`, or they mount the run's clone (`.sandcastle/runs/r27/agent-repo`) |
+| the stack of `hostPreStart` | `hostPostStop` runs with the run's four variables, taken from the run's `ports.json`, then `resources.json`, then the port registry; when the conditions below hold |
 | reserved ports | the registry's entry of this clone and run id |
-| gh config of a GitHub App loop | `~/.cache/sandcastle/github-app/<project>-r27` |
+| gh config of a GitHub App loop | `~/.cache/sandcastle/github-app/<project>-r27` holding the file `sandcastle-run.json` the run wrote into it (project, run id, clone); without it the directory may be run `r0`'s of a project named `<project>-r27` and is `skipped` |
 | `.sandcastle/runs/r27/` | last, and only when nothing above is left |
 
 Names are compared whole and never alone: a network or proxy with the run's
@@ -950,21 +956,67 @@ a network either: when a network of its name exists without its three
 labels, the run ends before its first agent run and says whose the network
 is.
 
-A container of the Sandcastle library that is neither on the run's network
-nor on its record is not the run's. With `egress.enabled: false` the
-agent's container is on Docker's default network; the run then records the
-containers that mount its clone (`.sandcastle/runs/r27/agent-repo`), three
-seconds after an agent starts and every ten seconds after, and the cleanup
-goes by that record. A supervisor killed in those first seconds leaves a
-container no cleanup finds.
+`hostPostStop` acts on what the variables name, so it runs only when all of
+this holds:
+
+- The ports on record are what a start of this run writes: the database name
+  is exactly `<project>-<run id>`, the ports lie inside the repo's
+  `runPorts`, the block follows the database port. Otherwise it is not run
+  and the record is in `left`.
+- No other run that is going on holds those ports in the registry (the
+  registry gives a dead run's ports to the next start). Otherwise it is not
+  run and the holder is in `left`.
+- With `perRunDatabase: false` the repo has one stack for all its runs: it
+  runs only when no other run of the repo, `r0` included, is running,
+  starting or stopping. Otherwise it is `skipped` with the runs named, and
+  the run's own containers, network, proxy, ports and folder still go.
+
+A `hostPostStop` that failed or timed out, in the cleanup or at the run's
+own end, leaves `failed` in the run's claim file. The next cleanup runs the
+commands again, and the ports and the folder stay until they succeed. When
+the run's folder is gone while its ports are still on record, the cleanup
+puts the folder back for the claim, so the commands run before the ports are
+let go.
+
+A container of the Sandcastle library that is neither on the run's network,
+nor on its record, nor mounting its clone is not the run's. With
+`egress.enabled: false` the agent's container is on Docker's default
+network; the run then records the containers that mount its clone
+(`.sandcastle/runs/r27/agent-repo`), three seconds after an agent starts and
+every ten seconds after, and the cleanup also asks docker which containers
+mount the clone before it removes the folder. Containers are removed with
+their anonymous volumes (`docker rm -f -v`).
 
 The result names what was `removed`, what is `left` with the reason (docker
 not reachable, a failed `hostPostStop`; the folder then stays and the next
-call tries again) and what was `skipped`. With `--json` stdout is one
-object, `{ "schema": 1, "runId", "removed", "left", "skipped" }` for `--run`
-(plus `refused` for a run that is going on) and `{ "schema": 1, "runs": [...] }`
-for `--orphans`; everything else goes to stderr. A second call on a clean
-run removes nothing and succeeds.
+call tries again) and what was `skipped`. A second call on a clean run
+removes nothing and succeeds.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | nothing of the run or runs is left and nothing was refused |
+| 3 | something is left (see `left`), or docker could not say which runs exist |
+| 75 | refused, nothing removed: the run is going on, its liveness is unknown, or another cleanup works on it; call again later |
+| 1 | the command failed: bad arguments, an error outside a run's cleanup |
+
+With several runs, 3 comes before 75. With `--json` stdout is one object,
+whatever happened short of bad arguments; everything else goes to stderr:
+
+```jsonc
+// cleanup --run r27 --json
+{ "schema": 1, "runId": "r27", "removed": [], "left": [], "skipped": [],
+  "refused": "why, when refused", "error": "what failed, with exit 1" }
+// cleanup --orphans --json
+{ "schema": 1,
+  "runs": [ { "runId": "r27", "removed": [], "left": [], "skipped": [], "refused": "..." } ],
+  "dockerUnavailable": false,
+  "error": "what stopped the pass; runs holds what was done until then" }
+```
+
+`refused` and `error` are present only when they apply. `dockerUnavailable:
+true` means docker could not list the networks of runs, so a run with a
+network and no folder may have been missed: `runs: []` is then not a clean
+answer, and the exit code is 3.
 
 The logs (`.sandcastle/logs/runs/r27/`), the image, the harness install and
 the branch on GitHub stay. In host mode the worktree stays as after `stop`.

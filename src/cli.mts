@@ -10,12 +10,10 @@ import { checkLines } from "./check.mts";
 import {
   CleanupArgsError,
   type CleanupDeps,
-  CleanupRefusedError,
-  type CleanupResult,
-  cleanupOrphans,
-  cleanupRun,
   createRunDocker,
   parseCleanupArgs,
+  runCleanupCommand,
+  writePendingStart,
 } from "./cleanup.mts";
 import {
   CLAUDE_HOME_PATH,
@@ -735,8 +733,8 @@ function status(config: HarnessConfig): void {
 
 // What a run left on this machine goes away: `--run <id>` for one run,
 // `--orphans` for every numbered run of this clone with nothing alive
-// (cleanup.mts). With --json stdout is one JSON object and everything else
-// goes to stderr. A run that is going on is refused, exit 1.
+// (cleanup.mts, which also has the exit codes). With --json stdout is one
+// JSON object and everything else goes to stderr.
 async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
   const args = parseCleanupArgs(argv);
   const say = (line: string): void => console.error(line);
@@ -744,6 +742,7 @@ async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
     repoRoot: process.cwd(),
     docker: config.sandbox === "host" ? undefined : createRunDocker(),
     perRunDatabase: config.perRunDatabase,
+    runPorts: config.runPorts,
     log: say,
     hostPostStop:
       config.hostPostStop.length === 0
@@ -754,42 +753,14 @@ async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
               env: hostCommandEnv(withRunEnv(process.env, vars)),
               timeoutSeconds: config.hostPostStopTimeoutSeconds,
               log: say,
+              // The run's own try may have failed with the stack still up.
+              retryFailed: true,
             }),
   };
-  const describe = (result: CleanupResult): void => {
-    if (result.refused) {
-      say(result.refused);
-      return;
-    }
-    for (const line of result.removed) say(`${result.runId}: removed ${line}`);
-    for (const line of result.skipped) say(`${result.runId}: skipped ${line}`);
-    for (const line of result.left) say(`${result.runId}: LEFT ${line}`);
-    if (result.removed.length + result.skipped.length + result.left.length === 0)
-      say(`${result.runId}: nothing to remove`);
-  };
-  if (args.orphans) {
-    const runs = await cleanupOrphans(config.project, deps);
-    if (args.json) console.log(JSON.stringify({ schema: 1, runs }));
-    for (const result of runs) describe(result);
-    if (runs.length === 0) say("No run of this repo without a live process has anything left.");
-    return;
-  }
-  let result: CleanupResult;
-  try {
-    result = await cleanupRun(config.project, args.runId as string, deps);
-  } catch (e) {
-    if (!(e instanceof CleanupRefusedError)) throw e;
-    result = {
-      runId: args.runId as string,
-      removed: [],
-      left: [],
-      skipped: [],
-      refused: e.message,
-    };
-    process.exitCode = 1;
-  }
-  if (args.json) console.log(JSON.stringify({ schema: 1, ...result }));
-  describe(result);
+  process.exitCode = await runCleanupCommand(args, config.project, deps, {
+    out: (line) => console.log(line),
+    err: say,
+  });
 }
 
 function usage(): never {
@@ -800,7 +771,7 @@ function usage(): never {
     "       sandcastle-loop cleanup --run r<number> [--json] | cleanup --orphans [--json]",
   );
   console.error(
-    "  cleanup: removes what a run that is over left on this machine (containers on its network, the network, the proxy, its hostPostStop stack, ports, folder); --orphans: every numbered run of this repo with nothing alive. Logs stay",
+    "  cleanup: removes what a run that is over left on this machine (containers on its network, the network, the proxy, its hostPostStop stack, ports, folder); --orphans: every numbered run of this repo with nothing alive. Logs stay. Exit 0: nothing left; 3: something left; 75: refused, call again later; 1: error",
   );
   console.error(
     "  --run-id: the run this call is about, numbered by the Dispatcher; several runs of one repo go on at once, each with its own copy of the repo, tmux socket, network and ports. Without it: run r0, the one loop of a manual start",
@@ -905,6 +876,12 @@ async function main(): Promise<void> {
     handedLock?.();
     handedLock = undefined;
   }
+  // A start says so before it waits for the update lock, here or while its
+  // config is read: until the start marker is written under that lock, a
+  // cleanup would take a run being started again for a dead one with a
+  // folder (cleanup.mts). Gone with the launcher, however it ends.
+  if (command === "start" && existsSync(SANDCASTLE_DIR))
+    process.on("exit", writePendingStart(process.cwd(), RUN_ID));
   await run(loadConfigOrUpdate(command), args[1], reviewOnly, args.slice(1));
 }
 
