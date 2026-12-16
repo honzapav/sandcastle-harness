@@ -131,6 +131,7 @@ import { sequentialSetup } from "./setup.mts";
 import { collectBatchSummary, formatBatchSummary } from "./summary.mts";
 import { HEADER_ENV, PROFILE_ENV, telemetryEnv } from "./telemetry.mts";
 import { fileOutsideFindings } from "./triage.mts";
+import { acquireDirLock, LockTimeoutError } from "./update-lock.mts";
 import {
   addUsage,
   costOf,
@@ -1009,18 +1010,33 @@ export async function runSupervisor(
     // runs are in it (run-dir.mts) and no later start of theirs would prune them.
     // One pass is bounded (LOG_PRUNE_BUDGET_MS) and works in streams, so a
     // stop signal is heard while it runs; what is left waits for the next start.
-    const pruned = await (deps.pruneLogs ?? pruneLogs)(resolve(repoRoot, LOGS_DIR), {
-      now: new Date(now()),
-      maxAgeMonths: LOG_MAX_AGE_MONTHS,
-      running: [runLog.loop],
-      budgetMs: LOG_PRUNE_BUDGET_MS,
-      stop: () => ending !== undefined,
+    // Every start of every run prunes the same directories, and two passes
+    // over one file would write the same partial copy: one pass at a time,
+    // and a start that finds one going on leaves the work to it.
+    const releasePrune = acquireDirLock(resolve(repoRoot, LOGS_DIR, "prune-lock"), {
+      timeoutMs: 0,
     });
+    let pruned: Awaited<ReturnType<typeof pruneLogs>>;
+    try {
+      pruned = await (deps.pruneLogs ?? pruneLogs)(resolve(repoRoot, LOGS_DIR), {
+        now: new Date(now()),
+        maxAgeMonths: LOG_MAX_AGE_MONTHS,
+        running: [runLog.loop],
+        budgetMs: LOG_PRUNE_BUDGET_MS,
+        stop: () => ending !== undefined,
+      });
+    } finally {
+      releasePrune();
+    }
     log(
       `Logs: ${pruned.compressed.length} compressed, ${pruned.removed.length} removed (older than ${LOG_MAX_AGE_MONTHS} months, or left by an interrupted pass)${pruned.failed.length > 0 ? `, ${pruned.failed.length} failed: ${pruned.failed.slice(0, 3).join("; ")}` : ""}${pruned.unfinished ? "; the pass ran out of time, the next start goes on" : ""}.`,
     );
   } catch (e) {
-    log(`Logs: could not prune ${LOGS_DIR} (${(e as Error).message}); the loop goes on.`);
+    log(
+      e instanceof LockTimeoutError
+        ? "Logs: another run of this repo is pruning them; left to it."
+        : `Logs: could not prune ${LOGS_DIR} (${(e as Error).message}); the loop goes on.`,
+    );
   }
 
   // One record per agent session, its transcript copied out of Claude Code's

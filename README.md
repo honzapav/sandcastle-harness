@@ -823,11 +823,16 @@ and keeps everything else to itself:
 |---|---|---|
 | directory | `.sandcastle/` | `.sandcastle/runs/r27/` |
 | agent's clone (docker) | `.sandcastle/agent-repo/` | `.sandcastle/runs/r27/agent-repo/` |
-| logs | `.sandcastle/logs/` | `.sandcastle/runs/r27/logs/` |
+| logs | `.sandcastle/logs/` | `.sandcastle/logs/runs/r27/` |
 | generated prompts | `.sandcastle/` | `.sandcastle/runs/r27/prompts/` |
 | tmux socket and session | `sandcastle-<project>` | `sandcastle-<project>-r27` |
 | Docker network | `sandcastle-egress-<project>` | `sandcastle-egress-<project>-r27` |
 | proxy container | `sandcastle-egress-proxy-<project>` | `sandcastle-egress-proxy-<project>-r27` |
+
+The logs of a numbered run are outside its directory, so they stay when the
+directory is removed after the run. The log pruning at every start covers
+them: finished runs are compressed, and a numbered run's log directory is
+removed whole once nothing in it changed for 12 months.
 
 `stop`, `watch` and `status` take the same `--run-id`. A project must not be
 named `<another project>-r<number>`: the names would collide.
@@ -1335,9 +1340,13 @@ session.
   oldest run first, and ends when the loop is stopped; the next start goes
   on. A `.gz.partial` file a cut-short pass left is removed once it is 10
   minutes old. The start logs one line with the counts; a failure is logged
-  and the loop goes on.
+  and the loop goes on. The same pass goes through the logs of numbered runs
+  (`.sandcastle/logs/runs/<run id>/`, see Runs), and removes such a directory
+  whole (its `runs.jsonl`, `prompts/`, `loop.log` and `egress.log` included)
+  once no file in it changed for 12 months. Only one pass runs at a time in a
+  repo; a start that finds one going on skips its own.
 
-  Retention does not cover `runs.jsonl`, `prompts/`, `loop.log` and
+  In `.sandcastle/logs/` itself retention does not cover `runs.jsonl`, `prompts/`, `loop.log` and
   `egress.log` (they grow until someone trims them), nor any file without a
   loop id before the agent's name: logs from before loop ids
   (`<branch>-worker-<run>.log`) and a repo's own files stay as they are.

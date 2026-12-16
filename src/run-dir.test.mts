@@ -39,9 +39,9 @@ test("a numbered run lives under .sandcastle/runs/<run id> and carries its id in
     runId: "r7",
     dir: ".sandcastle/runs/r7",
     agentRepo: ".sandcastle/runs/r7/agent-repo",
-    logs: ".sandcastle/runs/r7/logs",
+    logs: ".sandcastle/logs/runs/r7",
     prompts: ".sandcastle/runs/r7/prompts",
-    claim: ".sandcastle/runs/r7/logs/host-post-stop.claim",
+    claim: ".sandcastle/runs/r7/host-post-stop.claim",
     claudeHome: ".sandcastle/runs/r7/claude-home",
     ghDir: `${ghConfigDir("shop", HOME)}-r7`,
     tmux: "sandcastle-shop-r7",
@@ -69,9 +69,23 @@ test("a numbered run shares no name and no working directory with r0", () => {
   const run = runPaths("shop", "r1", HOME);
   for (const key of ["tmux", "network", "proxy", "ghDir", "claim"] as const)
     assert.notEqual(manual[key], run[key], key);
-  for (const key of ["agentRepo", "logs", "claudeHome", "ghDir"] as const)
+  for (const key of ["agentRepo", "claudeHome", "ghDir"] as const)
     for (const mine of ["dir", "agentRepo", "logs", "prompts", "claudeHome", "ghDir"] as const)
       assert.equal(inside(run[mine], manual[key]), false, `${mine} of r1 inside ${key} of r0`);
+  // The run's logs are a directory of their own inside the shared logs
+  // directory; nothing else of the run is in there.
+  assert.equal(run.logs, `${manual.logs}/runs/r1`);
+  for (const mine of ["dir", "agentRepo", "prompts", "claim", "claudeHome", "ghDir"] as const)
+    assert.equal(inside(run[mine], manual.logs), false, `${mine} of r1 inside the logs of r0`);
+});
+
+test("a numbered run's logs are outside its directory, so they outlive its removal", () => {
+  const run = runPaths("shop", "r7", HOME);
+  assert.equal(inside(run.logs, run.dir), false);
+  assert.equal(inside(run.logs, LOGS_DIR), true);
+  // Everything else of the run on disk goes with its directory.
+  for (const key of ["agentRepo", "prompts", "claim", "claudeHome"] as const)
+    assert.equal(inside(run[key], run.dir), true, key);
 });
 
 test("an invalid run id never becomes a path", () => {

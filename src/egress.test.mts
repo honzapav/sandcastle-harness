@@ -471,7 +471,7 @@ test("a numbered run's proxy and network carry its id; its refusals go to its ow
     allow: ["github.com"],
     network: egressNetworkName("shop", "r7"),
     container: egressContainerName("shop", "r7"),
-    logPath: ".sandcastle/runs/r7/logs/egress.log",
+    logPath: ".sandcastle/logs/runs/r7/egress.log",
     docker,
     pause: () => {},
   });
@@ -480,7 +480,7 @@ test("a numbered run's proxy and network carry its id; its refusals go to its ow
   assert.deepEqual(calls[1], ["network", "create", "--internal", "sandcastle-egress-shop-r7"]);
   const run = calls.find((args) => args[0] === "run") as string[];
   assert.equal(run[run.indexOf("--name") + 1], "sandcastle-egress-proxy-shop-r7");
-  assert.ok(run.includes(`${join(root, ".sandcastle/runs/r7/logs")}:/egress/logs`));
+  assert.ok(run.includes(`${join(root, ".sandcastle/logs/runs/r7")}:/egress/logs`));
   assert.deepEqual(
     calls.find((args) => args[0] === "network" && args[1] === "connect"),
     [

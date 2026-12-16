@@ -28,6 +28,7 @@ import {
   type SupervisorDeps,
   surviveClosedOutput,
 } from "./supervisor.mts";
+import { acquireDirLock } from "./update-lock.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
@@ -3801,6 +3802,52 @@ test("the start prunes the logs of earlier runs and names its own run as running
   ]);
 });
 
+test("a numbered run's start prunes the shared logs directory, the other runs' logs included", async () => {
+  const root = makeRepoRoot();
+  const seen: string[] = [];
+  process.env.SANDCASTLE_RUN_ID = "r7";
+  try {
+    await assert.rejects(
+      runSupervisor(makeConfig(root, 1).config, root, {
+        ...baseDeps,
+        pruneLogs: async (dir) => {
+          seen.push(dir);
+          return { compressed: [], removed: [], failed: [], unfinished: false };
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_RUN_ID;
+  }
+  assert.deepEqual(seen, [join(root, ".sandcastle/logs")]);
+});
+
+test("a start leaves the log pruning to a run that is at it already", async () => {
+  const root = makeRepoRoot();
+  let calls = 0;
+  const logs = join(root, ".sandcastle/logs");
+  // Held by a live process (this one), as another run's pass would hold it.
+  const release = acquireDirLock(join(logs, "prune-lock"));
+  try {
+    await assert.rejects(
+      runSupervisor(makeConfig(root, 1).config, root, {
+        ...baseDeps,
+        pruneLogs: async () => {
+          calls++;
+          return { compressed: [], removed: [], failed: [], unfinished: false };
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    release();
+  }
+  assert.equal(calls, 0);
+});
+
 test("a log pruning that throws does not stop the loop", async () => {
   const root = makeRepoRoot();
   let ran = 0;
@@ -5808,18 +5855,21 @@ test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to
   assert.deepEqual(prepared, ["main .sandcastle/runs/r7/agent-repo"]);
   assert.equal(seen?.cwd, join(run, "agent-repo"));
   assert.equal(seen?.promptFile, join(run, "prompts", "prompt.generated.md"));
+  // The logs are outside the run's directory: they stay when it is removed.
+  const logs = join(root, ".sandcastle", "logs", "runs", "r7");
   const logging = seen?.logging as { path: string };
-  assert.ok(logging.path.startsWith(join(run, "logs") + sep), logging.path);
-  assert.equal(existsSync(join(run, "logs", "runs.jsonl")), true);
-  assert.equal(readFileSync(join(run, "logs", "host-post-stop.claim"), "utf8"), "done\n");
+  assert.ok(logging.path.startsWith(logs + sep), logging.path);
+  assert.equal(existsSync(join(logs, "runs.jsonl")), true);
+  assert.equal(readFileSync(join(run, "host-post-stop.claim"), "utf8"), "done\n");
   // Nothing of the run lands where run r0 keeps its own.
-  assert.equal(existsSync(join(root, ".sandcastle", "logs")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "logs", "runs.jsonl")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "logs", "host-post-stop.claim")), false);
   assert.equal(existsSync(join(root, ".sandcastle", "prompt.generated.md")), false);
   assert.equal(existsSync(join(root, ".sandcastle", "agent-repo")), false);
 
   assert.equal(egressOptions?.network, "sandcastle-egress-testproj-r7");
   assert.equal(egressOptions?.container, "sandcastle-egress-proxy-testproj-r7");
-  assert.equal(egressOptions?.logPath, ".sandcastle/runs/r7/logs/egress.log");
+  assert.equal(egressOptions?.logPath, ".sandcastle/logs/runs/r7/egress.log");
   assert.deepEqual(egressOptions?.hostPorts, [55022, 55024]);
 
   const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
@@ -5853,7 +5903,7 @@ test("two runs of one repo at once write to different places", async () => {
   assert.notEqual(cwds[0], cwds[1]);
   assert.notEqual(prompts[0], prompts[1]);
   for (const id of ["r7", "r8"])
-    assert.equal(existsSync(join(root, ".sandcastle", "runs", id, "logs", "runs.jsonl")), true);
+    assert.equal(existsSync(join(root, ".sandcastle", "logs", "runs", id, "runs.jsonl")), true);
 });
 
 test("a start without a run id is run r0: today's paths and names, no run variables", async () => {
