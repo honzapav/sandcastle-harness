@@ -96,27 +96,34 @@ interface RunLogs {
   sessions: boolean;
 }
 
+/** The loop id in an agent log's name; undefined for any other file. */
+function loopOfLog(name: string): string | undefined {
+  if (SHARED_LOGS.has(name)) return undefined;
+  if (!name.endsWith(".log") && !name.endsWith(".log.gz")) return undefined;
+  const loop = LOOP_ID.exec(name)?.[0];
+  return loop && startOf(loop) ? loop : undefined;
+}
+
+/** Loop ids that have a directory under sessions/. */
+function sessionLoops(dir: string): string[] {
+  if (!existsSync(join(dir, SESSIONS))) return [];
+  return readdirSync(join(dir, SESSIONS), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && startOf(entry.name))
+    .map((entry) => entry.name);
+}
+
 function runsIn(dir: string): Map<string, RunLogs> {
   const runs = new Map<string, RunLogs>();
   const of = (loop: string): RunLogs => {
-    let run = runs.get(loop);
-    if (!run) {
-      run = { logs: [], sessions: false };
-      runs.set(loop, run);
-    }
+    const run = runs.get(loop) ?? { logs: [], sessions: false };
+    runs.set(loop, run);
     return run;
   };
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isFile() || SHARED_LOGS.has(entry.name)) continue;
-    if (!entry.name.endsWith(".log") && !entry.name.endsWith(".log.gz")) continue;
-    const loop = LOOP_ID.exec(entry.name)?.[0];
-    if (loop && startOf(loop)) of(loop).logs.push(entry.name);
+    const loop = entry.isFile() ? loopOfLog(entry.name) : undefined;
+    if (loop) of(loop).logs.push(entry.name);
   }
-  if (existsSync(join(dir, SESSIONS))) {
-    for (const entry of readdirSync(join(dir, SESSIONS), { withFileTypes: true })) {
-      if (entry.isDirectory() && startOf(entry.name)) of(entry.name).sessions = true;
-    }
-  }
+  for (const loop of sessionLoops(dir)) of(loop).sessions = true;
   return runs;
 }
 
@@ -152,31 +159,26 @@ export function pruneLogs(dir: string, options: PruneOptions = {}): PruneResult 
       result.failed.push(`${path}: ${(e as Error).message}`);
     }
   };
+  const remove = (loop: string, run: RunLogs): void => {
+    const sessions = join(SESSIONS, loop);
+    for (const log of run.logs) attempt(log, result.removed, () => rmSync(join(dir, log)));
+    if (run.sessions)
+      attempt(sessions, result.removed, () =>
+        rmSync(join(dir, sessions), { recursive: true, force: true }),
+      );
+  };
+  const compressRun = (loop: string, run: RunLogs): void => {
+    const files = [...run.logs, ...(run.sessions ? filesUnder(dir, join(SESSIONS, loop)) : [])];
+    const newest = Math.max(...files.map((file) => statSync(join(dir, file)).mtimeMs));
+    if (!ended.has(loop) && newest > idleSince) return;
+    for (const file of files.filter((name) => !/\.gz(\.partial)?$/.test(name)))
+      attempt(file, result.compressed, () => compress(join(dir, file)));
+  };
 
   for (const [loop, run] of runsIn(dir)) {
     if (running.has(loop)) continue;
-    const sessions = join(SESSIONS, loop);
-    if ((startOf(loop) as Date) < cutoff) {
-      for (const log of run.logs) attempt(log, result.removed, () => rmSync(join(dir, log)));
-      if (run.sessions)
-        attempt(sessions, result.removed, () =>
-          rmSync(join(dir, sessions), { recursive: true, force: true }),
-        );
-      continue;
-    }
-    let files: string[];
-    try {
-      files = [...run.logs, ...(run.sessions ? filesUnder(dir, sessions) : [])];
-      const newest = Math.max(...files.map((file) => statSync(join(dir, file)).mtimeMs));
-      if (!ended.has(loop) && newest > idleSince) continue;
-    } catch (e) {
-      result.failed.push(`${loop}: ${(e as Error).message}`);
-      continue;
-    }
-    for (const file of files) {
-      if (file.endsWith(".gz") || file.endsWith(".gz.partial")) continue;
-      attempt(file, result.compressed, () => compress(join(dir, file)));
-    }
+    if ((startOf(loop) as Date) < cutoff) remove(loop, run);
+    else attempt(loop, [], () => compressRun(loop, run));
   }
   result.compressed.sort();
   result.removed.sort();
