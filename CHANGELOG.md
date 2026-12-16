@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.33.3
+
+- Fix: a usage limit wait no longer stops the loop at `maxHours`. After the reset the deadline starts again from that moment, so a loop that waited for its window goes on instead of stopping with the backlog unfinished. Failure backoffs still count against the deadline; `maxRuns` and the stop after seven limit waits in a row still cap a loop.
+
 ## 0.33.2
 
 - Fix: the close guard arms only once the close has run and GitHub reports the issue closed. A close that failed (`gh issue edit … && gh issue close …` with a missing label) no longer blocks the retry, which left the loop repeating an iteration on an issue that was done. When the guard cannot tell which issue or repo the close is about (`GH_REPO`, `GH_HOST`, `GITHUB_*`, `env`, a repeated or attached `-R`, no or several issue numbers) or the lookup fails, it arms as before.
