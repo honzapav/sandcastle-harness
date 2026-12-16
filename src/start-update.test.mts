@@ -4,9 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ActiveRun } from "./active-runs.mts";
+import { ConfigError } from "./config.mts";
 import type { HarnessInstallState } from "./install.mts";
+import { StartError } from "./launch.mts";
+import { MainTreeError } from "./main-tree.mts";
 import { RunIdError } from "./run-id.mts";
+import { RunPortsError } from "./run-ports.mts";
 import {
+  exitCodeFor,
+  InstallError,
   launcherAdoptsLock,
   RetryableStartError,
   UPDATE_PENDING,
@@ -14,6 +20,7 @@ import {
   updateForUnreadableConfig,
   updateSharedClone,
 } from "./start-update.mts";
+import { LockLostError, LockTimeoutError } from "./update-lock.mts";
 
 // The part of a start that runs holding the update lock, with every effect
 // replaced by a recorder: what it does, in which order, and what it refuses.
@@ -32,6 +39,12 @@ const running = (runId: string): ActiveRun => ({
   runId,
   state: "running",
   session: `sandcastle-shop-${runId}`,
+});
+const stopping = (runId: string): ActiveRun => ({
+  runId,
+  state: "stopping",
+  session: `sandcastle-shop-${runId}`,
+  pid: 4242,
 });
 const starting = (runId: string): ActiveRun => ({
   runId,
@@ -199,7 +212,51 @@ test("a numbered start is refused while another run uses a stack that is not per
     steps({ config: { ...hooks, perRunDatabase: true }, activeRuns: () => [running("r3")] }).steps,
   );
   updateSharedClone(steps({ activeRuns: () => [running("r3")] }).steps);
-  updateSharedClone(steps({ config: hooks, runId: "r0", activeRuns: () => [running("r3")] }).steps);
+});
+
+test("a start without a run id is refused the same way while a numbered run uses the shared stack", () => {
+  const hooks = { ...steps().steps.config, hostPreStart: ["docker compose up -d"] };
+  for (const other of [running("r3"), starting("r3"), stopping("r3")]) {
+    const refused = steps({ config: hooks, runId: "r0", activeRuns: () => [other] });
+    assert.throws(
+      () => updateSharedClone(refused.steps),
+      (e: unknown) => e instanceof RetryableStartError && /perRunDatabase/.test(e.message),
+    );
+    assert.ok(!refused.calls.includes("mark"));
+  }
+  // Its own session (a second `start` of a running loop) is not another run.
+  updateSharedClone(steps({ config: hooks, runId: "r0", activeRuns: () => [running("r0")] }).steps);
+  updateSharedClone(steps({ config: hooks, runId: "r0" }).steps);
+});
+
+test("a run whose last supervisor is still finishing is not started again yet", () => {
+  const { steps: s, calls } = steps({ activeRuns: () => [stopping("r7")] });
+  assert.throws(
+    () => updateSharedClone(s),
+    (e: unknown) =>
+      e instanceof RetryableStartError &&
+      /r7/.test(e.message) &&
+      /supervisor.*4242/.test(e.message),
+  );
+  assert.deepEqual(calls, ["held?"]);
+  // A stopping run of another id holds the install still, like any run going on.
+  const other = steps({ activeRuns: () => [stopping("r3")], installState: () => stale });
+  updateSharedClone(other.steps);
+  assert.ok(!other.calls.includes("npm ci"));
+});
+
+test("which errors mean start again later, which mean something is wrong, and which are not the launcher's to report", () => {
+  assert.equal(exitCodeFor(new RetryableStartError("x")), 75);
+  assert.equal(exitCodeFor(new LockTimeoutError("x")), 75);
+  assert.equal(exitCodeFor(new LockLostError("x")), 75);
+  // A range with no free ports frees up when a run ends.
+  assert.equal(exitCodeFor(new RunPortsError("x")), 75);
+  assert.equal(exitCodeFor(new StartError("x")), 1);
+  assert.equal(exitCodeFor(new ConfigError("x")), 1);
+  assert.equal(exitCodeFor(new MainTreeError("x")), 1);
+  assert.equal(exitCodeFor(new RunIdError("x")), 1);
+  assert.equal(exitCodeFor(new InstallError("x")), 1);
+  assert.equal(exitCodeFor(new TypeError("x")), undefined);
 });
 
 test("a numbered start is refused in a project named like a run", () => {
@@ -243,6 +300,27 @@ test("a config the installed harness cannot read installs nothing while a run is
       }),
     HandedOver,
   );
+});
+
+test("a tmux session of this clone holds the install still even when the config does not give the project name", () => {
+  const calls: string[] = [];
+  assert.throws(
+    () =>
+      updateForUnreadableConfig({
+        message: "not JSON",
+        installedVersion: "1.4.0",
+        reexec: false,
+        launcherReplaced: () => false,
+        // What activeRuns finds without a project: the session, by where it was started.
+        activeRuns: () => [{ runId: "r0", state: "running", session: "sandcastle-shop" }],
+        followLatestRelease: () => void calls.push("latest"),
+        handOver: (): never => {
+          throw new HandedOver();
+        },
+      }),
+    (e: unknown) => e instanceof RetryableStartError && /r0 \(running\)/.test(e.message),
+  );
+  assert.deepEqual(calls, []);
 });
 
 test("the lock is passed on only to a launcher that knows how to take it", () => {

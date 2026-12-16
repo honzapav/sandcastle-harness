@@ -36,14 +36,32 @@ fi
 # directory, created with a hard link (atomic, fails when the name exists),
 # and letting go is writing `<n>.released`. A holder is its pid and the time
 # that process started; one that is gone or older than an hour holds nothing.
+# The start time is written exactly as the launcher writes it
+# (processStartedAt): on Linux the boot id and the start in clock ticks from
+# /proc, where ps can be a second off between two calls; elsewhere what
+# `ps -o lstart=` prints.
 LOCK_DIR="$HERE/logs/update-lock"
 LOCK_WAIT_SECONDS="${SANDCASTLE_LOCK_WAIT_SECONDS:-900}"
 LOCK_STALE_MS=3600000
 LOCK_GENERATION=""
+LOCK_OS="$(uname -s)"
+LOCK_PROC="/proc"
 unset SANDCASTLE_UPDATE_LOCK
 
+# Prints when process $1 started; nothing when that cannot be read.
 lock_started() {
-  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'
+  local stat boot
+  if [[ "$LOCK_OS" == Linux ]]; then
+    stat="$(cat "$LOCK_PROC/$1/stat" 2>/dev/null)" || return 0
+    boot="$(cat "$LOCK_PROC/sys/kernel/random/boot_id" 2>/dev/null)" || return 0
+    # The command name is in parentheses and may hold spaces: the fields are
+    # counted from the last `)`. The start time is field 22, the 20th after it.
+    # shellcheck disable=SC2086
+    set -- ${stat##*)}
+    if [[ -n "$boot" && "${20:-}" =~ ^[0-9]+$ ]]; then echo "$boot:${20}"; fi
+    return 0
+  fi
+  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' || true
 }
 
 lock_highest() {
@@ -76,7 +94,7 @@ lock_holder() {
 }
 
 lock_acquire() {
-  local deadline n holder token temp announced=""
+  local deadline n holder token temp started failure announced=""
   mkdir -p "$LOCK_DIR"
   deadline="$(($(date +%s) + LOCK_WAIT_SECONDS))"
   token="$$-$(date +%s)-$RANDOM$RANDOM"
@@ -96,9 +114,13 @@ lock_acquire() {
       continue
     fi
     temp="$LOCK_DIR/tmp-$token"
-    printf '{"pid":%s,"at":%s,"token":"%s","started":"%s"}' \
-      "$$" "$(($(date +%s) * 1000))" "$token" "$(lock_started "$$")" >"$temp"
-    if ln "$temp" "$LOCK_DIR/$n.json" 2>/dev/null; then
+    # A start time that cannot be read is left out: an empty one would read
+    # as the start time of another process.
+    started="$(lock_started "$$")"
+    if [[ -n "$started" ]]; then started=",\"started\":\"$started\""; fi
+    printf '{"pid":%s,"at":%s,"token":"%s"%s}' \
+      "$$" "$(($(date +%s) * 1000))" "$token" "$started" >"$temp"
+    if failure="$(ln "$temp" "$LOCK_DIR/$n.json" 2>&1)"; then
       rm -f "$temp"
       # A generation made from a listing that was already out of date.
       if [[ "$(lock_highest)" -eq "$n" ]]; then
@@ -108,6 +130,15 @@ lock_acquire() {
       rm -f "$LOCK_DIR/$n.json"
     else
       rm -f "$temp"
+      # Another start got the generation first: look again at once. Anything
+      # else (no hard links here, no permission) will not pass by itself.
+      if [[ ! -e "$LOCK_DIR/$n.json" ]]; then
+        if (($(date +%s) >= deadline)); then
+          echo "The lock file $LOCK_DIR/$n.json could not be created in $LOCK_WAIT_SECONDS s: $failure" >&2
+          exit 1
+        fi
+        sleep 0.2
+      fi
     fi
   done
 }
