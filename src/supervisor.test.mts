@@ -5791,8 +5791,8 @@ for (const row of [
 const RUN_VARS = {
   SANDCASTLE_RUN_ID: "r7",
   SANDCASTLE_DB_NAME: "testproj-r7",
-  SANDCASTLE_DB_PORT: "55022",
-  SANDCASTLE_PORT_BASE: "55023",
+  SANDCASTLE_DB_PORT: "21022",
+  SANDCASTLE_PORT_BASE: "21023",
 };
 
 async function asRun<T>(vars: Record<string, string>, body: () => Promise<T>): Promise<T> {
@@ -5870,13 +5870,13 @@ test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to
   assert.equal(egressOptions?.network, "sandcastle-egress-testproj-r7");
   assert.equal(egressOptions?.container, "sandcastle-egress-proxy-testproj-r7");
   assert.equal(egressOptions?.logPath, ".sandcastle/logs/runs/r7/egress.log");
-  assert.deepEqual(egressOptions?.hostPorts, [55022, 55024]);
+  assert.deepEqual(egressOptions?.hostPorts, [21022, 21024]);
 
   const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
   for (const [name, value] of Object.entries(RUN_VARS))
     assert.equal(sandbox.env[name], value, name);
-  assert.equal(sandbox.env.DATABASE_URL, "postgres://app@egress-proxy:55022/testproj-r7");
-  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "r7 testproj-r7 55022 55023\n");
+  assert.equal(sandbox.env.DATABASE_URL, "postgres://app@egress-proxy:21022/testproj-r7");
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "r7 testproj-r7 21022 21023\n");
 });
 
 test("two runs of one repo at once write to different places", async () => {

@@ -444,7 +444,12 @@ export function hostCommandEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
  * the stack down. `start` and the supervisor forget a finished claim.
  */
 export const HOST_POST_STOP_CLAIM_FILE = "host-post-stop.claim";
-/** The claim of run r0; a numbered run has its own in its logs (run-dir.mts) and passes its path. */
+/**
+ * The claim of run r0. A numbered run has its own in its run directory
+ * (run-dir.mts) and passes its path; that directory is removed after the run,
+ * and a claim never brings it back: with the directory gone nobody gets the
+ * claim and nothing is marked.
+ */
 export const HOST_POST_STOP_CLAIM_PATH = `.sandcastle/logs/${HOST_POST_STOP_CLAIM_FILE}`;
 
 export function resetHostPostStopClaim(
@@ -460,7 +465,9 @@ export function claimHostPostStop(
   claimPath: string = HOST_POST_STOP_CLAIM_PATH,
 ): boolean {
   const file = join(repoRoot, claimPath);
-  mkdirSync(dirname(file), { recursive: true });
+  // The logs directory of r0 may not exist before the first loop; a numbered
+  // run's directory exists from its start until it is removed.
+  if (claimPath === HOST_POST_STOP_CLAIM_PATH) mkdirSync(dirname(file), { recursive: true });
   try {
     // O_EXCL: the create and the check are one step, so two parties cannot both win.
     const fd = openSync(file, "wx");
@@ -471,13 +478,19 @@ export function claimHostPostStop(
     }
     return true;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || code === "ENOENT") return false;
     throw e;
   }
 }
 
 function markHostPostStopDone(repoRoot: string, claimPath: string): void {
-  writeFileSync(join(repoRoot, claimPath), "done\n");
+  try {
+    writeFileSync(join(repoRoot, claimPath), "done\n");
+  } catch (e) {
+    // The run's directory was removed meanwhile: there is nothing to mark.
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
 }
 
 /**

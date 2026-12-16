@@ -435,17 +435,17 @@ test("egress.hostPorts takes the run's ports by name, in a repo that declares pe
 });
 
 test("resolveHostPorts turns the names into the run's ports", () => {
-  const env = { SANDCASTLE_DB_PORT: "55022", SANDCASTLE_PORT_BASE: "55023" };
+  const env = { SANDCASTLE_DB_PORT: "21022", SANDCASTLE_PORT_BASE: "21023" };
   assert.deepEqual(
     resolveHostPorts(
       ["$SANDCASTLE_DB_PORT", 8080, "$SANDCASTLE_PORT_BASE", "$SANDCASTLE_PORT_BASE+3"],
       env,
     ),
-    [55022, 8080, 55023, 55026],
+    [21022, 8080, 21023, 21026],
   );
   assert.deepEqual(resolveHostPorts([54322], {}), [54322]);
   assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT"], {}), /SANDCASTLE_DB_PORT/);
-  assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT", 55022], env), /twice/);
+  assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT", 21022], env), /twice/);
   assert.throws(
     () => resolveHostPorts(["$SANDCASTLE_DB_PORT"], { SANDCASTLE_DB_PORT: "3128" }),
     /3128/,

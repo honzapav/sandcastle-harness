@@ -8,7 +8,7 @@ import { ghConfigDir } from "./githubapp.mts";
 import { HOST_POST_STOP_CLAIM_FILE } from "./host.mts";
 import { SANDCASTLE_DIR } from "./install.mts";
 import { LOGS_DIR, RUN_LOGS } from "./logs.mts";
-import { DEFAULT_RUN_ID, parseRunId } from "./run-id.mts";
+import { DEFAULT_RUN_ID, parseRunId, RunIdError } from "./run-id.mts";
 
 // Where a run keeps its things and what it names them. Several runs of one
 // project go on at once in one clone of the repo (the shared clone: config,
@@ -34,6 +34,8 @@ export interface RunPaths {
   prompts: string;
   /** Claim of the run's one hostPostStop (host.mts). */
   claim: string;
+  /** Record of the ports reserved for the run (run-ports.mts); r0 has one only with perRunDatabase. */
+  ports: string;
   /** Host mode: the agent's private Claude Code config dir. */
   claudeHome: string;
   /** Absolute; the gh config of a GitHub App loop (githubapp.mts), under the home. */
@@ -56,6 +58,7 @@ export function runPaths(project: string, runId: string, home: string = homedir(
       logs: LOGS_DIR,
       prompts: SANDCASTLE_DIR,
       claim: `${LOGS_DIR}/${HOST_POST_STOP_CLAIM_FILE}`,
+      ports: `${LOGS_DIR}/run-ports.json`,
       claudeHome: CLAUDE_HOME_PATH,
       ghDir: ghConfigDir(project, home),
       tmux: `sandcastle-${project}`,
@@ -74,12 +77,25 @@ export function runPaths(project: string, runId: string, home: string = homedir(
     logs: `${LOGS_DIR}/${RUN_LOGS}/${id}`,
     prompts: `${dir}/prompts`,
     claim: `${dir}/${HOST_POST_STOP_CLAIM_FILE}`,
+    ports: `${dir}/ports.json`,
     claudeHome: `${dir}/claude-home`,
     ghDir: `${ghConfigDir(project, home)}-${id}`,
     tmux: `sandcastle-${project}-${id}`,
     network: egressNetworkName(project, id),
     proxy: egressContainerName(project, id),
   };
+}
+
+/**
+ * A numbered run's names are the project's with `-<run id>` appended. In a
+ * project whose own name ends in `-r<number>` they could not be told from the
+ * names of another project's runs, so such a project has run r0 only.
+ */
+export function assertRunNames(project: string, runId: string): void {
+  if (parseRunId(runId) === DEFAULT_RUN_ID || !/-r[0-9]+$/.test(project)) return;
+  throw new RunIdError(
+    `Project "${project}" cannot have numbered runs: its name ends in -r<number>, so the tmux session, Docker network and proxy of run ${runId} would be named like those of another project's run. Rename the project in .sandcastle/config.json, or start it without --run-id.`,
+  );
 }
 
 /** Ids of the numbered runs that have a directory in the repo, lowest first. */

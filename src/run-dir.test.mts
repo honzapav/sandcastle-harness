@@ -9,7 +9,8 @@ import { EGRESS_LOG_PATH } from "./egress.mts";
 import { ghConfigDir } from "./githubapp.mts";
 import { HOST_POST_STOP_CLAIM_PATH } from "./host.mts";
 import { LOGS_DIR } from "./logs.mts";
-import { listRunIds, RUNS_DIR, runPaths } from "./run-dir.mts";
+import { assertRunNames, listRunIds, RUNS_DIR, runPaths } from "./run-dir.mts";
+import { RunIdError } from "./run-id.mts";
 
 const HOME = "/home/loop";
 
@@ -24,6 +25,7 @@ test("r0 keeps the paths and names of a start without a run id", () => {
     logs: LOGS_DIR,
     prompts: ".sandcastle",
     claim: HOST_POST_STOP_CLAIM_PATH,
+    ports: ".sandcastle/logs/run-ports.json",
     claudeHome: CLAUDE_HOME_PATH,
     ghDir: ghConfigDir("shop", HOME),
     tmux: "sandcastle-shop",
@@ -42,6 +44,7 @@ test("a numbered run lives under .sandcastle/runs/<run id> and carries its id in
     logs: ".sandcastle/logs/runs/r7",
     prompts: ".sandcastle/runs/r7/prompts",
     claim: ".sandcastle/runs/r7/host-post-stop.claim",
+    ports: ".sandcastle/runs/r7/ports.json",
     claudeHome: ".sandcastle/runs/r7/claude-home",
     ghDir: `${ghConfigDir("shop", HOME)}-r7`,
     tmux: "sandcastle-shop-r7",
@@ -100,4 +103,18 @@ test("listRunIds names the run directories of a repo and nothing else", () => {
     mkdirSync(join(root, RUNS_DIR, name), { recursive: true });
   writeFileSync(join(root, RUNS_DIR, "r5"), "a file, not a run");
   assert.deepEqual(listRunIds(root), ["r3", "r12"]);
+});
+
+test("a numbered run is refused in a project whose name already ends like a run id", () => {
+  // sandcastle-shop-r2 + r7 would read as run r7 of shop-r2 and as nothing else,
+  // but shop-r2's names are also those of run r2 of a project shop.
+  assert.throws(
+    () => assertRunNames("shop-r2", "r7"),
+    (e: unknown) =>
+      e instanceof RunIdError && /shop-r2/.test(e.message) && /-r<number>/.test(e.message),
+  );
+  assertRunNames("shop-r2", "r0");
+  assertRunNames("shop", "r7");
+  assertRunNames("shop-rx", "r7");
+  assertRunNames("r2-shop", "r7");
 });

@@ -111,3 +111,33 @@ test("requireMain false skips the check", () => {
   mkdirSync(join(shared, "x"));
   assert.equal(checkMainTree({ requireMain: false, mainBranch: "main" }, shared, quiet), false);
 });
+
+test("each step that changes the clone asks first, and a refusal leaves the clone where it was", () => {
+  const { shared, other } = makeRepos();
+  commit(other, "new.txt", "upstream change");
+  git(["push", "--quiet", "origin", "HEAD:main"], other);
+  const before = git(["rev-parse", "HEAD"], shared);
+  let asked = 0;
+  assert.throws(
+    () =>
+      checkMainTree(config, shared, {
+        ...quiet,
+        beforeChange: () => {
+          asked += 1;
+          // Fetch may go ahead; the merge may not.
+          if (asked === 2) throw new Error("lock lost");
+        },
+      }),
+    /lock lost/,
+  );
+  assert.equal(asked, 2);
+  assert.equal(git(["rev-parse", "HEAD"], shared), before);
+});
+
+test("a fetch that does not finish in time is a start error, not a wait", () => {
+  const { shared } = makeRepos();
+  assert.throws(
+    () => checkMainTree(config, shared, { ...quiet, fetchTimeoutMs: 1 }),
+    (e: unknown) => e instanceof MainTreeError && /did not finish in/.test(e.message),
+  );
+});

@@ -1,10 +1,10 @@
-import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { RUN_ID_ENV } from "./run-id.mts";
-import { acquireDirLock, type DirLockOptions, processAlive } from "./update-lock.mts";
+import { liveStartMarker, tmuxSessionAlive } from "./run-state.mts";
+import { acquireDirLock, type DirLockOptions } from "./update-lock.mts";
 
 // Host ports of a run. A repo with a database starts it in hostPreStart on a
 // fixed port; two runs on one machine would start it twice on that port. A
@@ -19,6 +19,17 @@ import { acquireDirLock, type DirLockOptions, processAlive } from "./update-lock
 // (update-lock.mts): a start takes the lock, drops the reservations of runs
 // that are over, picks the first slot no live run holds and nothing listens
 // on, writes its reservation and lets go.
+//
+// A reservation is held by the run, not by the launcher that made it: it
+// holds while the run has a tmux session or is starting (run-state.mts). The
+// ports are also written into the run's directory at the reservation, before
+// hostPreStart: `stop` and the cleanup of a run whose registry entry is gone
+// read them there, and a restart of the run takes the same ports again while
+// its stack may still be listening on them.
+//
+// The default range is below the ports an OS hands to outgoing connections
+// on its own (macOS 49152-65535, Linux 32768-60999): a port from there can be
+// free at the reservation and taken a minute later.
 
 export interface PortRange {
   from: number;
@@ -26,7 +37,7 @@ export interface PortRange {
 }
 
 /** `runPorts` of a config that does not set it. */
-export const DEFAULT_RUN_PORTS: PortRange = { from: 55000, to: 55999 };
+export const DEFAULT_RUN_PORTS: PortRange = { from: 21000, to: 21999 };
 /** Ports after the database port: SANDCASTLE_PORT_BASE .. SANDCASTLE_PORT_BASE + 9. */
 export const RUN_PORT_BLOCK = 10;
 /** What one run holds: its database port and the block. */
@@ -54,9 +65,16 @@ export interface PortHolder {
   repoRoot: string;
   /** tmux socket and session of the run. */
   tmux: string;
-  /** The launcher that reserved; alive until the tmux session is. */
-  pid: number;
   at: string;
+}
+
+/** The record of a run's ports in its directory (`portsFile`). */
+export interface RunPortsRecord {
+  runId: string;
+  dbName: string;
+  dbPort: number;
+  portBase: number;
+  reservedAt: string;
 }
 
 export function runEnv(project: string, runId: string, ports: RunPorts): Record<string, string> {
@@ -124,28 +142,34 @@ export function expandRunEnv(value: string, env: Record<string, string>): string
   );
 }
 
+/** An address family this machine does not have cannot hold the port. */
+const NO_SUCH_ADDRESS = new Set(["EADDRNOTAVAIL", "EAFNOSUPPORT", "EINVAL"]);
+
 function bindable(port: number, host: string): Promise<boolean> {
   return new Promise((resolve) => {
     const server = net.createServer();
-    server.once("error", () => resolve(false));
-    server.listen(port, host, () => server.close(() => resolve(true)));
+    server.once("error", (e: NodeJS.ErrnoException) => resolve(NO_SUCH_ADDRESS.has(e.code ?? "")));
+    server.listen({ port, host, ipv6Only: host.includes(":") }, () =>
+      server.close(() => resolve(true)),
+    );
   });
 }
 
-/** True when nothing listens on the port: on loopback, where a host service binds, and on every address, where Docker publishes. */
+/**
+ * True when nothing listens on the port: on either loopback, where a host
+ * service binds, and on every address, where Docker publishes.
+ */
 export async function portIsFree(port: number): Promise<boolean> {
-  return (await bindable(port, "127.0.0.1")) && (await bindable(port, "0.0.0.0"));
+  for (const host of ["127.0.0.1", "::1", "0.0.0.0", "::"])
+    if (!(await bindable(port, host))) return false;
+  return true;
 }
 
-function tmuxAlive(socket: string): boolean {
-  return (
-    spawnSync("tmux", ["-L", socket, "has-session", "-t", socket], { stdio: "ignore" }).status === 0
-  );
-}
-
-/** A run holds its ports while its launcher or its tmux session is alive. */
+/** A run holds its ports while it has a tmux session or is starting. */
 function holderAlive(holder: PortHolder): boolean {
-  return processAlive(holder.pid) || tmuxAlive(holder.tmux);
+  return (
+    tmuxSessionAlive(holder.tmux) || liveStartMarker(holder.repoRoot, holder.runId) !== undefined
+  );
 }
 
 /** Per user: ports are the machine's, whichever repo asks. */
@@ -168,7 +192,6 @@ function readRegistry(stateDir: string): PortHolder[] {
         typeof h === "object" &&
         h !== null &&
         Number.isInteger((h as PortHolder).dbPort) &&
-        Number.isInteger((h as PortHolder).pid) &&
         typeof (h as PortHolder).runId === "string" &&
         typeof (h as PortHolder).repoRoot === "string" &&
         typeof (h as PortHolder).tmux === "string",
@@ -193,6 +216,32 @@ interface RunKey {
   stateDir?: string;
 }
 
+function readRecord(repoRoot: string, portsFile: string, runId: string): RunPorts | undefined {
+  try {
+    const record = JSON.parse(readFileSync(join(repoRoot, portsFile), "utf8")) as RunPortsRecord;
+    if (record?.runId !== runId || !Number.isInteger(record.dbPort)) return undefined;
+    return { dbPort: record.dbPort, portBase: record.dbPort + 1 };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeRecord(options: ReserveOptions, ports: RunPorts): void {
+  if (options.portsFile === undefined) return;
+  const path = join(options.repoRoot, options.portsFile);
+  const record: RunPortsRecord = {
+    runId: options.runId,
+    dbName: `${options.project}-${options.runId}`,
+    dbPort: ports.dbPort,
+    portBase: ports.portBase,
+    reservedAt: new Date().toISOString(),
+  };
+  mkdirSync(dirname(path), { recursive: true });
+  const aside = `${path}.${process.pid}.tmp`;
+  writeFileSync(aside, `${JSON.stringify(record, null, 2)}\n`);
+  renameSync(aside, path);
+}
+
 const sameRun = (holder: PortHolder, key: RunKey): boolean =>
   holder.repoRoot === key.repoRoot && holder.runId === key.runId;
 
@@ -202,8 +251,9 @@ export interface ReserveOptions extends RunKey {
   project: string;
   tmux: string;
   range: PortRange;
-  pid?: number;
-  /** Test seams; production binds the port and asks the OS and tmux. */
+  /** Where the run's ports are recorded, relative to repoRoot (run-dir.mts); none: not recorded. */
+  portsFile?: string;
+  /** Test seams; production binds the port and asks tmux and the start markers. */
   isFree?: (port: number) => Promise<boolean>;
   alive?: (holder: PortHolder) => boolean;
   lock?: DirLockOptions;
@@ -229,6 +279,35 @@ export async function reserveRunPorts(options: ReserveOptions): Promise<RunPorts
   try {
     // The run's own earlier reservation goes: a restart reserves again.
     const live = readRegistry(stateDir).filter((h) => !sameRun(h, options) && alive(h));
+    const reserve = (dbPort: number): RunPorts => {
+      const ports = { dbPort, portBase: dbPort + 1 };
+      writeRegistry(stateDir, [
+        ...live,
+        {
+          dbPort,
+          project: options.project,
+          runId: options.runId,
+          repoRoot: options.repoRoot,
+          tmux: options.tmux,
+          at: new Date().toISOString(),
+        },
+      ]);
+      return ports;
+    };
+    // The ports the run had: its stack may still be up on them (a restart
+    // after a crash, before hostPostStop), so they are not asked to be free,
+    // only not to be another live run's.
+    const recorded =
+      options.portsFile === undefined
+        ? undefined
+        : readRecord(options.repoRoot, options.portsFile, options.runId);
+    if (
+      recorded &&
+      recorded.dbPort >= from &&
+      recorded.dbPort + RUN_PORT_SLOT - 1 <= to &&
+      !live.some((h) => overlaps(h.dbPort, recorded.dbPort))
+    )
+      return reserve(recorded.dbPort);
     let start = from;
     while (start + RUN_PORT_SLOT - 1 <= to) {
       const holder = live.find((h) => overlaps(h.dbPort, start));
@@ -241,19 +320,9 @@ export async function reserveRunPorts(options: ReserveOptions): Promise<RunPorts
         start += RUN_PORT_SLOT;
         continue;
       }
-      writeRegistry(stateDir, [
-        ...live,
-        {
-          dbPort: start,
-          project: options.project,
-          runId: options.runId,
-          repoRoot: options.repoRoot,
-          tmux: options.tmux,
-          pid: options.pid ?? process.pid,
-          at: new Date().toISOString(),
-        },
-      ]);
-      return { dbPort: start, portBase: start + 1 };
+      const ports = reserve(start);
+      writeRecord(options, ports);
+      return ports;
     }
     writeRegistry(stateDir, live);
     throw new RunPortsError(
@@ -264,10 +333,17 @@ export async function reserveRunPorts(options: ReserveOptions): Promise<RunPorts
   }
 }
 
-/** The ports a run holds, or undefined when it holds none. */
-export function reservedRunPorts(key: RunKey): RunPorts | undefined {
+/**
+ * The ports a run holds, or undefined when none are known: from the registry,
+ * and when its entry is gone (dropped as over by another start) from the
+ * record in the run's directory, when `portsFile` names it.
+ */
+export function reservedRunPorts(key: RunKey & { portsFile?: string }): RunPorts | undefined {
   const holder = readRegistry(key.stateDir ?? runPortsStateDir()).find((h) => sameRun(h, key));
-  return holder ? { dbPort: holder.dbPort, portBase: holder.dbPort + 1 } : undefined;
+  if (holder) return { dbPort: holder.dbPort, portBase: holder.dbPort + 1 };
+  return key.portsFile === undefined
+    ? undefined
+    : readRecord(key.repoRoot, key.portsFile, key.runId);
 }
 
 /** Gives the run's ports back; nothing when it holds none. */
