@@ -1922,66 +1922,109 @@ export async function runSupervisor(
   }
 
   // Safety net for a batch that ended with nothing beyond the harness's own
-  // `open batch` commit (0 files against mainBranch): the draft this start
-  // opened is closed with the reason, the branch stays. A resumed PR (one
-  // this start did not open) is left alone. Returns the reason, undefined
-  // when the batch is not empty or gh could not tell. A theme the agent
-  // ended itself (`ok`) would be taken again by the next start with the same
-  // result, so its open issues get labels.blocked and the reason; a stopped
-  // or failed batch says nothing about the issues and leaves them ready.
+  // `open batch` commit (0 files against mainBranch). Returns the reason,
+  // undefined when the batch is not empty or gh could not tell.
+  // - The draft this start opened is closed with the reason, the branch
+  //   stays. A resumed PR (one this start did not open) is never closed.
+  // - A theme the agent ended itself (`ok`) would be taken again by the next
+  //   start with the same result, so its workable issues get labels.blocked
+  //   and the reason, whoever opened the PR and even without one. A stopped
+  //   or failed batch says nothing about the issues and leaves them ready.
   function closeEmptyDraft(ok: boolean): string | undefined {
-    if (!trackPr || !openedDraft || !batchPr) return undefined;
-    let files: string;
+    const ownDraft = openedDraft && batchPr !== undefined;
+    const blocking = ok && theme !== undefined;
+    if (!trackPr || !(ownDraft || blocking) || !batchIsEmpty()) return undefined;
+    const state = themeState();
+    const reason = `Empty batch: ${branch} has no change against ${config.mainBranch}. ${emptyBatchCause(state)}`;
+    if (ownDraft && batchPr) closeDraft(batchPr.number, reason, blocking);
+    if (blocking) blockEmptyTheme(reason, state);
+    return reason;
+  }
+
+  // True when the batch branch has no change against mainBranch: 0 files in
+  // GitHub's compare, or no such branch on origin (the draft path failed and
+  // the agent pushed nothing). False when gh could not tell.
+  function batchIsEmpty(): boolean {
     try {
-      files = ghBatch([
+      const files = ghBatch([
         "api",
         `repos/{owner}/{repo}/compare/${config.mainBranch}...${branch}`,
         "--jq",
         ".files | length",
       ]).trim();
+      return files === "0";
     } catch (e) {
+      try {
+        if (remoteBranchSha(ghBatch, branch) === "") return true;
+      } catch {
+        // The compare's own failure is the one to report.
+      }
       log(`Could not compare ${branch} with ${config.mainBranch}: ${reasonOf(e)}`);
-      return undefined;
+      return false;
     }
-    if (files !== "0") return undefined;
-    const reason = `Empty batch: ${branch} has no change against ${config.mainBranch}. ${emptyBatchCause()}`;
-    const blocking = ok && theme !== undefined;
+  }
+
+  function closeDraft(pr: number, reason: string, blocking: boolean): void {
     const issuesNote = blocking
-      ? `the theme's open issues get \`${config.labels.blocked}\`.`
+      ? `the theme's workable issues get \`${config.labels.blocked}\`.`
       : "the theme's open issues stay ready for a later start.";
     try {
       ghBatch([
         "pr",
         "close",
-        String(batchPr.number),
+        String(pr),
         "--comment",
         `Closed by the harness. ${reason} The branch stays, and ${issuesNote}`,
       ]);
-      log(`Closed the empty draft PR #${batchPr.number}, branch ${branch} kept. ${reason}`);
+      log(`Closed the empty draft PR #${pr}, branch ${branch} kept. ${reason}`);
     } catch (e) {
-      log(`Could not close the empty draft PR #${batchPr.number}: ${reasonOf(e)}`);
+      log(`Could not close the empty draft PR #${pr}: ${reasonOf(e)}`);
     }
-    if (blocking) blockEmptyTheme(reason);
-    return reason;
+  }
+
+  // The theme's issues that are still in the ready list (open, not blocked,
+  // not human-only), and which of them wait by the predecessor rule.
+  // Undefined without a theme or when the backlog cannot be read.
+  function themeState(): { open: number[]; waits: Wait[] } | undefined {
+    const current = theme;
+    const backlog = current ? backlogNow() : undefined;
+    if (!current || !backlog) return undefined;
+    const predecessors = predecessorMap(backlog);
+    const facts = factsOf(backlog);
+    const ready = new Set(backlog.ready.map((issue) => issue.number));
+    const open = current.issues.filter((issue) => ready.has(issue));
+    const waits = open
+      .map((issue) => waitOf(issue, branch, predecessors, facts))
+      .filter((wait): wait is Wait => wait !== undefined);
+    return { open, waits };
   }
 
   // Labelling is bookkeeping, like markBlocked: a gh failure is logged,
-  // never thrown. Only issues still workable are labelled: a closed one, or
-  // one that is blocked already, is not in the ready list.
-  function blockEmptyTheme(reason: string): void {
-    const current = theme;
-    const ready = backlogNow()?.ready;
-    if (!current || !ready) {
+  // never thrown. An issue gets the label when it was workable and still
+  // produced no change: it is in the ready list and waits for no
+  // predecessor. One that only waits is taken again once the predecessor is
+  // done, so it keeps its state.
+  function blockEmptyTheme(reason: string, state: ReturnType<typeof themeState>): void {
+    if (!state) {
       log(
         `Could not read the issues of ${branch}, so none got ${config.labels.blocked}; the next start takes the theme again.`,
       );
       return;
     }
-    const open = current.issues.filter((issue) => ready.some((i) => i.number === issue));
+    const waiting = new Set(state.waits.map((wait) => wait.issue));
+    const workable = state.open.filter((issue) => !waiting.has(issue));
+    if (workable.length === 0) {
+      log(
+        state.open.length > 0
+          ? `Empty theme ${branch}: every open issue waits for a predecessor, none labelled ${config.labels.blocked}.`
+          : `Empty theme ${branch}: no open issue left, none labelled ${config.labels.blocked}.`,
+      );
+      return;
+    }
     const comment =
       `The harness worked on this issue's theme (\`${branch}\`) and the theme ended with no code change, ` +
       `so it added \`${config.labels.blocked}\` and no run takes the issue. ${reason} Remove the label to have it taken again.`;
-    const blocked = blockIssues(ghBatch, open, config.labels.blocked, comment, (issue, why) =>
+    const blocked = blockIssues(ghBatch, workable, config.labels.blocked, comment, (issue, why) =>
       log(`Could not block issue #${issue} as ${config.labels.blocked}: ${why}`),
     );
     log(
@@ -1990,19 +2033,10 @@ export async function runSupervisor(
   }
 
   // What the theme's open issues wait for, by the predecessor rule.
-  function emptyBatchCause(): string {
-    const current = theme;
-    const backlog = current ? backlogNow() : undefined;
-    if (!current || !backlog) return "The agent left the theme without a commit.";
-    const predecessors = predecessorMap(backlog);
-    const facts = factsOf(backlog);
-    const open = new Set(backlog.ready.map((issue) => issue.number));
-    const waits = current.issues
-      .filter((issue) => open.has(issue))
-      .map((issue) => waitOf(issue, branch, predecessors, facts))
-      .filter((wait): wait is Wait => wait !== undefined);
-    return waits.length > 0
-      ? `${waits.map(describeWait).join("; ")}.`
+  function emptyBatchCause(state: ReturnType<typeof themeState>): string {
+    if (!state) return "The agent left the theme without a commit.";
+    return state.waits.length > 0
+      ? `${state.waits.map(describeWait).join("; ")}.`
       : "The agent left the theme without a commit; its comments on the issues say why.";
   }
 

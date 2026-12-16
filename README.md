@@ -385,12 +385,16 @@ The harness keeps the PR of every theme, with or without `webhook`:
   draft it opened in this start, with a comment that says why; the branch
   stays. The reason (what the theme's issues wait for, or that the agent
   left them without a commit) goes into the `batch-summary` message and its
-  `duvod` field. A resumed PR, one this start did not open, is left alone.
-- When that batch is a theme the agent ended itself (`batch-summary` with
-  `ok`), every issue of the theme that is still workable gets
+  `duvod` field. A resumed PR, one this start did not open, is never closed.
+- When an empty batch is a theme the agent ended itself (`batch-summary`
+  with `ok`), every issue of the theme that was workable gets
   `labels.blocked` and a comment with the same reason, so no later start
-  takes the theme again with the same result. Remove the label to have the
-  issue taken again. A batch that was stopped or failed (a signal,
+  takes the theme again with the same result: an issue still in the ready
+  list (open, not blocked, not `humanOnly`) that waits for no predecessor.
+  An issue that only waits for a predecessor keeps its state. This holds
+  for a resumed PR and for a theme whose draft could not be opened too;
+  a branch origin does not have counts as empty. Remove the label to have
+  the issue taken again. A batch that was stopped or failed (a signal,
   `maxRuns`, `maxHours`, a rejected token) leaves its issues ready.
 
 Every step is bookkeeping: a `gh` or `git` failure (60 s timeout each) is
