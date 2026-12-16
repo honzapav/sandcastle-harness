@@ -45,6 +45,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
    .sandcastle/logs/
    .sandcastle/worktrees/
    .sandcastle/agent-repo/
+   .sandcastle/runs/
    .sandcastle/node_modules/
    .sandcastle/prompt.generated.md
    .sandcastle/prompt.*.generated.md
@@ -205,6 +206,8 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `notifyEvents` | unset | List of event names the `notify` command gets instead of the default selection — see Notifications |
 | `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
 | `egress` | `{ "enabled": true, "allow": [], "hostPorts": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `hostPorts` opens single TCP ports of the Docker host as `egress-proxy:<port>` (a scratch database), `enabled: false` turns the fence off — see Network egress |
+| `perRunDatabase` | `false` | The repo's `hostPreStart`, `hostPostStop` and `sandboxEnv` use the run's variables, so every run brings up a database of its own and several runs may go on at once — see Runs |
+| `runPorts` | `{ "from": 55000, "to": 55999 }` | Host ports a run's database port and port block are taken from — see Runs |
 
 Unknown keys are refused at start (`unknown config key: ...`, with the known
 keys listed), so a typo cannot silently leave a default in force. This holds
@@ -792,6 +795,63 @@ once the harness is installed.
 `keychain.claudeTokens`); without one it starts on `keychain.claudeToken`.
 The launcher reads every other `claudeTokens` entry too, for the switch on a
 limit. A profile is a Keychain lookup only; one loop per project either way.
+
+### Runs
+
+A start is a run. `start` without `--run-id` is run `r0`: one loop per repo,
+with the paths and names listed in this README. The Dispatcher starts
+numbered runs, several at once in one repo:
+
+```bash
+./.sandcastle/bootstrap.sh start --run-id r27
+./.sandcastle/bootstrap.sh stop --run-id r27
+```
+
+A numbered run shares the clone it is started in (config, Dockerfile, the
+harness install; the fast-forward and the install run one start at a time)
+and keeps everything else to itself:
+
+| | run `r0` | run `r27` |
+|---|---|---|
+| directory | `.sandcastle/` | `.sandcastle/runs/r27/` |
+| agent's clone (docker) | `.sandcastle/agent-repo/` | `.sandcastle/runs/r27/agent-repo/` |
+| logs | `.sandcastle/logs/` | `.sandcastle/runs/r27/logs/` |
+| generated prompts | `.sandcastle/` | `.sandcastle/runs/r27/prompts/` |
+| tmux socket and session | `sandcastle-<project>` | `sandcastle-<project>-r27` |
+| Docker network | `sandcastle-egress-<project>` | `sandcastle-egress-<project>-r27` |
+| proxy container | `sandcastle-egress-proxy-<project>` | `sandcastle-egress-proxy-<project>-r27` |
+
+`stop`, `watch` and `status` take the same `--run-id`. A project must not be
+named `<another project>-r<number>`: the names would collide.
+
+A repo whose loop needs a database gives each run its own. The launcher
+reserves a database port and the ten ports after it from `runPorts`, never
+the same ones for two runs on the machine, and passes four variables to
+`hostPreStart`, `hostPostStop` and the sandbox:
+
+| Variable | Value |
+|---|---|
+| `SANDCASTLE_RUN_ID` | `r27` |
+| `SANDCASTLE_DB_NAME` | `<project>-r27` |
+| `SANDCASTLE_DB_PORT` | a free port from `runPorts` |
+| `SANDCASTLE_PORT_BASE` | the first of ten free ports after it (a local supabase stack) |
+
+```json
+"perRunDatabase": true,
+"hostPreStart": ["docker run -d --name \"$SANDCASTLE_DB_NAME\" -p \"$SANDCASTLE_DB_PORT\":5432 postgres:17"],
+"hostPostStop": ["docker rm -f \"$SANDCASTLE_DB_NAME\""],
+"sandboxEnv": { "DATABASE_URL": "postgresql://postgres@egress-proxy:$SANDCASTLE_DB_PORT/postgres" },
+"egress": { "hostPorts": ["$SANDCASTLE_DB_PORT"] }
+```
+
+`sandboxEnv` values get the four variables filled in (`$NAME` or `${NAME}`).
+`egress.hostPorts` takes `$SANDCASTLE_DB_PORT`, `$SANDCASTLE_PORT_BASE` and
+`$SANDCASTLE_PORT_BASE+1` to `+9` next to plain numbers. With
+`perRunDatabase` a start without `--run-id` gets the variables too
+(`SANDCASTLE_RUN_ID=r0`); without it such a start reserves nothing and
+passes none. In a repo without `perRunDatabase` every run shares the one
+stack of `hostPreStart`, and the `hostPostStop` of any of them takes it down:
+run one at a time there.
 
 ### Claude accounts and limits
 

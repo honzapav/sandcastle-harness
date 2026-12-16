@@ -17,7 +17,7 @@ import {
   switchPercentFor,
 } from "./accounts.mts";
 import { loopAgent } from "./agent.mts";
-import { AGENT_REPO_PATH, hostGitEnv, prepareAgentRepo, scrubAgentRepo } from "./agentrepo.mts";
+import { hostGitEnv, prepareAgentRepo, scrubAgentRepo } from "./agentrepo.mts";
 import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
@@ -60,19 +60,15 @@ import {
   nextStuckState,
   type StuckState,
 } from "./bounds.mts";
-import {
-  applyEnvOverrides,
-  batchBranch,
-  CLAUDE_HOME_PATH,
-  type HarnessConfig,
-  REVIEW_ONLY_ENV,
-} from "./config.mts";
+import { applyEnvOverrides, batchBranch, type HarnessConfig, REVIEW_ONLY_ENV } from "./config.mts";
 import {
   createEgressRuntime,
+  type EgressOptions,
   type EgressRuntime,
   effectiveAllowlist,
   egressProxyEnv,
   egressTunnelPorts,
+  resolveHostPorts,
 } from "./egress.mts";
 import { type GithubAuth, startGithubAuth } from "./githubapp.mts";
 import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.mts";
@@ -114,11 +110,14 @@ import {
   PLAN_DONE_SIGNAL,
   planProposalIn,
   REVIEW_DONE_SIGNAL,
-  writeFixPrompt,
-  writePlanPrompt,
-  writePrompt,
-  writeReviewPrompt,
+  writeFixPrompt as writeFixPromptFile,
+  writePlanPrompt as writePlanPromptFile,
+  writePrompt as writePromptFile,
+  writeReviewPrompt as writeReviewPromptFile,
 } from "./prompt.mts";
+import { runPaths } from "./run-dir.mts";
+import { DEFAULT_RUN_ID, parseRunId, RUN_ID_ENV } from "./run-id.mts";
+import { expandRunEnv, runEnvFrom } from "./run-ports.mts";
 import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
 import {
   redact,
@@ -272,10 +271,11 @@ export function agentLogPath(
   branch: string,
   loopStartedAt: Date,
   name: string,
+  logsDir: string = LOGS_DIR,
 ): string {
   return resolve(
     repoRoot,
-    ".sandcastle/logs",
+    logsDir,
     `${branch.replace(/[/\\:*?"<>|]/g, "-")}-${loopId(loopStartedAt)}-${name}.log`,
   );
 }
@@ -460,12 +460,14 @@ export interface SupervisorDeps {
   /** Runs `gh` on the host and returns its trimmed stdout; throws when gh fails. */
   ghOutput?: (args: string[]) => string;
   /** Docker mode: the agent's own clone, ready for a run; returns its path. */
-  prepareAgentRepo?: (repoRoot: string, mainBranch: string) => string;
-  scrubAgentRepo?: (repoRoot: string) => void;
+  prepareAgentRepo?: (repoRoot: string, mainBranch: string, agentRepoPath: string) => string;
+  scrubAgentRepo?: (repoRoot: string, agentRepoPath: string) => void;
   /** Registers the handler for a stop by signal (tmux kill-session, Ctrl-C); production uses process signals. */
   onStopSignal?: (handler: (signal: string) => Promise<void>) => void;
   /** Docker mode with egress on: the allowlist proxy; production starts it with docker. */
   egress?: EgressRuntime;
+  /** Builds the proxy from the run's options when `egress` is not given; production: createEgressRuntime. */
+  createEgress?: (options: EgressOptions) => EgressRuntime;
   /** The webhook's HTTP client; production uses the global fetch. */
   fetch?: typeof fetch;
   /** The heartbeat's timer; production uses an unref'd setInterval. */
@@ -549,8 +551,26 @@ export async function runSupervisor(
   const now = deps.now ?? Date.now;
   const loopStartedAt = new Date(now());
   const config = applyEnvOverrides(baseConfig);
+  // The run this supervisor is (run-dir.mts): the launcher passes its id and,
+  // when it reserved ports for it, the run's variables. Without an id it is
+  // run r0, with the paths and names of a loop before runs were numbered.
+  const paths = runPaths(config.project, parseRunId(process.env[RUN_ID_ENV]));
+  const runVars = runEnvFrom(process.env);
+  const promptsDir = paths.runId === DEFAULT_RUN_ID ? undefined : paths.prompts;
+  const writePrompt = (
+    ...[c, root, trusted, note, issues]: Parameters<typeof writePromptFile>
+  ): string => writePromptFile(c, root, trusted, note, issues, promptsDir);
+  const writeReviewPrompt = (
+    ...[c, root, trusted, prs]: Parameters<typeof writeReviewPromptFile>
+  ): string => writeReviewPromptFile(c, root, trusted, prs, promptsDir);
+  const writeFixPrompt = (
+    ...[c, root, trusted, prs, round]: Parameters<typeof writeFixPromptFile>
+  ): string => writeFixPromptFile(c, root, trusted, prs, round, promptsDir);
+  const writePlanPrompt = (
+    ...[c, root, trusted, issues]: Parameters<typeof writePlanPromptFile>
+  ): string => writePlanPromptFile(c, root, trusted, issues, promptsDir);
   // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
-  resetHostPostStopClaim(repoRoot);
+  resetHostPostStopClaim(repoRoot, paths.claim);
   // The loop end in progress: every way out waits for it instead of starting
   // a second one (a signal during the normal end's hostPostStop, say).
   let ending: Promise<void> | undefined;
@@ -576,9 +596,11 @@ export async function runSupervisor(
   // container: the agent's git is the host's, hooks included.
   const inContainer = config.sandbox !== "host";
   if (inContainer) Object.assign(process.env, hostGitEnv(process.env));
-  const prepare = deps.prepareAgentRepo ?? prepareAgentRepo;
+  const prepare = (root: string, mainBranch: string): string =>
+    (deps.prepareAgentRepo ?? prepareAgentRepo)(root, mainBranch, paths.agentRepo);
   let agentRepo = repoRoot;
-  const scrub = deps.scrubAgentRepo ?? scrubAgentRepo;
+  const scrub = (root: string): void =>
+    (deps.scrubAgentRepo ?? scrubAgentRepo)(root, paths.agentRepo);
   // The container can write the clone's git config, and git runs commands a
   // config names: the config is put back before each git call made here.
   const hostSide = (): string => {
@@ -602,6 +624,9 @@ export async function runSupervisor(
       now,
       every: deps.every,
       repository: config.githubApp ? originRepoOf(repoRoot) : undefined,
+      // A numbered run's gh config is its own: the end of one run removes
+      // the directory, and another run's agent would lose its token with it.
+      ...(paths.runId === DEFAULT_RUN_ID ? {} : { dir: paths.ghDir }),
     });
   } catch (e) {
     log(`GitHub: ${(e as Error).message}`);
@@ -882,7 +907,7 @@ export async function runSupervisor(
   }
 
   let promptFile = writePrompt(config, repoRoot, trusted.logins, undefined, theme?.issues);
-  const runLog = createRunLog(repoRoot, loopStartedAt, log);
+  const runLog = createRunLog(repoRoot, loopStartedAt, log, paths.logs);
   let promptHash = runLog.archivePrompt(promptFile);
   // The review phase reads the batch as its own session, without the
   // implementation phase's context, on the account the loop is on: the
@@ -905,8 +930,17 @@ export async function runSupervisor(
   // env. Host: process env of the agent, plus a private Claude config dir so
   // the agent inherits none of the machine's MCP servers, hooks or skills.
   // The Claude token is the current account's, set per sandbox (makeSandbox).
+  // The run's variables come first and are filled into the repo's own
+  // values (a DATABASE_URL built from the run's port); a start that
+  // reserved nothing has none and sandboxEnv goes in as written.
   const agentEnv = {
-    ...config.sandboxEnv,
+    ...runVars,
+    ...Object.fromEntries(
+      Object.entries(config.sandboxEnv).map(([name, value]) => [
+        name,
+        expandRunEnv(value, runVars),
+      ]),
+    ),
     ...sandboxSecrets,
     ...github.agentEnv,
   };
@@ -957,7 +991,7 @@ export async function runSupervisor(
   // The logs of earlier runs: compressed once the run is over, removed after
   // LOG_MAX_AGE_MONTHS. This run's own are named and stay as they are.
   try {
-    const pruned = (deps.pruneLogs ?? pruneLogs)(resolve(repoRoot, LOGS_DIR), {
+    const pruned = (deps.pruneLogs ?? pruneLogs)(resolve(repoRoot, paths.logs), {
       now: new Date(now()),
       maxAgeMonths: LOG_MAX_AGE_MONTHS,
       running: [runLog.loop],
@@ -966,7 +1000,7 @@ export async function runSupervisor(
       `Logs: ${pruned.compressed.length} compressed, ${pruned.removed.length} removed (older than ${LOG_MAX_AGE_MONTHS} months)${pruned.failed.length > 0 ? `, ${pruned.failed.length} failed: ${pruned.failed.slice(0, 3).join("; ")}` : ""}.`,
     );
   } catch (e) {
-    log(`Logs: could not prune ${LOGS_DIR} (${(e as Error).message}); the loop goes on.`);
+    log(`Logs: could not prune ${paths.logs} (${(e as Error).message}); the loop goes on.`);
   }
 
   // One record per agent session, its transcript copied out of Claude Code's
@@ -986,7 +1020,10 @@ export async function runSupervisor(
       sessionId: archived?.sessionId ?? iteration?.sessionId,
       transcript: archived?.transcript,
       claudeCodeVersion: archived?.claudeCodeVersion,
-      agentLog: relative(repoRoot, agentLogPath(repoRoot, branch, loopStartedAt, fields.name)),
+      agentLog: relative(
+        repoRoot,
+        agentLogPath(repoRoot, branch, loopStartedAt, fields.name, paths.logs),
+      ),
     });
   }
 
@@ -1015,7 +1052,7 @@ export async function runSupervisor(
     }
   }
 
-  const claudeHome = resolve(repoRoot, CLAUDE_HOME_PATH);
+  const claudeHome = resolve(repoRoot, paths.claudeHome);
   // The agent's Claude Code settings are the harness's, not the machine's:
   // the close guard has to be there in both modes (container: written at
   // sandbox start, host: in the private config dir).
@@ -1029,16 +1066,19 @@ export async function runSupervisor(
   const egress =
     inContainer && config.egress.enabled
       ? (deps.egress ??
-        createEgressRuntime({
+        (deps.createEgress ?? createEgressRuntime)({
           project: config.project,
           image: config.image,
           repoRoot,
           allow: effectiveAllowlist(config.egress, config.telemetry?.endpoint),
-          hostPorts: config.egress.hostPorts,
+          network: paths.network,
+          container: paths.proxy,
+          logPath: `${paths.logs}/egress.log`,
+          hostPorts: resolveHostPorts(config.egress.hostPorts, runVars),
           tunnelPorts: egressTunnelPorts(config.telemetry?.endpoint),
         }))
       : undefined;
-  if (egress && !deps.egress) process.on("exit", () => egress.stop());
+  if (egress && !deps.egress && !deps.createEgress) process.on("exit", () => egress.stop());
   const runAgent: typeof baseRunAgent = async (options) => {
     if (!egress) return baseRunAgent(options);
     egress.ensure();
@@ -1556,7 +1596,7 @@ export async function runSupervisor(
         branchStrategy: { type: "branch", branch },
         logging: {
           type: "file",
-          path: agentLogPath(repoRoot, branch, loopStartedAt, name),
+          path: agentLogPath(repoRoot, branch, loopStartedAt, name, paths.logs),
           onAgentStreamEvent: (event) => {
             streamed.onAgentStreamEvent(event);
             limitWatch(event);
@@ -1676,7 +1716,7 @@ export async function runSupervisor(
             branchStrategy: { type: "branch", branch },
             logging: {
               type: "file",
-              path: agentLogPath(repoRoot, branch, loopStartedAt, name),
+              path: agentLogPath(repoRoot, branch, loopStartedAt, name, paths.logs),
               onAgentStreamEvent: (event) => {
                 streamed.onAgentStreamEvent(event);
                 limitWatch(event);
@@ -1865,6 +1905,9 @@ export async function runSupervisor(
     try {
       await runHostPostStop(config.hostPostStop, {
         repoRoot,
+        claimPath: paths.claim,
+        // The run's variables are in this process's environment (the
+        // launcher exported them), so the commands take down this run's stack.
         env: hostCommandEnv(),
         timeoutSeconds: config.hostPostStopTimeoutSeconds,
         log,
@@ -2068,7 +2111,7 @@ export async function runSupervisor(
   // (docker; undefined before its first run) or this repo (host).
   const checkoutRepo = (): string | undefined => {
     if (!inContainer) return repoRoot;
-    const clone = resolve(repoRoot, AGENT_REPO_PATH);
+    const clone = resolve(repoRoot, paths.agentRepo);
     if (!existsSync(resolve(clone, ".git", "HEAD"))) return undefined;
     try {
       scrub(repoRoot);
@@ -2208,7 +2251,7 @@ export async function runSupervisor(
           branchStrategy: { type: "branch", branch: `${config.branchPrefix}/plan` },
           logging: {
             type: "file",
-            path: agentLogPath(repoRoot, branch, loopStartedAt, name),
+            path: agentLogPath(repoRoot, branch, loopStartedAt, name, paths.logs),
             onAgentStreamEvent: limitWatch,
           },
           hooks: { sandbox: { onSandboxReady: [...setupCommands] } },
@@ -2511,7 +2554,7 @@ export async function runSupervisor(
             signal: controller.signal,
             logging: {
               type: "file",
-              path: agentLogPath(repoRoot, branch, loopStartedAt, name),
+              path: agentLogPath(repoRoot, branch, loopStartedAt, name, paths.logs),
               onAgentStreamEvent: (event) => {
                 limitWatch(event);
                 if (guard.tripped || !watcher.see(event)) return;

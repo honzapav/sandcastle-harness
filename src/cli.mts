@@ -1,10 +1,10 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { accountExportLines } from "./accounts.mts";
-import { AGENT_REPO_PATH, hostGitEnv } from "./agentrepo.mts";
+import { hostGitEnv } from "./agentrepo.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
 import { checkLines } from "./check.mts";
 import {
@@ -12,7 +12,6 @@ import {
   ConfigError,
   claudeAccountOrder,
   type HarnessConfig,
-  LOOP_LOG_PATH,
   loadConfig,
   REVIEW_ONLY_ENV,
   requestedHarnessUpdates,
@@ -25,7 +24,6 @@ import {
   DOCKERFILE_PATH,
   dockerBuildArgs,
   dockerBuildEnv,
-  HOST_POST_STOP_CLAIM_PATH,
   hostCommandEnv,
   hostPostStopBudgetMs,
   hostPostStopState,
@@ -53,8 +51,19 @@ import {
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
+import { checkMainTree, MainTreeError } from "./main-tree.mts";
 import { createNotifier, type NotifyEvent } from "./notify.mts";
 import { notifyCommandFor } from "./notifygate.mts";
+import { listRunIds, type RunPaths, runPaths } from "./run-dir.mts";
+import { DEFAULT_RUN_ID, RunIdError, takeRunId } from "./run-id.mts";
+import {
+  RunPortsError,
+  reservedRunPorts,
+  reserveRunPorts,
+  runEnv,
+  runEnvShellLines,
+  withRunEnv,
+} from "./run-ports.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
 import {
   keepAwakePrefix,
@@ -65,6 +74,7 @@ import {
   secretValue,
 } from "./secretstore.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
+import { LockTimeoutError, withUpdateLock } from "./update-lock.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
 import { webhookExportLines } from "./webhook.mts";
 
@@ -81,8 +91,21 @@ const REEXEC_ENV = "SANDCASTLE_LOOP_REEXEC";
 
 class StartError extends Error {}
 
+// The run this launcher call is about: `--run-id r<number>` from the
+// Dispatcher, otherwise r0, whose paths and names are the ones the harness
+// always had (run-dir.mts).
+let RUN_ID = DEFAULT_RUN_ID;
+
+function paths(config: HarnessConfig): RunPaths {
+  return runPaths(config.project, RUN_ID);
+}
+
 function socket(config: HarnessConfig): string {
-  return `sandcastle-${config.project}`;
+  return paths(config).tmux;
+}
+
+function loopLog(config: HarnessConfig): string {
+  return `${paths(config).logs}/loop.log`;
 }
 
 // Which theme a start takes is the supervisor's choice (it reads the issues);
@@ -116,14 +139,15 @@ function sessionAlive(config: HarnessConfig): boolean {
   return tmux(config, ["has-session", "-t", socket(config)]).status === 0;
 }
 
-// Git on the loop machine runs without hooks and fsmonitor (agentrepo.mts);
-// the environment matters to git only.
-function sh(command: string, args: string[]): string {
-  return execFileSync(command, args, {
-    encoding: "utf8",
-    env: hostGitEnv(),
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+/** The tmux session of any run of this repo that is going on: r0 and every numbered run with a directory. */
+function runningSession(config: HarnessConfig): string | undefined {
+  return [DEFAULT_RUN_ID, ...listRunIds(process.cwd())]
+    .map((runId) => runPaths(config.project, runId).tmux)
+    .find(
+      (name) =>
+        spawnSync("tmux", ["-L", name, "has-session", "-t", name], { stdio: "ignore" }).status ===
+        0,
+    );
 }
 
 /** The value of a Keychain entry, or undefined when it is missing, empty or the keychain is locked. */
@@ -187,37 +211,6 @@ function checkKeychain(config: HarnessConfig, claudeService: string): void {
   }
 }
 
-// The agent branches off HEAD of this clone, so HEAD must be exactly
-// origin/<main>: on the main branch, clean, fast-forwarded. A clone that is
-// AHEAD (local commits) is refused, otherwise those commits would leak into
-// the agent's batch PR. Returns whether the fast-forward moved HEAD.
-function checkMainTree(config: HarnessConfig): boolean {
-  if (!config.requireMain) return false;
-  const main = config.mainBranch;
-  const head = sh("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
-  if (head !== main)
-    throw new StartError(`Main working tree must have '${main}' checked out (is on ${head}).`);
-  if (sh("git", ["status", "--porcelain", "--untracked-files=no"]) !== "") {
-    throw new StartError(
-      "Main working tree has uncommitted changes to tracked files; commit, stash or discard them first.",
-    );
-  }
-  const before = sh("git", ["rev-parse", "HEAD"]);
-  spawnSync("git", ["fetch", "origin", main, "--quiet"], { stdio: "inherit", env: hostGitEnv() });
-  const merge = spawnSync("git", ["merge", "--ff-only", `origin/${main}`, "--quiet"], {
-    stdio: "inherit",
-    env: hostGitEnv(),
-  });
-  if (merge.status !== 0) throw new StartError(`Could not fast-forward ${main} to origin/${main}.`);
-  if (sh("git", ["rev-parse", "HEAD"]) !== sh("git", ["rev-parse", `origin/${main}`])) {
-    const ahead = sh("git", ["rev-list", "--count", `origin/${main}..HEAD`]);
-    throw new StartError(
-      `HEAD is ahead of origin/${main} (${ahead} local commits). Push or drop them first.`,
-    );
-  }
-  return sh("git", ["rev-parse", "HEAD"]) !== before;
-}
-
 // Host mode: the agent's git push goes through the machine's git, so gh must
 // be the credential helper (it serves GH_TOKEN from the environment when set).
 function checkHostGit(): void {
@@ -244,10 +237,12 @@ function checkHostGit(): void {
 function syncHarnessInstall(config: HarnessConfig, pulled: boolean): void {
   // The running loop reads its prompt templates from the install at every
   // theme, review and fix round: a reinstall under it would pair them with
-  // the older code it holds in memory.
-  if (sessionAlive(config)) {
+  // the older code it holds in memory. Every run of the repo reads the same
+  // install, so any of them holds it still.
+  const running = runningSession(config);
+  if (running) {
     console.log(
-      `Loop ${socket(config)} is running: the harness stays at v${installedHarnessVersion()} until it ends.`,
+      `Loop ${running} is running: the harness stays at v${installedHarnessVersion()} until it ends.`,
     );
     return;
   }
@@ -322,8 +317,14 @@ function upgradeTo(source: string, version: string, installed: string): void {
   console.log(`Installing harness v${version} failed; staying on v${installed}.`);
 }
 
+// Set while this process holds the update lock (updateSharedClone).
+let releaseUpdateLock: (() => void) | undefined;
+
 function handOver(launcher: string, reason: string): never {
   console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
+  // The copy handed over to takes the lock itself; this process waits for it
+  // and would otherwise hold the lock against it.
+  releaseUpdateLock?.();
   const rerun = spawnSync(launcher, process.argv.slice(2), {
     stdio: "inherit",
     env: { ...process.env, [REEXEC_ENV]: "1" },
@@ -437,10 +438,13 @@ function buildImage(config: HarnessConfig, reason: string, noCache = false): voi
 // quiet; on success nothing is printed. The commands get the same throwaway
 // docker config as the image build (see dockerBuildEnv) and a timeout, so a
 // pull that waits on something nobody answers ends as a start error.
-async function runHostPreStart(config: HarnessConfig): Promise<void> {
+async function runHostPreStart(
+  config: HarnessConfig,
+  runVars: Record<string, string>,
+): Promise<void> {
   if (config.hostPreStart.length === 0) return;
   const failure = await runHostPreStartCommands(config.hostPreStart, {
-    env: hostCommandEnv(),
+    env: hostCommandEnv(withRunEnv(process.env, runVars)),
     timeoutSeconds: config.hostPreStartTimeoutSeconds,
   });
   if (failure) throw new StartError(failure);
@@ -475,9 +479,11 @@ function loopCommand(
   config: HarnessConfig,
   claudeService: string,
   accounts: { name: string; service: string }[],
+  runVars: Record<string, string>,
   profile?: string,
   reviewOnly = false,
 ): string {
+  const logPath = loopLog(config);
   const path = process.env.PATH ?? "";
   if (path.includes("'"))
     throw new StartError("PATH contains a single quote; cannot pass it to tmux safely.");
@@ -492,6 +498,8 @@ function loopCommand(
   return [
     `export PATH='${path}'`,
     `export ${PROFILE_ENV}='${profile ?? "default"}'`,
+    // The run the supervisor is, and the ports reserved for it (run-ports.mts).
+    ...runEnvShellLines(runVars),
     `export CLAUDE_CODE_OAUTH_TOKEN="$(${secretReadShell(claudeService)})"`,
     // Every account the loop may switch to on a limit; the start one first.
     ...accountExportLines(accounts),
@@ -502,21 +510,67 @@ function loopCommand(
     ...secretExportLines(config.keychain.notifySecrets, "notifySecrets"),
     ...(reviewOnly ? [`export ${REVIEW_ONLY_ENV}=1`] : []),
     `if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -z "$${githubVar}" ]; then`,
-    `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${LOOP_LOG_PATH} >&2`,
+    `  echo 'Keychain read failed inside the tmux session; unlock the login keychain and rerun sandcastle-loop start' | tee -a ${logPath} >&2`,
     `  exit 1`,
     `fi`,
-    ...secretGuardLines(config.keychain.sandboxSecrets, LOOP_LOG_PATH),
-    ...secretGuardLines(config.keychain.notifySecrets, LOOP_LOG_PATH, "notifySecrets"),
-    ...webhookExportLines(config, LOOP_LOG_PATH),
-    `${keepAwakePrefix()} '${BIN}' run 2>&1 | tee -a ${LOOP_LOG_PATH}`,
+    ...secretGuardLines(config.keychain.sandboxSecrets, logPath),
+    ...secretGuardLines(config.keychain.notifySecrets, logPath, "notifySecrets"),
+    ...webhookExportLines(config, logPath),
+    `${keepAwakePrefix()} '${BIN}' run 2>&1 | tee -a ${logPath}`,
   ].join("\n");
+}
+
+// Several runs of one repo start at once, and each start fast-forwards the
+// shared clone and may reinstall the harness in it: one at a time
+// (update-lock.mts). A hand-over to the fresh copy frees the lock first.
+function updateSharedClone(update: () => void): void {
+  try {
+    withUpdateLock(
+      process.cwd(),
+      (release) => {
+        releaseUpdateLock = release;
+        update();
+      },
+      {
+        onWait: (pid) =>
+          console.log(`Another start (process ${pid}) is updating this clone; waiting for it.`),
+      },
+    );
+  } finally {
+    releaseUpdateLock = undefined;
+  }
+}
+
+/**
+ * The variables of this run for the host commands and the sandbox, with
+ * ports reserved for it. A start without `--run-id` in a repo that has not
+ * declared perRunDatabase reserves nothing and passes none: its commands and
+ * sandbox get what they always got.
+ */
+async function reserveRunVars(config: HarnessConfig): Promise<Record<string, string>> {
+  if (RUN_ID === DEFAULT_RUN_ID && !config.perRunDatabase) return {};
+  const ports = await reserveRunPorts({
+    project: config.project,
+    runId: RUN_ID,
+    repoRoot: process.cwd(),
+    tmux: socket(config),
+    range: config.runPorts,
+  });
+  return runEnv(config.project, RUN_ID, ports);
+}
+
+/** The same variables for a run that is already going (`stop`): what its start reserved. */
+function reservedRunVars(config: HarnessConfig): Record<string, string> | undefined {
+  if (RUN_ID === DEFAULT_RUN_ID && !config.perRunDatabase) return {};
+  const ports = reservedRunPorts({ repoRoot: process.cwd(), runId: RUN_ID });
+  return ports ? runEnv(config.project, RUN_ID, ports) : undefined;
 }
 
 // The checks `start` and `check` share; returns the Keychain service of the
 // Claude token the profile selects.
 function preflight(config: HarnessConfig, profile?: string): string {
   for (const tool of requiredTools(config)) requireTool(tool);
-  syncHarnessInstall(config, checkMainTree(config));
+  updateSharedClone(() => syncHarnessInstall(config, checkMainTree(config)));
   const claudeService = resolveClaudeTokenService(config, profile);
   checkEnvFile();
   checkKeychain(config, claudeService);
@@ -532,9 +586,11 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
   // The last loop's hostPostStop may still be taking its stack down (the
   // supervisor outlives its killed session until the cleanup ends): a stack
   // started now would go down with it.
-  if (hostPostStopState() === "running") {
+  const run = paths(config);
+  if (hostPostStopState(process.cwd(), run.claim) === "running") {
     console.log("Waiting for the last loop's hostPostStop to finish...");
     const state = await waitForHostPostStop({
+      claimPath: run.claim,
       timeoutMs: hostPostStopBudgetMs(
         config.hostPostStop.length,
         config.hostPostStopTimeoutSeconds,
@@ -542,16 +598,17 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
     });
     if (state === "running") {
       throw new StartError(
-        `The last loop's hostPostStop is still running (${HOST_POST_STOP_CLAIM_PATH}); start again once it ends.`,
+        `The last loop's hostPostStop is still running (${run.claim}); start again once it ends.`,
       );
     }
   }
   // A new loop's claim is free before its stack comes up: a `stop` that
   // kills the session before the supervisor reaches its own reset (still
   // importing, no signal listener yet) must not find the last loop's claim.
-  resetHostPostStopClaim();
-  await runHostPreStart(config);
-  mkdirSync(".sandcastle/logs", { recursive: true });
+  resetHostPostStopClaim(process.cwd(), run.claim);
+  mkdirSync(run.logs, { recursive: true });
+  const runVars = await reserveRunVars(config);
+  await runHostPreStart(config, runVars);
 
   const session = socket(config);
   const created = tmux(
@@ -563,7 +620,14 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
       session,
       "-c",
       process.cwd(),
-      loopCommand(config, claudeService, claudeAccountOrder(config, profile), profile, reviewOnly),
+      loopCommand(
+        config,
+        claudeService,
+        claudeAccountOrder(config, profile),
+        runVars,
+        profile,
+        reviewOnly,
+      ),
     ],
     { inherit: true },
   );
@@ -571,7 +635,7 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
   spawnSync("sleep", ["2"]);
   if (!sessionAlive(config)) {
     throw new StartError(
-      `Loop exited right after start: the tokens could not be read inside tmux (see ${LOOP_LOG_PATH}).`,
+      `Loop exited right after start: the tokens could not be read inside tmux (see ${loopLog(config)}).`,
     );
   }
   const where =
@@ -579,10 +643,13 @@ async function start(config: HarnessConfig, profile?: string, reviewOnly = false
       ? `on the host (Claude config in ${CLAUDE_HOME_PATH})`
       : `in Docker image ${config.image}`;
   console.log(
-    `Loop running in tmux session ${session} (socket ${session}), branch ${describeBatchBranch(config).label}, agent ${where}, Claude token ${profile ?? "default"} (${claudeService}). Log: ${LOOP_LOG_PATH}`,
+    `Loop running in tmux session ${session} (socket ${session}), branch ${describeBatchBranch(config).label}, agent ${where}, Claude token ${profile ?? "default"} (${claudeService}). Log: ${loopLog(config)}`,
   );
-  console.log(`Watch: ./.sandcastle/node_modules/.bin/sandcastle-loop watch   (detach Ctrl-b d)`);
-  console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop`);
+  const which = RUN_ID === DEFAULT_RUN_ID ? "" : ` --run-id ${RUN_ID}`;
+  console.log(
+    `Watch: ./.sandcastle/node_modules/.bin/sandcastle-loop watch${which}   (detach Ctrl-b d)`,
+  );
+  console.log(`Stop:  ./.sandcastle/node_modules/.bin/sandcastle-loop stop${which}`);
 }
 
 // The supervisor gets a SIGHUP from the kill and runs hostPostStop itself
@@ -594,14 +661,25 @@ async function stop(config: HarnessConfig): Promise<void> {
     console.log(`No session ${socket(config)} running.`);
     return;
   }
+  // Read before the kill: once the session is gone the run's ports are free
+  // for the next start to take.
+  const runVars = reservedRunVars(config);
   const killed = tmux(config, ["kill-session", "-t", socket(config)]);
   if (killed.status !== 0) throw new StartError(`tmux kill-session failed for ${socket(config)}.`);
   console.log(
     `Session ${socket(config)} stopped. The worktree and batch branch stay; the next start resumes them.`,
   );
   if (config.hostPostStop.length === 0) return;
+  if (runVars === undefined) {
+    // Without the run's ports the commands would not know which stack is
+    // this run's. The supervisor has them and runs hostPostStop on the signal.
+    throw new StartError(
+      `The ports reserved for run ${RUN_ID} are not on record, so hostPostStop is not run from here; the loop runs it itself as it ends (see ${loopLog(config)}).`,
+    );
+  }
   await runHostPostStop(config.hostPostStop, {
-    env: hostCommandEnv(),
+    claimPath: paths(config).claim,
+    env: hostCommandEnv(withRunEnv(process.env, runVars)),
     timeoutSeconds: config.hostPostStopTimeoutSeconds,
     notify: (event, message) => notifyFromStop(config, event, message),
   });
@@ -617,12 +695,13 @@ function status(config: HarnessConfig): void {
   const batch = describeBatchBranch(config);
   console.log(`session ${socket(config)}: ${sessionAlive(config) ? "running" : "not running"}`);
   // Docker mode commits land in the agent's clone; host mode in this repo.
-  const repo = config.sandbox !== "host" && existsSync(AGENT_REPO_PATH) ? AGENT_REPO_PATH : ".";
+  const agentRepo = paths(config).agentRepo;
+  const repo = config.sandbox !== "host" && existsSync(agentRepo) ? agentRepo : ".";
   console.log(
     `branch ${batch.label}: ${spawnSync("git", ["rev-parse", "--verify", "--quiet", batch.branch], { cwd: repo, encoding: "utf8", env: hostGitEnv() }).stdout.trim() || "not created yet"}`,
   );
-  if (existsSync(LOOP_LOG_PATH)) {
-    const log = readFileSync(LOOP_LOG_PATH, "utf8");
+  if (existsSync(loopLog(config))) {
+    const log = readFileSync(loopLog(config), "utf8");
     const totals = parseLoopTotals(log);
     console.log(
       totals.iterations === 0
@@ -635,7 +714,12 @@ function status(config: HarnessConfig): void {
 }
 
 function usage(): never {
-  console.error("usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only]");
+  console.error(
+    "usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only] [--run-id r<number>]",
+  );
+  console.error(
+    "  --run-id: the run this call is about, numbered by the Dispatcher; several runs of one repo go on at once, each with its own copy of the repo, tmux socket, network and ports. Without it: run r0, the one loop of a manual start",
+  );
   console.error(
     "  --review-only: skip the implementation phase and review the current batch branch (needs a 'review' config block)",
   );
@@ -656,7 +740,7 @@ function loadConfigOrUpdate(command: string): HarnessConfig {
     return loadConfig();
   } catch (e) {
     if (e instanceof ConfigError && SELF_UPDATING_COMMANDS.includes(command))
-      followLatestRelease(requestedHarnessUpdates());
+      updateSharedClone(() => followLatestRelease(requestedHarnessUpdates()));
     throw e;
   }
 }
@@ -692,8 +776,10 @@ const COMMANDS: Record<string, Command> = {
 };
 
 async function main(): Promise<void> {
-  const args = process.argv.slice(2).filter((arg) => arg !== "--review-only");
-  const reviewOnly = process.argv.includes("--review-only");
+  const taken = takeRunId(process.argv.slice(2));
+  RUN_ID = taken.runId;
+  const args = taken.args.filter((arg) => arg !== "--review-only");
+  const reviewOnly = taken.args.includes("--review-only");
   const command = args[0];
   const run =
     command !== undefined && Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
@@ -702,7 +788,14 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
-  if (e instanceof StartError || e instanceof ConfigError) {
+  if (
+    e instanceof StartError ||
+    e instanceof ConfigError ||
+    e instanceof MainTreeError ||
+    e instanceof RunIdError ||
+    e instanceof RunPortsError ||
+    e instanceof LockTimeoutError
+  ) {
     console.error(e.message);
     process.exit(1);
   }

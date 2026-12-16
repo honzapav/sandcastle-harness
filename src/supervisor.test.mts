@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -133,6 +133,14 @@ process.env.GH_TOKEN ??= "test-gh-token";
 // its own loop, that branch is today's batch branch and every test here would
 // fail on it, so pin a branch no worktree holds.
 process.env.SANDCASTLE_BRANCH = "test/supervisor-batch";
+// The tests are run r0 unless one says otherwise (asRun), wherever they run.
+for (const name of [
+  "SANDCASTLE_RUN_ID",
+  "SANDCASTLE_DB_NAME",
+  "SANDCASTLE_DB_PORT",
+  "SANDCASTLE_PORT_BASE",
+])
+  delete process.env[name];
 
 test("notifies run-started, run-finished and complete before exiting 0", async () => {
   const root = makeRepoRoot();
@@ -5441,3 +5449,166 @@ for (const row of [
     assert.doesNotMatch(text, /backlog empty/);
   });
 }
+
+// Run isolation (run-dir.mts, ADR-0003): the launcher passes the run's id and
+// variables through the environment of the tmux session.
+const RUN_VARS = {
+  SANDCASTLE_RUN_ID: "r7",
+  SANDCASTLE_DB_NAME: "testproj-r7",
+  SANDCASTLE_DB_PORT: "55022",
+  SANDCASTLE_PORT_BASE: "55023",
+};
+
+async function asRun<T>(vars: Record<string, string>, body: () => Promise<T>): Promise<T> {
+  Object.assign(process.env, vars);
+  try {
+    return await body();
+  } finally {
+    for (const name of Object.keys(RUN_VARS)) delete process.env[name];
+  }
+}
+
+const runConfig = (root: string, extra: Record<string, unknown> = {}) =>
+  normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    sandboxEnv: {
+      DATABASE_URL: `postgres://app@egress-proxy:$SANDCASTLE_DB_PORT/$${"{"}SANDCASTLE_DB_NAME}`,
+    },
+    hostPostStop: [
+      `echo "$SANDCASTLE_RUN_ID $SANDCASTLE_DB_NAME $SANDCASTLE_DB_PORT $SANDCASTLE_PORT_BASE" >> ${join(root, "post-stop.txt")}`,
+    ],
+    ...extra,
+  });
+
+type EgressOptionsSeen = Parameters<NonNullable<SupervisorDeps["createEgress"]>>[0];
+
+test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to itself", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, {
+    perRunDatabase: true,
+    egress: { hostPorts: ["$SANDCASTLE_DB_PORT", "$SANDCASTLE_PORT_BASE+1"] },
+  });
+  const prepared: string[] = [];
+  let egressOptions: EgressOptionsSeen | undefined;
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...deps,
+        prepareAgentRepo: (repoRoot, mainBranch, agentRepoPath) => {
+          prepared.push(`${mainBranch} ${agentRepoPath}`);
+          return join(repoRoot, agentRepoPath);
+        },
+        createEgress: (options) => {
+          egressOptions = options;
+          return { ...fakeEgress, network: options.network as string };
+        },
+        runAgent: async (options) => {
+          seen = options;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  const run = join(root, ".sandcastle", "runs", "r7");
+  assert.deepEqual(prepared, ["main .sandcastle/runs/r7/agent-repo"]);
+  assert.equal(seen?.cwd, join(run, "agent-repo"));
+  assert.equal(seen?.promptFile, join(run, "prompts", "prompt.generated.md"));
+  const logging = seen?.logging as { path: string };
+  assert.ok(logging.path.startsWith(join(run, "logs") + sep), logging.path);
+  assert.equal(existsSync(join(run, "logs", "runs.jsonl")), true);
+  assert.equal(readFileSync(join(run, "logs", "host-post-stop.claim"), "utf8"), "done\n");
+  // Nothing of the run lands where run r0 keeps its own.
+  assert.equal(existsSync(join(root, ".sandcastle", "logs")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "prompt.generated.md")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "agent-repo")), false);
+
+  assert.equal(egressOptions?.network, "sandcastle-egress-testproj-r7");
+  assert.equal(egressOptions?.container, "sandcastle-egress-proxy-testproj-r7");
+  assert.equal(egressOptions?.logPath, ".sandcastle/runs/r7/logs/egress.log");
+  assert.deepEqual(egressOptions?.hostPorts, [55022, 55024]);
+
+  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  for (const [name, value] of Object.entries(RUN_VARS))
+    assert.equal(sandbox.env[name], value, name);
+  assert.equal(sandbox.env.DATABASE_URL, "postgres://app@egress-proxy:55022/testproj-r7");
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "r7 testproj-r7 55022 55023\n");
+});
+
+test("two runs of one repo at once write to different places", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root);
+  const cwds: string[] = [];
+  const prompts: string[] = [];
+  for (const id of ["r7", "r8"]) {
+    await asRun({ ...RUN_VARS, SANDCASTLE_RUN_ID: id, SANDCASTLE_DB_NAME: `testproj-${id}` }, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          prepareAgentRepo: (repoRoot, _main, agentRepoPath) => join(repoRoot, agentRepoPath),
+          runAgent: async (options) => {
+            cwds.push(options.cwd as string);
+            prompts.push(options.promptFile as string);
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    );
+  }
+  assert.notEqual(cwds[0], cwds[1]);
+  assert.notEqual(prompts[0], prompts[1]);
+  for (const id of ["r7", "r8"])
+    assert.equal(existsSync(join(root, ".sandcastle", "runs", id, "logs", "runs.jsonl")), true);
+});
+
+test("a start without a run id is run r0: today's paths and names, no run variables", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root);
+  const prepared: string[] = [];
+  let egressOptions: EgressOptionsSeen | undefined;
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...deps,
+      prepareAgentRepo: (repoRoot, _main, agentRepoPath) => {
+        prepared.push(agentRepoPath);
+        return repoRoot;
+      },
+      createEgress: (options) => {
+        egressOptions = options;
+        return { ...fakeEgress, network: options.network as string };
+      },
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(prepared, [".sandcastle/agent-repo"]);
+  assert.equal(seen?.promptFile, join(root, ".sandcastle", "prompt.generated.md"));
+  assert.equal(existsSync(join(root, RUNS_LOG_PATH)), true);
+  assert.equal(
+    readFileSync(join(root, ".sandcastle", "logs", "host-post-stop.claim"), "utf8"),
+    "done\n",
+  );
+  assert.equal(existsSync(join(root, ".sandcastle", "runs")), false);
+  assert.equal(egressOptions?.network, "sandcastle-egress-testproj");
+  assert.equal(egressOptions?.container, "sandcastle-egress-proxy-testproj");
+  assert.equal(egressOptions?.logPath, ".sandcastle/logs/egress.log");
+  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  for (const name of Object.keys(RUN_VARS)) assert.equal(name in sandbox.env, false, name);
+  // sandboxEnv goes in as written.
+  assert.equal(
+    sandbox.env.DATABASE_URL,
+    `postgres://app@egress-proxy:$SANDCASTLE_DB_PORT/$${"{"}SANDCASTLE_DB_NAME}`,
+  );
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "   \n");
+});

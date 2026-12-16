@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { trustedJqDef } from "./authors.mts";
 import { READY_ISSUE_LIMIT, readyIssueSearch, TRACKING_ISSUE_LIMIT } from "./batch.mts";
@@ -418,14 +418,24 @@ export function assemblePlanPrompt(
   return render(readFileSync(PLAN_PATH, "utf8"), values, [PLAN_DONE_SIGNAL]);
 }
 
+// The generated prompts of run r0 sit in `.sandcastle`; a numbered run
+// writes its own into its directory (run-dir.mts `prompts`), so two runs of
+// one repo never read each other's prompt.
+function generatedPath(repoRoot: string, defaultPath: string, promptsDir?: string): string {
+  return promptsDir === undefined
+    ? resolve(repoRoot, defaultPath)
+    : resolve(repoRoot, promptsDir, basename(defaultPath));
+}
+
 /** Writes the plan prompt next to the others; returns its absolute path. */
 export function writePlanPrompt(
   config: HarnessConfig,
   repoRoot: string,
   trusted: string[],
   issues: number[],
+  promptsDir?: string,
 ): string {
-  const path = resolve(repoRoot, GENERATED_PLAN_PROMPT_PATH);
+  const path = generatedPath(repoRoot, GENERATED_PLAN_PROMPT_PATH, promptsDir);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, assemblePlanPrompt(config, trusted, issues));
   return path;
@@ -438,8 +448,9 @@ export function writePrompt(
   trusted: string[],
   note?: BatchPrNote,
   themeIssues?: number[],
+  promptsDir?: string,
 ): string {
-  const path = resolve(repoRoot, GENERATED_PROMPT_PATH);
+  const path = generatedPath(repoRoot, GENERATED_PROMPT_PATH, promptsDir);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, assemblePrompt(config, repoRoot, trusted, note, themeIssues));
   return path;
@@ -451,8 +462,9 @@ export function writeReviewPrompt(
   repoRoot: string,
   trusted: string[],
   prs: number[] = [],
+  promptsDir?: string,
 ): string {
-  const path = resolve(repoRoot, GENERATED_REVIEW_PROMPT_PATH);
+  const path = generatedPath(repoRoot, GENERATED_REVIEW_PROMPT_PATH, promptsDir);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, assembleReviewPrompt(config, repoRoot, trusted, prs));
   return path;
@@ -465,8 +477,9 @@ export function writeFixPrompt(
   trusted: string[],
   prs: number[],
   round: number,
+  promptsDir?: string,
 ): string {
-  const path = resolve(repoRoot, GENERATED_FIX_PROMPT_PATH);
+  const path = generatedPath(repoRoot, GENERATED_FIX_PROMPT_PATH, promptsDir);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, assembleFixPrompt(config, repoRoot, trusted, prs, round));
   return path;

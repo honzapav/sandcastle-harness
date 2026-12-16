@@ -1,0 +1,101 @@
+import { readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { AGENT_REPO_PATH } from "./agentrepo.mts";
+import { CLAUDE_HOME_PATH } from "./config.mts";
+import { egressContainerName, egressNetworkName } from "./egress.mts";
+import { ghConfigDir } from "./githubapp.mts";
+import { HOST_POST_STOP_CLAIM_FILE } from "./host.mts";
+import { SANDCASTLE_DIR } from "./install.mts";
+import { LOGS_DIR } from "./logs.mts";
+import { DEFAULT_RUN_ID, parseRunId } from "./run-id.mts";
+
+// Where a run keeps its things and what it names them. Several runs of one
+// project go on at once in one clone of the repo (the shared clone: config,
+// Dockerfile and the harness install are read from it), so everything a run
+// writes or starts is its own: the agent's clone, logs, generated prompts,
+// the hostPostStop claim, the gh config, the tmux socket, the Docker network
+// and the proxy on it. Run r0 is a start without `--run-id` and keeps the
+// paths and names the harness had before runs were numbered (ADR-0003).
+
+/** Directory of the numbered runs, relative to the shared clone. */
+export const RUNS_DIR = `${SANDCASTLE_DIR}/runs`;
+
+export interface RunPaths {
+  runId: string;
+  /** The run's directory, relative to the shared clone; r0: `.sandcastle` itself. */
+  dir: string;
+  /** Docker mode: the agent's clone of the repo (agentrepo.mts). */
+  agentRepo: string;
+  /** loop.log, egress.log, runs.jsonl, agent logs, archived sessions and prompts. */
+  logs: string;
+  /** Directory of the generated prompt files. */
+  prompts: string;
+  /** Claim of the run's one hostPostStop (host.mts). */
+  claim: string;
+  /** Host mode: the agent's private Claude Code config dir. */
+  claudeHome: string;
+  /** Absolute; the gh config of a GitHub App loop (githubapp.mts), under the home. */
+  ghDir: string;
+  /** tmux socket and session. */
+  tmux: string;
+  /** Internal Docker network of the agent container. */
+  network: string;
+  /** Container of the egress proxy. */
+  proxy: string;
+}
+
+export function runPaths(project: string, runId: string, home: string = homedir()): RunPaths {
+  const id = parseRunId(runId);
+  if (id === DEFAULT_RUN_ID) {
+    return {
+      runId: id,
+      dir: SANDCASTLE_DIR,
+      agentRepo: AGENT_REPO_PATH,
+      logs: LOGS_DIR,
+      prompts: SANDCASTLE_DIR,
+      claim: `${LOGS_DIR}/${HOST_POST_STOP_CLAIM_FILE}`,
+      claudeHome: CLAUDE_HOME_PATH,
+      ghDir: ghConfigDir(project, home),
+      tmux: `sandcastle-${project}`,
+      network: egressNetworkName(project),
+      proxy: egressContainerName(project),
+    };
+  }
+  const dir = `${RUNS_DIR}/${id}`;
+  return {
+    runId: id,
+    dir,
+    agentRepo: `${dir}/agent-repo`,
+    logs: `${dir}/logs`,
+    prompts: `${dir}/prompts`,
+    claim: `${dir}/logs/${HOST_POST_STOP_CLAIM_FILE}`,
+    claudeHome: `${dir}/claude-home`,
+    ghDir: `${ghConfigDir(project, home)}-${id}`,
+    tmux: `sandcastle-${project}-${id}`,
+    network: egressNetworkName(project, id),
+    proxy: egressContainerName(project, id),
+  };
+}
+
+/** Ids of the numbered runs that have a directory in the repo, lowest first. */
+export function listRunIds(repoRoot: string): string[] {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = readdirSync(join(repoRoot, RUNS_DIR), { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.isDirectory() && isNumberedRun(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+}
+
+function isNumberedRun(name: string): boolean {
+  try {
+    return parseRunId(name) === name && name !== DEFAULT_RUN_ID;
+  } catch {
+    return false;
+  }
+}
