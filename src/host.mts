@@ -439,7 +439,9 @@ export function hostCommandEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
  * end of a loop at the same time: the supervisor (its own end, or the signal
  * `stop` sends) and the `stop` command after it killed the session. The
  * first to create the file runs the commands; the file holds `running <pid>`
- * while they run and `done` after. Whoever finds it running waits for it, so
+ * while they run, then `done`, or `failed` when a command did not succeed
+ * (the stack may still be up: a cleanup runs the commands again, the other
+ * party of the same loop end does not). Whoever finds it running waits for it, so
  * neither `stop` nor the next `start` returns while a cleanup is still taking
  * the stack down. `start` and the supervisor forget a finished claim.
  */
@@ -484,9 +486,9 @@ export function claimHostPostStop(
   }
 }
 
-function markHostPostStopDone(repoRoot: string, claimPath: string): void {
+function markHostPostStopEnd(repoRoot: string, claimPath: string, ok: boolean): void {
   try {
-    writeFileSync(join(repoRoot, claimPath), "done\n");
+    writeFileSync(join(repoRoot, claimPath), ok ? "done\n" : "failed\n");
   } catch (e) {
     // The run's directory was removed meanwhile: there is nothing to mark.
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
@@ -494,11 +496,12 @@ function markHostPostStopDone(repoRoot: string, claimPath: string): void {
 }
 
 /**
- * Where the claim stands: `none` (no claim), `done`, `running` (its owner is
- * alive) or `abandoned` (its owner died before it finished, or the claim was
- * caught between its create and its write).
+ * Where the claim stands: `none` (no claim), `done`, `failed` (the commands
+ * ran and one did not succeed), `running` (its owner is alive) or `abandoned`
+ * (its owner died before it finished, or the claim was caught between its
+ * create and its write).
  */
-export type HostPostStopState = "none" | "running" | "done" | "abandoned";
+export type HostPostStopState = "none" | "running" | "done" | "failed" | "abandoned";
 
 function processAlive(pid: number): boolean {
   try {
@@ -522,6 +525,7 @@ export function hostPostStopState(
     throw e;
   }
   if (content === "done") return "done";
+  if (content === "failed") return "failed";
   const pid = Number(/^running (\d+)$/.exec(content)?.[1]);
   // An empty file is a claim between its create and its write: running.
   if (content === "") return "running";
@@ -565,6 +569,12 @@ export interface HostPostStopOptions extends HostCommandOptions {
   notify?: (event: "host-post-stop-failed", message: string) => Promise<void>;
   /** How often a caller that finds the run under way checks whether it ended. */
   pollMs?: number;
+  /**
+   * Run the commands again when the loop's own run of them failed. A cleanup
+   * sets it: the stack is still up. The parties of one loop end do not, or
+   * `stop` would repeat what the supervisor just tried.
+   */
+  retryFailed?: boolean;
 }
 
 export interface HostPostStopResult {
@@ -580,7 +590,7 @@ export interface HostPostStopResult {
  */
 export async function runHostPostStop(
   commands: string[],
-  { repoRoot, claimPath, notify, pollMs, ...options }: HostPostStopOptions,
+  { repoRoot, claimPath, notify, pollMs, retryFailed, ...options }: HostPostStopOptions,
 ): Promise<HostPostStopResult> {
   const log = options.log ?? console.log;
   if (commands.length === 0) return { ran: false, failure: null };
@@ -601,17 +611,23 @@ export async function runHostPostStop(
       await notify?.("host-post-stop-failed", failure);
       return { ran: false, failure };
     }
-    if (state !== "abandoned") return { ran: false, failure: null };
-    // Its owner died mid-cleanup: finish the job in its place.
-    log("hostPostStop: the previous run was cut off, running it again.");
+    if (state !== "abandoned" && !(state === "failed" && retryFailed))
+      return { ran: false, failure: null };
+    // Its owner died mid-cleanup, or its commands failed: finish the job in its place.
+    log(
+      state === "failed"
+        ? "hostPostStop: the previous run failed, running it again."
+        : "hostPostStop: the previous run was cut off, running it again.",
+    );
     resetHostPostStopClaim(root, claim);
     if (!claimHostPostStop(root, claim)) return { ran: false, failure: null };
   }
-  let failure: string | null;
+  // Anything but a clean end leaves the claim failed, a thrown error included.
+  let failure: string | null = "hostPostStop did not finish";
   try {
     failure = await runHostCommands("hostPostStop", commands, { ...options, log });
   } finally {
-    markHostPostStopDone(root, claim);
+    markHostPostStopEnd(root, claim, failure === null);
   }
   if (failure) {
     log(failure);
