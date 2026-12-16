@@ -188,7 +188,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `hostPreStartTimeoutSeconds` | `600` | Each `hostPreStart` command is killed after this long together with everything it started, and `start` stops with the last 30 lines of its output |
 | `hostPostStop` | `[]` | Host commands run once when the loop ends, whatever ended it (`complete`, any `stopped`, `stop`, Ctrl-C), so a stack `hostPreStart` brought up does not stay up for weeks: `["supabase stop"]`, `["docker compose -f .sandcastle/scratch-db.yml down"]`. Same environment and output capture as `hostPreStart`. A failure never changes the outcome of the batch: the last 30 lines go to `loop.log` (or the `stop` terminal) and `notify` gets `host-post-stop-failed` (unless `notifyEvents` leaves it out) |
 | `hostPostStopTimeoutSeconds` | `600` | Each `hostPostStop` command is killed after this long together with everything it started |
-| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue and to the open issues of a theme the agent ended with no code change), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing), `priority` (default `priority`, added by a human: the issue goes first in the batch plan), `needsTriage` (default `needs-triage`, on the issues the harness files for review findings outside a PR's diff; created when missing) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue and to the workable issues of a theme the agent ended with no code change; created when missing at that point), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing), `priority` (default `priority`, added by a human: the issue goes first in the batch plan), `needsTriage` (default `needs-triage`, on the issues the harness files for review findings outside a PR's diff; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `trustedAuthors` | people with write access (private repo), else repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset, resolved with `gh` at start: in a private repo the people with write access to it (write, maintain or admin, from a collaborator invite, a team, the organisation's base permission or organisation ownership; read-only and triage users are not trusted, as they could steer an agent that pushes), in a public or internal repo the repo owner (an organisation owner writes no comments, so a public org repo sets this). Set, the list replaces that default. Apps and bots are trusted only when listed. Other authors' text is left out and counted — see Prompt |
@@ -380,22 +380,30 @@ The harness keeps the PR of every theme, with or without `webhook`:
   marks the batch PR ready for review, if the body closes at least one
   issue: the draft it opened in this start, or a reused PR that carries
   `labels.agent`. A stop, a failure or a signal leaves the draft a draft.
-- A batch that ends with no change against `mainBranch` (0 files in
-  GitHub's compare, so nothing beyond the `open batch` commit) closes the
-  draft it opened in this start, with a comment that says why; the branch
-  stays. The reason (what the theme's issues wait for, or that the agent
-  left them without a commit) goes into the `batch-summary` message and its
-  `duvod` field. A resumed PR, one this start did not open, is never closed.
-- When an empty batch is a theme the agent ended itself (`batch-summary`
-  with `ok`), every issue of the theme that was workable gets
-  `labels.blocked` and a comment with the same reason, so no later start
-  takes the theme again with the same result: an issue still in the ready
-  list (open, not blocked, not `humanOnly`) that waits for no predecessor.
-  An issue that only waits for a predecessor keeps its state. This holds
-  for a resumed PR and for a theme whose draft could not be opened too;
-  a branch origin does not have counts as empty. Remove the label to have
-  the issue taken again. A batch that was stopped or failed (a signal,
-  `maxRuns`, `maxHours`, a rejected token) leaves its issues ready.
+- A draft the harness opened in this start is closed when the batch ends
+  with no difference against `mainBranch` (0 files in GitHub's compare, so
+  nothing beyond the `open batch` commit). The branch stays. The closing
+  comment says why and what happened to the theme's issues. A resumed PR,
+  one this start did not open, is never closed.
+- A theme the agent ended itself (`batch-summary` with `ok`) in a start that
+  made no commit and closed no issue for it would be taken again by the next
+  start with the same result. Its workable issues get `labels.blocked`
+  (created when the repo lacks it) and a comment with the reason; remove the
+  label to have the issue taken again. What the branch held before the start
+  does not matter, nor who opened the PR, nor whether there is one. An issue
+  is workable when it is still in the ready list (open, not blocked, not
+  `humanOnly`) and no predecessor holds it back. An issue that waits for a
+  predecessor, or whose predecessor could not be read, keeps its state. A
+  batch that was stopped or failed (a signal, `maxRuns`, `maxHours`, a
+  rejected token) leaves its issues ready.
+- Commits the agent made that origin does not have (the draft's branch still
+  equals `mainBranch`, or there is no PR and no branch) are a failed push:
+  the draft stays, nothing is labelled.
+- In each of these cases the reason goes into the `batch-summary` message
+  and its `duvod` field, followed by what happened to the issues: which got
+  the label, which did not and why, and which gh refused to label (the theme
+  is then not blocked). `blokovano` and `blokace_selhala` carry the same as
+  lists.
 
 Every step is bookkeeping: a `gh` or `git` failure (60 s timeout each) is
 logged with gh's error text and the agent opens the PR with its first
@@ -906,7 +914,9 @@ application/json`. The body:
 | `plan` | the batch plan of the last theme choice, one line (`1. backlog/issue-586 (#586; priority) 2. ...`); left out before the first choice and on a start without themes |
 | `plan_duvod` | why the plan has this order: the model's reason, or the rules |
 | `ceka_na_pr` | numbers of the unmerged PRs the remaining themes wait for; only on the `needs-human` that ends such a loop and on its `batch-summary` |
-| `duvod` | `batch-summary` only: why the batch ended empty and its draft PR was closed (the comment on the issues it blocked says the same); left out otherwise |
+| `duvod` | `batch-summary` only: why the batch ended without work from this start, and what happened to its issues. Starts with `Empty batch:` (the draft this start opened had no difference against `mainBranch` and was closed), `No new commit:` (the agent ended the theme without a commit; nothing was closed) or `Push failed:` (the start's commits are not on origin). Left out otherwise |
+| `blokovano` | `batch-summary` only: numbers of the issues that got `labels.blocked` at this batch end; left out when none |
+| `blokace_selhala` | `batch-summary` only: numbers of the issues gh refused to label, so the theme is not blocked and a later start takes it again; left out when none |
 | `cas` | ISO time of the event |
 
 Posts go out one at a time in the order of the events, so a heartbeat never
@@ -1261,10 +1271,16 @@ session.
   without `.gz`) once the run is over, and removed when the run started more
   than 12 months ago. A run is over when its last record in `runs.jsonl` is
   `loop-end`, or when none of its logs changed for 24 hours; the starting
-  loop's own logs are never touched. `runs.jsonl`, `prompts/`, `loop.log`,
-  `egress.log` and any file without a loop id in its name stay as they are.
-  The start logs one line with the counts; a failure is logged and the loop
-  goes on.
+  loop's own logs are never touched. One pass works for 30 seconds at most,
+  oldest run first, and ends when the loop is stopped; the next start goes
+  on. A `.gz.partial` file a cut-short pass left is removed once it is 10
+  minutes old. The start logs one line with the counts; a failure is logged
+  and the loop goes on.
+
+  Retention does not cover `runs.jsonl`, `prompts/`, `loop.log` and
+  `egress.log` (they grow until someone trims them), nor any file without a
+  loop id before the agent's name: logs from before loop ids
+  (`<branch>-worker-<run>.log`) and a repo's own files stay as they are.
 
 Writing the record never stops the loop: a failed write logs one line in
 `loop.log`.

@@ -74,8 +74,16 @@ export interface LoopEventInput {
   run: string;
   /** batch-summary only: the batch ended with the backlog done. */
   ok?: boolean;
-  /** batch-summary only: why the batch ended empty and its draft PR was closed. */
+  /**
+   * batch-summary only: why the batch ended without work from this start (an
+   * empty draft that was closed, no new commit, a failed push) and what
+   * happened to its issues.
+   */
   reason?: string;
+  /** batch-summary only: issues that got labels.blocked at this batch end. */
+  blocked?: number[];
+  /** batch-summary only: issues that should have got it and gh refused; the theme is not blocked. */
+  blockFailed?: number[];
 }
 
 export function loopEventBody(
@@ -102,6 +110,8 @@ export function loopEventBody(
     ...(state.waitingPrs === undefined ? {} : { ceka_na_pr: state.waitingPrs }),
     ...(input.ok === undefined ? {} : { ok: input.ok }),
     ...(input.reason === undefined ? {} : { duvod: input.reason }),
+    ...(input.blocked?.length ? { blokovano: input.blocked } : {}),
+    ...(input.blockFailed?.length ? { blokace_selhala: input.blockFailed } : {}),
     cas: at.toISOString(),
   };
 }

@@ -3776,7 +3776,12 @@ test("the start prunes the logs of earlier runs and names its own run as running
       ...baseDeps,
       pruneLogs: (dir, options) => {
         seen.push({ dir, running: options?.running, maxAgeMonths: options?.maxAgeMonths });
-        return { compressed: ["a.log"], removed: [], failed: [] };
+        return Promise.resolve({
+          compressed: ["a.log"],
+          removed: [],
+          failed: [],
+          unfinished: false,
+        });
       },
       runAgent: async () => okResult(),
     }),
@@ -3794,9 +3799,7 @@ test("a log pruning that throws does not stop the loop", async () => {
   await assert.rejects(
     runSupervisor(makeConfig(root, 1).config, root, {
       ...baseDeps,
-      pruneLogs: () => {
-        throw new Error("EACCES");
-      },
+      pruneLogs: () => Promise.reject(new Error("EACCES")),
       runAgent: async () => {
         ran++;
         return okResult();
@@ -3929,7 +3932,11 @@ const UNMERGED_PREDECESSOR: [string, string][] = [
 ];
 
 /** A themed webhook start over `ready`; what the agent got, the gh calls and the posted events. */
-async function themedHookStart(ready: Backlog["ready"], answers: [string, GhAnswer][]) {
+async function themedHookStart(
+  ready: Backlog["ready"],
+  answers: [string, GhAnswer][],
+  agent: () => Promise<AgentRunResult> = async () => okResult(),
+) {
   const root = makeRepoRoot();
   const { config } = webhookConfig(root);
   const ghCalls: string[][] = [];
@@ -3948,7 +3955,7 @@ async function themedHookStart(ready: Backlog["ready"], answers: [string, GhAnsw
           commitMessage: () => "",
           runAgent: async (options) => {
             branches.push((options.branchStrategy as { branch: string }).branch);
-            return okResult();
+            return agent();
           },
         }),
         (e: unknown) => e instanceof ExitError && e.code === 0,
@@ -4091,15 +4098,23 @@ test("a theme that ends with no code change blocks each of its open issues with 
   );
   const close = ghCalls.find(isPrCall("close")) ?? [];
   assert.deepEqual(close.slice(0, 3), ["pr", "close", "9"]);
-  assert.match(
-    close[4],
-    /The branch stays, and the theme's workable issues get `agent-blocked`\.$/,
+  assert.match(close[4], /The branch stays\. Labelled `agent-blocked`: #3, #4\.$/);
+  // The comment says what happened, so it is written after the labelling.
+  assert.ok(
+    ghCalls.findIndex(isPrCall("close")) > ghCalls.findIndex((c) => c.includes("--add-label")),
   );
-  const duvod = String(summaryOf(posted).duvod);
-  assert.match(duvod, /^Empty batch: backlog\/tracking-10 has no change against main\./);
+  // The label exists before it is needed: gh refuses an unknown label.
+  const create = ghCalls.findIndex((c) => c[0] === "label" && c[1] === "create");
+  assert.deepEqual(ghCalls[create].slice(0, 3), ["label", "create", "agent-blocked"]);
+  assert.ok(create < ghCalls.findIndex((c) => c.includes("--add-label")));
+  assert.deepEqual(summaryOf(posted).blokovano, [3, 4]);
+  assert.equal(summaryOf(posted).blokace_selhala, undefined);
+  const cause =
+    "Empty batch: backlog/tracking-10 has no change against main. The agent left the theme without a commit; its comments on the issues say why.";
+  assert.equal(summaryOf(posted).duvod, `${cause} Labelled \`agent-blocked\`: #3, #4.`);
   const comment =
-    "The harness worked on this issue's theme (`backlog/tracking-10`) and the theme ended with no code change, " +
-    `so it added \`agent-blocked\` and no run takes the issue. ${duvod} Remove the label to have it taken again.`;
+    "The harness worked on this issue's theme (`backlog/tracking-10`) and this start ended it with no code change, " +
+    `so it added \`agent-blocked\` and no run takes the issue. ${cause} Remove the label to have it taken again.`;
   assert.deepEqual(blockCalls(ghCalls), [
     ["issue", "edit", "3", "--add-label", "agent-blocked"],
     ["issue", "comment", "3", "--body", comment],
@@ -4116,6 +4131,7 @@ test("a theme with a code change blocks no issue", async () => {
       ["pr list --state open", "[]"],
       [COMPARE_ISSUE_3, "4"],
     ],
+    async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
   );
   assert.deepEqual(blockCalls(ghCalls), []);
 });
@@ -4147,7 +4163,10 @@ test("an empty theme that was stopped keeps its issues ready: only a theme the a
   assert.equal(ghCalls.filter(isPrCall("close")).length, 1);
   assert.deepEqual(blockCalls(ghCalls), []);
   const close = ghCalls.find(isPrCall("close")) ?? [];
-  assert.match(close[4], /the theme's open issues stay ready for a later start\./);
+  assert.match(
+    close[4],
+    /The branch stays\. The theme's open issues stay ready for a later start\.$/,
+  );
 });
 
 test("an empty batch names what its issues wait for", async () => {
@@ -4169,7 +4188,12 @@ test("an empty batch names what its issues wait for", async () => {
   assert.equal(ghCalls.filter(isPrCall("close")).length, 1);
   assert.equal(
     summaryOf(posted).duvod,
-    "Empty batch: backlog/issue-3 has no change against main. #3 waits for #2 (open).",
+    "Empty batch: backlog/issue-3 has no change against main. #3 waits for #2 (open). " +
+      "No issue labelled `agent-blocked`: every open issue waits for a predecessor.",
+  );
+  assert.match(
+    String((ghCalls.find(isPrCall("close")) ?? [])[4]),
+    /No issue labelled `agent-blocked`: every open issue waits for a predecessor\.$/,
   );
   // Its only issue merely waits: nothing about it is wrong, so no label.
   assert.deepEqual(blockCalls(ghCalls), []);
@@ -4186,6 +4210,7 @@ test("a batch with changes keeps its draft and is marked ready", async () => {
       ["pr list --state open", "[]"],
       [COMPARE_ISSUE_3, "4"],
     ],
+    async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
   );
   assert.deepEqual(ghCalls.filter(isPrCall("close")), []);
   assert.deepEqual(ghCalls.filter(isPrCall("ready")), [["pr", "ready", "9"]]);
@@ -4212,7 +4237,10 @@ test("an empty resumed batch PR, not opened by this start, stays open but its is
   assert.deepEqual(ghCalls.filter(isPrCall("close")), []);
   assert.deepEqual(ghCalls.filter(isPrCall("ready")), []);
   assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
-  assert.match(String(summaryOf(posted).duvod), /^Empty batch: backlog\/issue-3 has no change/);
+  assert.match(
+    String(summaryOf(posted).duvod),
+    /^No new commit: this start left backlog\/issue-3 as it was\. .* Labelled `agent-blocked`: #3\.$/,
+  );
 });
 
 test("an empty theme whose draft could not be opened still blocks its issues", async () => {
@@ -4256,23 +4284,284 @@ test("a theme whose branch never reached origin counts as empty", async () => {
   assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
 });
 
-test("a compare that fails on a branch origin has blocks nothing", async () => {
+const fails = (message: string) => (): string => {
+  throw new Error(message);
+};
+
+test("a draft whose compare fails stays open, and the issues of a start without a commit are still blocked", async () => {
   const { ghCalls, posted } = await themedHookStart(
     [{ number: 3 }],
     [
       ["pr list --state open", "[]"],
-      RESUMED_PR,
-      ["api repos/{owner}/{repo}/git/matching-refs", "abc123"],
-      [
-        COMPARE_ISSUE_3,
-        () => {
-          throw new Error("HTTP 502");
-        },
-      ],
+      [COMPARE_ISSUE_3, fails("HTTP 502")],
     ],
   );
+  assert.deepEqual(ghCalls.filter(isPrCall("close")), []);
+  assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
+  assert.match(String(summaryOf(posted).duvod), /^No new commit: /);
+});
+
+test("a resumed branch with earlier work: a start that adds no commit blocks the issues it left open, one that commits does not", async () => {
+  const answers: [string, GhAnswer][] = [
+    ["pr list --state open", "[]"],
+    RESUMED_PR,
+    [COMPARE_ISSUE_3, "4"],
+  ];
+  const idle = await themedHookStart([{ number: 3 }], answers);
+  assert.deepEqual(blockCallsShort(idle.ghCalls), BLOCK_3);
+  assert.deepEqual(idle.ghCalls.filter(isPrCall("close")), []);
+  assert.match(String(summaryOf(idle.posted).duvod), /^No new commit: /);
+
+  const working = await themedHookStart([{ number: 3 }], answers, async () => ({
+    ...okResult(),
+    commits: [{ sha: "a1" }],
+  }));
+  assert.deepEqual(blockCalls(working.ghCalls), []);
+  assert.equal(summaryOf(working.posted).duvod, undefined);
+});
+
+test("commits that never reached origin are a failed push: nothing is labelled and the summary says so", async () => {
+  const committing = async () => ({ ...okResult(), commits: [{ sha: "a1" }, { sha: "b2" }] });
+  // No PR at all, and origin has no such branch.
+  const noBranch = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      ["pr create", fails("HTTP 422")],
+    ],
+    committing,
+  );
+  assert.deepEqual(blockCalls(noBranch.ghCalls), []);
+  assert.equal(
+    summaryOf(noBranch.posted).duvod,
+    "Push failed: this start made 2 commits for backlog/issue-3, but origin has no such branch. No issue labelled `agent-blocked`.",
+  );
+  // The draft of this start still holds nothing but the `open batch` commit.
+  const emptyDraft = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+    committing,
+  );
+  assert.deepEqual(blockCalls(emptyDraft.ghCalls), []);
+  assert.deepEqual(emptyDraft.ghCalls.filter(isPrCall("close")), []);
+  assert.deepEqual(emptyDraft.ghCalls.filter(isPrCall("ready")), []);
+  assert.equal(
+    summaryOf(emptyDraft.posted).duvod,
+    "Push failed: this start made 2 commits for backlog/issue-3, but origin's branch has none of them. No issue labelled `agent-blocked`.",
+  );
+});
+
+test("an issue gh refuses to label is named in the summary as not blocked", async () => {
+  const { ghCalls, posted } = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_ISSUE_3, "0"],
+      ["label create", fails("already exists")],
+      ["issue edit 3", fails("HTTP 403")],
+    ],
+  );
+  const summary = summaryOf(posted);
+  assert.match(
+    String(summary.duvod),
+    /Could not label #3 \(.*HTTP 403.*\): the theme is not blocked and a later start takes it again\.$/,
+  );
+  assert.deepEqual(summary.blokace_selhala, [3]);
+  assert.equal(summary.blokovano, undefined);
+  assert.ok(String(summary.zprava).endsWith(String(summary.duvod)));
+  assert.match(String((ghCalls.find(isPrCall("close")) ?? [])[4]), /Could not label #3/);
+});
+
+test("a close that fails on an already closed PR does not keep the issues from being blocked", async () => {
+  const { ghCalls, posted } = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_ISSUE_3, "0"],
+      ["pr close", fails("Pull request #9 is already closed")],
+    ],
+  );
+  assert.equal(ghCalls.filter(isPrCall("close")).length, 1);
+  assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
+  assert.deepEqual(summaryOf(posted).blokovano, [3]);
+});
+
+test("an issue whose predecessor cannot be read is not labelled", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  const posted: Posted[] = [];
+  // #4 follows #2, whose state gh does not give; #5 follows the closed #6,
+  // but the PRs that may still hold #6's code cannot be listed.
+  const backlog: Backlog = {
+    ready: [{ number: 3 }, { number: 4, predecessors: [2] }, { number: 5, predecessors: [6] }],
+    tracking: [{ number: 10, body: "- #3\n- #4\n- #5" }],
+  };
+  await withHookSecret(() =>
+    unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...hookDeps,
+          fetch: captureFetch(posted),
+          gh: () => {},
+          ghOutput: batchGhWith(ghCalls, [
+            ["pr list --state open", "[]"],
+            ["api repos/{owner}/{repo}/compare/main...backlog/tracking-10", "0"],
+          ]),
+          backlog: () => backlog,
+          predecessorFacts: () => ({
+            isOpen: (issue) => (issue === 6 ? false : undefined),
+            openPrsClosing: () => undefined,
+          }),
+          commitMessage: () => "",
+          runAgent: async () => okResult(),
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    ),
+  );
+  assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
+  assert.match(
+    String(summaryOf(posted).duvod),
+    /Labelled `agent-blocked`: #3\. Not labelled, the state of a predecessor could not be read: #4, #5\.$/,
+  );
+});
+
+test("an empty theme in a repo without a webhook closes its draft and blocks its issue", async () => {
+  const root = makeRepoRoot();
+  const ghCalls: string[][] = [];
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(themeConfig(root, 1).config, root, {
+        ...baseDeps,
+        gh: () => {},
+        ghOutput: batchGhWith(ghCalls, [
+          ["pr list --state open", "[]"],
+          [COMPARE_ISSUE_3, "0"],
+        ]),
+        backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+        commitMessage: () => "",
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.equal(ghCalls.filter(isPrCall("create")).length, 1);
+  assert.equal(ghCalls.filter(isPrCall("close")).length, 1);
+  assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
+});
+
+test("in a start with several themes an empty theme is blocked when the loop moves on, and the next theme runs", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  const posted: Posted[] = [];
+  const open = new Set([3, 4]);
+  const base = batchGhWith(ghCalls, [
+    ["pr list --state open", "[]"],
+    [COMPARE_ISSUE_3, "0"],
+    ["api repos/{owner}/{repo}/compare/main...backlog/issue-4", "2"],
+  ]);
+  const branches: string[] = [];
+  await withHookSecret(() =>
+    unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...hookDeps,
+          fetch: captureFetch(posted),
+          gh: () => {},
+          ghOutput: (args) => {
+            // The label takes #3 out of the ready list, as on GitHub.
+            if (args.join(" ").startsWith("issue edit 3 --add-label")) open.delete(3);
+            return base(args);
+          },
+          backlog: () => ({ ready: [...open].map((number) => ({ number })), tracking: [] }),
+          commitMessage: () => "",
+          runAgent: async (options) => {
+            const branch = (options.branchStrategy as { branch: string }).branch;
+            branches.push(branch);
+            if (branch === "backlog/issue-3") return okResult();
+            open.delete(4);
+            return { ...okResult(), commits: [{ sha: "a1" }] };
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    ),
+  );
+  assert.deepEqual(branches, ["backlog/issue-3", "backlog/issue-4"]);
+  assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
+  const summaries = posted.filter((p) => p.body.udalost === "batch-summary").map((p) => p.body);
+  assert.deepEqual(
+    summaries.map((body) => [body.vetev, body.blokovano]),
+    [
+      ["backlog/issue-3", [3]],
+      ["backlog/issue-4", undefined],
+    ],
+  );
+  assert.equal(summaries[1].duvod, undefined);
+});
+
+test("a start stopped by a signal labels nothing", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  await withHookSecret(() =>
+    unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...hookDeps,
+          gh: () => {},
+          ghOutput: batchGhWith(ghCalls, [
+            ["pr list --state open", "[]"],
+            [COMPARE_ISSUE_3, "0"],
+          ]),
+          backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+          commitMessage: () => "",
+          onStopSignal: (handler) => {
+            onStop = handler;
+          },
+          runAgent: async () => {
+            await onStop?.("SIGTERM").catch(() => {});
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError,
+      ),
+    ),
+  );
   assert.deepEqual(blockCalls(ghCalls), []);
-  assert.equal(summaryOf(posted).duvod, undefined);
+  assert.ok(!ghCalls.some((c) => c[0] === "label" && c[2] === "agent-blocked"));
+});
+
+test("the log pruning hears a stop signal: the pass is told to end", async () => {
+  const root = makeRepoRoot();
+  let onStop: ((signal: string) => Promise<void>) | undefined;
+  const stops: (boolean | undefined)[] = [];
+  await assert.rejects(
+    runSupervisor(makeConfig(root, 1).config, root, {
+      ...baseDeps,
+      onStopSignal: (handler) => {
+        onStop = handler;
+      },
+      pruneLogs: async (_dir, options) => {
+        stops.push(options?.stop?.());
+        await onStop?.("SIGTERM").catch(() => {});
+        stops.push(options?.stop?.());
+        return { compressed: [], removed: [], failed: [], unfinished: true };
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError,
+  );
+  assert.deepEqual(stops, [false, true]);
 });
 
 test("an empty resumed batch that was stopped is left alone and not even compared", async () => {
