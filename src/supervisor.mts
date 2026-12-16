@@ -60,6 +60,7 @@ import {
   nextStuckState,
   type StuckState,
 } from "./bounds.mts";
+import { recordRunContainers, runLabels, writeRunResources } from "./cleanup.mts";
 import { applyEnvOverrides, batchBranch, type HarnessConfig, REVIEW_ONLY_ENV } from "./config.mts";
 import {
   createEgressRuntime,
@@ -117,7 +118,7 @@ import {
 } from "./prompt.mts";
 import { runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId, RUN_ID_ENV } from "./run-id.mts";
-import { expandRunEnv, runEnvFrom } from "./run-ports.mts";
+import { DB_NAME_ENV, DB_PORT_ENV, expandRunEnv, runEnvFrom } from "./run-ports.mts";
 import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
 import {
   redact,
@@ -443,6 +444,9 @@ export interface AgentRunResult {
   commits: { sha: string }[];
 }
 
+/** How often the containers on the run's network go on its record while the agent works. */
+const CONTAINER_RECORD_MS = 10_000;
+
 /** Injection points for tests; production uses the defaults. */
 export interface SupervisorDeps {
   runAgent?: (options: Parameters<typeof run>[0]) => Promise<AgentRunResult>;
@@ -572,6 +576,16 @@ export async function runSupervisor(
   const writePlanPrompt = (
     ...[c, root, trusted, issues]: Parameters<typeof writePlanPromptFile>
   ): string => writePlanPromptFile(c, root, trusted, issues, promptsDir);
+  // A numbered run puts itself on record before it starts anything: a
+  // cleanup after a crash tells by this process whether the run is over, and
+  // by the rest what to take away (cleanup.mts).
+  writeRunResources(repoRoot, config.project, paths.runId, {
+    pid: process.pid,
+    db:
+      runVars[DB_NAME_ENV] !== undefined
+        ? { name: runVars[DB_NAME_ENV], port: Number(runVars[DB_PORT_ENV]) }
+        : null,
+  });
   // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
   resetHostPostStopClaim(repoRoot, paths.claim);
   // The loop end in progress: every way out waits for it instead of starting
@@ -1109,19 +1123,36 @@ export async function runSupervisor(
           allow: effectiveAllowlist(config.egress, config.telemetry?.endpoint),
           network: paths.network,
           container: paths.proxy,
+          labels: runLabels(config.project, paths.runId, repoRoot),
           logPath: `${paths.logs}/egress.log`,
           hostPorts: resolveHostPorts(config.egress.hostPorts, runVars),
           tunnelPorts: egressTunnelPorts(config.telemetry?.endpoint),
         }))
       : undefined;
   if (egress && !deps.egress && !deps.createEgress) process.on("exit", () => egress.stop());
+  // The Sandcastle library names the agent's container at random and cannot
+  // label it: what is on the run's network goes on the run's record while
+  // the agent works, so a cleanup knows it even without the network.
+  const recordContainers = (): void => {
+    if (paths.runId === DEFAULT_RUN_ID || !egress?.containers) return;
+    try {
+      recordRunContainers(repoRoot, config.project, paths.runId, egress.containers());
+    } catch (e) {
+      log(`Could not record the run's containers: ${(e as Error).message}`);
+    }
+  };
   const runAgent: typeof baseRunAgent = async (options) => {
     if (!egress) return baseRunAgent(options);
     egress.ensure();
+    recordContainers();
+    const recording = setInterval(recordContainers, CONTAINER_RECORD_MS);
+    recording.unref();
     const offset = egress.mark();
     try {
       return await baseRunAgent(options);
     } finally {
+      clearInterval(recording);
+      recordContainers();
       const refused = egress.refusalsSince(offset);
       if (refused) log(refused);
     }

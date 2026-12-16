@@ -8,6 +8,16 @@ import { hostGitEnv } from "./agentrepo.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
 import { checkLines } from "./check.mts";
 import {
+  CleanupArgsError,
+  type CleanupDeps,
+  type CleanupResult,
+  cleanupOrphans,
+  cleanupRun,
+  createRunDocker,
+  parseCleanupArgs,
+  RunAliveError,
+} from "./cleanup.mts";
+import {
   CLAUDE_HOME_PATH,
   ConfigError,
   claudeAccountOrder,
@@ -713,9 +723,74 @@ function status(config: HarnessConfig): void {
   }
 }
 
+// What a run left on this machine goes away: `--run <id>` for one run,
+// `--orphans` for every numbered run of this clone with nothing alive
+// (cleanup.mts). With --json stdout is one JSON object and everything else
+// goes to stderr. A run that is going on is refused, exit 1.
+async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
+  const args = parseCleanupArgs(argv);
+  const say = (line: string): void => console.error(line);
+  const deps: CleanupDeps = {
+    repoRoot: process.cwd(),
+    docker: config.sandbox === "host" ? undefined : createRunDocker(),
+    perRunDatabase: config.perRunDatabase,
+    log: say,
+    hostPostStop:
+      config.hostPostStop.length === 0
+        ? undefined
+        : (vars, claimPath) =>
+            runHostPostStop(config.hostPostStop, {
+              claimPath,
+              env: hostCommandEnv(withRunEnv(process.env, vars)),
+              timeoutSeconds: config.hostPostStopTimeoutSeconds,
+              log: say,
+            }),
+  };
+  const describe = (result: CleanupResult): void => {
+    if (result.refused) {
+      say(result.refused);
+      return;
+    }
+    for (const line of result.removed) say(`${result.runId}: removed ${line}`);
+    for (const line of result.skipped) say(`${result.runId}: skipped ${line}`);
+    for (const line of result.left) say(`${result.runId}: LEFT ${line}`);
+    if (result.removed.length + result.skipped.length + result.left.length === 0)
+      say(`${result.runId}: nothing to remove`);
+  };
+  if (args.orphans) {
+    const runs = await cleanupOrphans(config.project, deps);
+    if (args.json) console.log(JSON.stringify({ schema: 1, runs }));
+    for (const result of runs) describe(result);
+    if (runs.length === 0) say("No run of this repo without a live process has anything left.");
+    return;
+  }
+  let result: CleanupResult;
+  try {
+    result = await cleanupRun(config.project, args.runId as string, deps);
+  } catch (e) {
+    if (!(e instanceof RunAliveError)) throw e;
+    result = {
+      runId: args.runId as string,
+      removed: [],
+      left: [],
+      skipped: [],
+      refused: e.message,
+    };
+    process.exitCode = 1;
+  }
+  if (args.json) console.log(JSON.stringify({ schema: 1, ...result }));
+  describe(result);
+}
+
 function usage(): never {
   console.error(
     "usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only] [--run-id r<number>]",
+  );
+  console.error(
+    "       sandcastle-loop cleanup --run r<number> [--json] | cleanup --orphans [--json]",
+  );
+  console.error(
+    "  cleanup: removes what a run that is over left on this machine (containers on its network, the network, the proxy, its hostPostStop stack, ports, folder); --orphans: every numbered run of this repo with nothing alive. Logs stay",
   );
   console.error(
     "  --run-id: the run this call is about, numbered by the Dispatcher; several runs of one repo go on at once, each with its own copy of the repo, tmux socket, network and ports. Without it: run r0, the one loop of a manual start",
@@ -760,6 +835,8 @@ type Command = (
   config: HarnessConfig,
   profile: string | undefined,
   reviewOnly: boolean,
+  /** Everything after the command. */
+  rest: string[],
 ) => void | Promise<void>;
 
 const COMMANDS: Record<string, Command> = {
@@ -768,6 +845,7 @@ const COMMANDS: Record<string, Command> = {
   watch: (config) => watch(config),
   status: (config) => status(config),
   check: (config, profile) => check(config, profile),
+  cleanup: (config, _profile, _reviewOnly, rest) => cleanup(config, rest),
   // Internal: the tmux command runs this in the session.
   run: async (config) => {
     const { runSupervisorReportingCrash } = await import("./supervisor.mts");
@@ -784,7 +862,7 @@ async function main(): Promise<void> {
   const run =
     command !== undefined && Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
   if (!run) usage();
-  await run(loadConfigOrUpdate(command), args[1], reviewOnly);
+  await run(loadConfigOrUpdate(command), args[1], reviewOnly, args.slice(1));
 }
 
 main().catch((e: unknown) => {
@@ -794,6 +872,7 @@ main().catch((e: unknown) => {
     e instanceof MainTreeError ||
     e instanceof RunIdError ||
     e instanceof RunPortsError ||
+    e instanceof CleanupArgsError ||
     e instanceof LockTimeoutError
   ) {
     console.error(e.message);

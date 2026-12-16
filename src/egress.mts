@@ -191,6 +191,12 @@ export interface EgressRuntime {
   ensure(): void;
   /** Removes the proxy container; never throws. */
   stop(): void;
+  /**
+   * Full ids of the containers attached to the network, stopped ones too,
+   * each checked against the network's id; empty when docker cannot say.
+   * Never throws.
+   */
+  containers?(): string[];
   /** Byte offset of the refusal log now, for refusalsSince. */
   mark(): number;
   /** One line naming the hosts refused since `offset`, with counts; undefined when none. */
@@ -206,6 +212,11 @@ export interface EgressOptions {
   network?: string;
   /** Proxy container of the run; default the project's (run r0). */
   container?: string;
+  /**
+   * Docker labels of the network and the proxy: whose they are (cleanup.mts).
+   * A network that already exists keeps the labels it was created with.
+   */
+  labels?: Record<string, string>;
   /** Refusal log, relative to repoRoot; default EGRESS_LOG_PATH (run r0). */
   logPath?: string;
   /** egress.hostPorts, resolved (resolveHostPorts); empty or unset: no forwarding, no host-gateway entry. */
@@ -234,12 +245,19 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
     }
   };
 
+  const labelFlags = Object.entries(options.labels ?? {}).flatMap(([name, value]) => [
+    "--label",
+    `${name}=${value}`,
+  ]);
+  // `<network id>/<container id>` of the containers already found attached.
+  const attached = new Set<string>();
+
   let started = false;
   return {
     network,
     ensure() {
       if (attempt(["network", "inspect", network]) === undefined)
-        docker(["network", "create", "--internal", network]);
+        docker(["network", "create", "--internal", ...labelFlags, network]);
       if (started && attempt(["inspect", "--format", "{{.State.Running}}", container]) === "true")
         return;
       attempt(["rm", "-f", container]);
@@ -265,6 +283,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
         container,
         "--network",
         "bridge",
+        ...labelFlags,
         "-v",
         `${PROXY_SCRIPT_PATH}:/egress/egress-proxy.mjs:ro`,
         "-v",
@@ -295,6 +314,41 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
     },
     stop() {
       attempt(["rm", "-f", container]);
+    },
+    containers() {
+      try {
+        const id = docker(["network", "inspect", "--format", "{{.Id}}", network]);
+        if (!/^[0-9a-f]{64}$/.test(id)) return [];
+        // The filter may match more than the one network; each container's
+        // own settings say whether it is on it.
+        return docker([
+          "ps",
+          "-a",
+          "--no-trunc",
+          "--filter",
+          `network=${id}`,
+          "--format",
+          "{{.ID}}",
+        ])
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((container) => {
+            if (!/^[0-9a-f]{64}$/.test(container)) return false;
+            if (attached.has(`${id}/${container}`)) return true;
+            const networks = docker([
+              "container",
+              "inspect",
+              "--format",
+              "{{range .NetworkSettings.Networks}}{{.NetworkID}} {{end}}",
+              container,
+            ]).split(/\s+/);
+            if (!networks.includes(id)) return false;
+            attached.add(`${id}/${container}`);
+            return true;
+          });
+      } catch {
+        return [];
+      }
     },
     mark() {
       return existsSync(logPath) ? statSync(logPath).size : 0;

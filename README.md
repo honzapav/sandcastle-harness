@@ -866,6 +866,61 @@ passes none. In a repo without `perRunDatabase` every run shares the one
 stack of `hostPreStart`, and the `hostPostStop` of any of them takes it down:
 run one at a time there.
 
+### Cleanup
+
+Nothing removes what a numbered run left on the machine while it ran; a
+cleanup does, once the run is over:
+
+```bash
+./.sandcastle/node_modules/.bin/sandcastle-loop cleanup --run r27 [--json]
+./.sandcastle/node_modules/.bin/sandcastle-loop cleanup --orphans [--json]
+```
+
+`--run` cleans one run. `--orphans` cleans every numbered run of this clone
+that has a folder or a network and nothing alive: after a crash, a
+`kill -9`, a reboot. Run `r0` is cleaned only by `--run r0`, never as an
+orphan, and its directory (`.sandcastle/`) is never removed.
+
+A run that is going on is refused (exit 1, nothing removed). It is going on
+while its tmux session exists, or while the supervisor in its
+`resources.json` is alive: the pid and the start time `ps` reports for it
+must both match, so another process that got the pid later does not count.
+
+What a cleanup removes, and how it knows the thing is the run's:
+
+| Thing | It is the run's when |
+|---|---|
+| network, proxy container | it has the run's name and the labels `sandcastle.project`, `sandcastle.run` and `sandcastle.repo` (the clone's path) the harness put on it |
+| other containers (the agent's) | attached to that network, or their full id is in the run's `resources.json` |
+| the stack of `hostPreStart` | `hostPostStop` runs with the run's four variables, taken from the run's folder (`ports.json`, `resources.json`) or the port registry; once per run |
+| reserved ports | the registry's entry of this clone and run id |
+| gh config of a GitHub App loop | `~/.cache/sandcastle/github-app/<project>-r27` |
+| `.sandcastle/runs/r27/` | last, and only when nothing above is left |
+
+Names are compared whole and never alone: a network or proxy with the run's
+name but other labels (another clone, a project named `shop-r1` next to run
+`r1` of `shop`, a loop started by a harness older than the labels) is
+reported as `skipped` and not touched. A container of the Sandcastle library
+that is neither on the run's network nor on its record is not the run's; in
+docker mode with `egress.enabled: false` the agent's container is on
+Docker's default network and no cleanup finds it.
+
+The result names what was `removed`, what is `left` with the reason (docker
+not reachable, a failed `hostPostStop`; the folder then stays and the next
+call tries again) and what was `skipped`. With `--json` stdout is one
+object, `{ "schema": 1, "runId", "removed", "left", "skipped" }` for `--run`
+(plus `refused` for a run that is going on) and `{ "schema": 1, "runs": [...] }`
+for `--orphans`; everything else goes to stderr. A second call on a clean
+run removes nothing and succeeds.
+
+The logs (`.sandcastle/logs/runs/r27/`), the image, the harness install and
+the branch on GitHub stay. In host mode the worktree stays as after `stop`.
+
+A numbered run writes `.sandcastle/runs/r27/resources.json` at its start:
+`runId`, `pid` and `pidStartedAt` of the supervisor, `startedAt`,
+`containers` (full ids seen on its network), `network`, `proxy` and `db`
+(`name`, `port`).
+
 ### Claude accounts and limits
 
 The loop never runs on extra usage. Claude Code reports, at every API call,

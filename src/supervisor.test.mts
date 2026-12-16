@@ -5951,3 +5951,76 @@ test("a start without a run id is run r0: today's paths and names, no run variab
   );
   assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "   \n");
 });
+
+test("a numbered run puts itself on record: resources.json with its pid, database and containers, labels on its network", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true });
+  let egressOptions: EgressOptionsSeen | undefined;
+  const proxy = "1".repeat(64);
+  const agent = "2".repeat(64);
+  let agentUp = false;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...deps,
+        createEgress: (options) => {
+          egressOptions = options;
+          return {
+            ...fakeEgress,
+            network: options.network as string,
+            containers: () => (agentUp ? [proxy, agent] : [proxy]),
+          };
+        },
+        runAgent: async () => {
+          agentUp = true;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.deepEqual(egressOptions?.labels, {
+    "sandcastle.project": "testproj",
+    "sandcastle.run": "r7",
+    "sandcastle.repo": root,
+  });
+  const resources = JSON.parse(
+    readFileSync(join(root, ".sandcastle", "runs", "r7", "resources.json"), "utf8"),
+  );
+  assert.equal(resources.runId, "r7");
+  assert.equal(resources.pid, process.pid);
+  assert.equal(typeof resources.pidStartedAt, "string");
+  assert.ok(!Number.isNaN(Date.parse(resources.startedAt)));
+  assert.equal(resources.network, "sandcastle-egress-testproj-r7");
+  assert.equal(resources.proxy, "sandcastle-egress-proxy-testproj-r7");
+  assert.deepEqual(resources.db, {
+    name: RUN_VARS.SANDCASTLE_DB_NAME,
+    port: Number(RUN_VARS.SANDCASTLE_DB_PORT),
+  });
+  assert.deepEqual(resources.containers, [proxy, agent]);
+});
+
+test("run r0 writes no resources.json, and its network is labelled as r0's", async () => {
+  const root = makeRepoRoot();
+  let egressOptions: EgressOptionsSeen | undefined;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await assert.rejects(
+    runSupervisor(runConfig(root), root, {
+      ...deps,
+      createEgress: (options) => {
+        egressOptions = options;
+        return {
+          ...fakeEgress,
+          network: options.network as string,
+          containers: () => ["1".repeat(64)],
+        };
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(egressOptions?.labels?.["sandcastle.run"], "r0");
+  assert.equal(existsSync(join(root, ".sandcastle", "resources.json")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "runs")), false);
+});
