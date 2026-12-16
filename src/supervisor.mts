@@ -39,6 +39,7 @@ import {
 } from "./batch.mts";
 import {
   type BatchPr,
+  blockIssues,
   createBatchBranch,
   createDraftPr,
   dropFalseClosesOfBatchPr,
@@ -78,6 +79,7 @@ import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.
 import { installedHarnessVersion } from "./install.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
 import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
+import { LOGS_DIR, pruneLogs } from "./logs.mts";
 import { createNotifier } from "./notify.mts";
 import { createNotifyGate } from "./notifygate.mts";
 import {
@@ -165,6 +167,8 @@ import {
 const LIMIT_FALLBACK_MS = 30 * 60_000;
 // Exponential backoff for non-limit failures, ~5 h in total.
 const FAILURE_BACKOFFS_MIN = [5, 10, 20, 40, 80, 160];
+/** How long a run's detailed logs stay on the machine. */
+const LOG_MAX_AGE_MONTHS = 12;
 
 function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${secretFree(message)}`);
@@ -447,6 +451,8 @@ export interface SupervisorDeps {
   commitMessage?: (sha: string) => string;
   /** Clock for the maxHours deadline. */
   now?: () => number;
+  /** Compresses and removes old run logs at start; production works on .sandcastle/logs. */
+  pruneLogs?: typeof pruneLogs;
   /** Head branches of open PRs (`--review-only`, a pinned branch); production asks gh. */
   openPullRequestHeads?: () => string[];
   /** The issues themes are chosen from; production asks gh. */
@@ -709,8 +715,8 @@ export async function runSupervisor(
   if (resumed) log(`Continuing on ${branch}: its PR into ${config.mainBranch} is still open.`);
   // The batch as the loop webhook reports it: its PR, the issues this start
   // closed (the PR gets a Closes line for each), and what it cost so far.
-  // `trackPr`: the harness keeps the batch PR (webhook on and a backlog at
-  // start); `openedDraft`: it opened the draft in this start.
+  // `trackPr`: the harness keeps the batch PR (a backlog at start);
+  // `openedDraft`: it opened the draft in this start.
   let batchPr: BatchPr | undefined;
   let trackPr = false;
   let openedDraft = false;
@@ -947,6 +953,21 @@ export async function runSupervisor(
       trustedAuthors: trusted.logins,
     });
   recordLoopStart(resumed);
+
+  // The logs of earlier runs: compressed once the run is over, removed after
+  // LOG_MAX_AGE_MONTHS. This run's own are named and stay as they are.
+  try {
+    const pruned = (deps.pruneLogs ?? pruneLogs)(resolve(repoRoot, LOGS_DIR), {
+      now: new Date(now()),
+      maxAgeMonths: LOG_MAX_AGE_MONTHS,
+      running: [runLog.loop],
+    });
+    log(
+      `Logs: ${pruned.compressed.length} compressed, ${pruned.removed.length} removed (older than ${LOG_MAX_AGE_MONTHS} months)${pruned.failed.length > 0 ? `, ${pruned.failed.length} failed: ${pruned.failed.slice(0, 3).join("; ")}` : ""}.`,
+    );
+  } catch (e) {
+    log(`Logs: could not prune ${LOGS_DIR} (${(e as Error).message}); the loop goes on.`);
+  }
 
   // One record per agent session, its transcript copied out of Claude Code's
   // store (which prunes old sessions) under the loop's id.
@@ -1904,8 +1925,11 @@ export async function runSupervisor(
   // `open batch` commit (0 files against mainBranch): the draft this start
   // opened is closed with the reason, the branch stays. A resumed PR (one
   // this start did not open) is left alone. Returns the reason, undefined
-  // when the batch is not empty or gh could not tell.
-  function closeEmptyDraft(): string | undefined {
+  // when the batch is not empty or gh could not tell. A theme the agent
+  // ended itself (`ok`) would be taken again by the next start with the same
+  // result, so its open issues get labels.blocked and the reason; a stopped
+  // or failed batch says nothing about the issues and leaves them ready.
+  function closeEmptyDraft(ok: boolean): string | undefined {
     if (!trackPr || !openedDraft || !batchPr) return undefined;
     let files: string;
     try {
@@ -1921,20 +1945,48 @@ export async function runSupervisor(
     }
     if (files !== "0") return undefined;
     const reason = `Empty batch: ${branch} has no change against ${config.mainBranch}. ${emptyBatchCause()}`;
+    const blocking = ok && theme !== undefined;
+    const issuesNote = blocking
+      ? `the theme's open issues get \`${config.labels.blocked}\`.`
+      : "the theme's open issues stay ready for a later start.";
     try {
       ghBatch([
         "pr",
         "close",
         String(batchPr.number),
         "--comment",
-        `Closed by the harness. ${reason} The branch stays, and the theme's open issues stay ready for a later start.`,
+        `Closed by the harness. ${reason} The branch stays, and ${issuesNote}`,
       ]);
+      log(`Closed the empty draft PR #${batchPr.number}, branch ${branch} kept. ${reason}`);
     } catch (e) {
       log(`Could not close the empty draft PR #${batchPr.number}: ${reasonOf(e)}`);
-      return reason;
     }
-    log(`Closed the empty draft PR #${batchPr.number}, branch ${branch} kept. ${reason}`);
+    if (blocking) blockEmptyTheme(reason);
     return reason;
+  }
+
+  // Labelling is bookkeeping, like markBlocked: a gh failure is logged,
+  // never thrown. Only issues still workable are labelled: a closed one, or
+  // one that is blocked already, is not in the ready list.
+  function blockEmptyTheme(reason: string): void {
+    const current = theme;
+    const ready = backlogNow()?.ready;
+    if (!current || !ready) {
+      log(
+        `Could not read the issues of ${branch}, so none got ${config.labels.blocked}; the next start takes the theme again.`,
+      );
+      return;
+    }
+    const open = current.issues.filter((issue) => ready.some((i) => i.number === issue));
+    const comment =
+      `The harness worked on this issue's theme (\`${branch}\`) and the theme ended with no code change, ` +
+      `so it added \`${config.labels.blocked}\` and no run takes the issue. ${reason} Remove the label to have it taken again.`;
+    const blocked = blockIssues(ghBatch, open, config.labels.blocked, comment, (issue, why) =>
+      log(`Could not block issue #${issue} as ${config.labels.blocked}: ${why}`),
+    );
+    log(
+      `Empty theme ${branch}: ${blocked.length > 0 ? `issues ${formatIssues(blocked)} labelled ${config.labels.blocked}` : `no issue labelled ${config.labels.blocked}`}.`,
+    );
   }
 
   // What the theme's open issues wait for, by the predecessor rule.
@@ -1957,7 +2009,7 @@ export async function runSupervisor(
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
     runLog.append({ type: "loop-end", outcome });
-    batchReason = closeEmptyDraft();
+    batchReason = closeEmptyDraft(ok);
     if (ok && !batchReason) readyBatchPr();
     // Themes left waiting for a merge are no finished backlog, whatever the
     // last theme's own end was.
@@ -2211,14 +2263,13 @@ export async function runSupervisor(
     exit(0);
   }
 
-  // With the webhook on and work on the branch, the harness keeps the batch
-  // PR: a draft opens now, so the webhook reports it from the first event
-  // on. An open PR of the branch (a resumed batch) is the batch PR already.
-  // Without the webhook the agent opens the PR with its first issue, as it
-  // always did. Every step is bookkeeping: a failure is logged, and the
-  // agent opens the PR instead.
+  // With work on the branch the harness keeps the batch PR, webhook or not:
+  // a draft opens now, so the PR exists from the first event on (and the
+  // webhook, when one is set, reports it). An open PR of the branch (a
+  // resumed batch) is the batch PR already. Every step is bookkeeping: a
+  // failure is logged, and the agent opens the PR with its first issue.
   function openBatchPr(): void {
-    if (!config.webhook || !(theme || (openAtStart !== undefined && openAtStart > 0))) return;
+    if (!(theme || (openAtStart !== undefined && openAtStart > 0))) return;
     trackPr = true;
     batchPr = findBatchPr(ghBatch, branch);
     if (!batchPr) openBatchDraft();

@@ -3710,45 +3710,101 @@ test("the draft PR opens before the first iteration, gets each Closes line, and 
   assert.match(prompt, /The harness opened this branch's PR #9 as a draft/);
 });
 
-test("without a webhook, or without a backlog, no branch, commit or PR is made and the prompt is the old one", async () => {
-  const noHook = makeRepoRoot();
-  const noHookCalls: string[][] = [];
+test("without a webhook the harness still opens the draft PR, keeps its Closes lines and marks it ready after a good end", async () => {
+  const root = makeRepoRoot();
+  const ghCalls: string[][] = [];
+  const posted: Posted[] = [];
+  let createdBeforeAgent = false;
+  let calls = 0;
   await assert.rejects(
-    runSupervisor(makeConfig(noHook, 1).config, noHook, {
+    runSupervisor(makeConfig(root, 1).config, root, {
       ...baseDeps,
+      fetch: captureFetch(posted),
       gh: () => {},
-      ghOutput: batchGh(noHookCalls),
-      commitMessage: () => "RALPH: x\n\nCloses #3",
-      runAgent: async () => ({ ...okResult(), commits: [{ sha: "a1" }] }),
+      ghOutput: batchGh(ghCalls),
+      commitMessage: (sha) =>
+        ({ a1: "RALPH: x\n\nCloses #3", b2: "RALPH: y\n\nCloses #4" })[sha] ?? "",
+      runAgent: async () => {
+        calls++;
+        if (calls === 1) {
+          createdBeforeAgent = ghCalls.some(isPrCall("create"));
+          return { ...issueDoneResult(), commits: [{ sha: "a1" }] };
+        }
+        return { ...okResult(), commits: [{ sha: "b2" }] };
+      },
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
-  assert.equal(writesToGitHub(noHookCalls), false);
-  assert.ok(!noHookCalls.some((c) => c.join(" ").startsWith("pr list --head")));
-  const oldPrompt = readFileSync(join(noHook, ".sandcastle/prompt.generated.md"), "utf8");
-  assert.ok(oldPrompt.includes("   - If no open PR exists for this branch, create one"));
-  assert.doesNotMatch(oldPrompt, /The harness (opened|tracks)/);
+  assert.equal(createdBeforeAgent, true);
+  const create = ghCalls.find(isPrCall("create")) ?? [];
+  assert.ok(create.includes("--draft"));
+  assert.ok(create.includes("test/supervisor-batch"));
+  assert.deepEqual(
+    ghCalls.filter(isPrCall("edit")).map((c) => c.at(-1)),
+    ["Autonomous implementation\n\nCloses #3", "Autonomous implementation\n\nCloses #3\nCloses #4"],
+  );
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), [["pr", "ready", "9"]]);
+  const prompt = readFileSync(join(root, ".sandcastle/prompt.generated.md"), "utf8");
+  assert.match(prompt, /The harness opened this branch's PR #9 as a draft/);
+  assert.deepEqual(posted, [], "no webhook, nothing is posted");
+});
 
+test("without a backlog no branch, commit or PR is made and the prompt is the old one", async () => {
   const empty = makeRepoRoot();
   const emptyCalls: string[][] = [];
   const base = batchGh(emptyCalls);
-  await withHookSecret(() =>
-    assert.rejects(
-      runSupervisor(webhookConfig(empty).config, empty, {
-        ...baseDeps,
-        ...hookDeps,
-        gh: () => {},
-        ghOutput: (args) => (args[0] === "issue" ? "0" : base(args)),
-        runAgent: async () => okResult(),
-      }),
-      (e: unknown) => e instanceof ExitError && e.code === 0,
-    ),
+  await assert.rejects(
+    runSupervisor(makeConfig(empty, 1).config, empty, {
+      ...baseDeps,
+      gh: () => {},
+      ghOutput: (args) => (args[0] === "issue" ? "0" : base(args)),
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.equal(writesToGitHub(emptyCalls), false);
-  assert.doesNotMatch(
-    readFileSync(join(empty, ".sandcastle/prompt.generated.md"), "utf8"),
-    /The harness (opened|tracks)/,
+  const oldPrompt = readFileSync(join(empty, ".sandcastle/prompt.generated.md"), "utf8");
+  assert.ok(oldPrompt.includes("   - If no open PR exists for this branch, create one"));
+  assert.doesNotMatch(oldPrompt, /The harness (opened|tracks)/);
+});
+
+test("the start prunes the logs of earlier runs and names its own run as running", async () => {
+  const root = makeRepoRoot();
+  const seen: { dir: string; running?: string[]; maxAgeMonths?: number }[] = [];
+  await assert.rejects(
+    runSupervisor(makeConfig(root, 1).config, root, {
+      ...baseDeps,
+      pruneLogs: (dir, options) => {
+        seen.push({ dir, running: options?.running, maxAgeMonths: options?.maxAgeMonths });
+        return { compressed: ["a.log"], removed: [], failed: [] };
+      },
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
   );
+  const loop = String(runRecords(root)[0].loop);
+  assert.deepEqual(seen, [
+    { dir: join(root, ".sandcastle/logs"), running: [loop], maxAgeMonths: 12 },
+  ]);
+});
+
+test("a log pruning that throws does not stop the loop", async () => {
+  const root = makeRepoRoot();
+  let ran = 0;
+  await assert.rejects(
+    runSupervisor(makeConfig(root, 1).config, root, {
+      ...baseDeps,
+      pruneLogs: () => {
+        throw new Error("EACCES");
+      },
+      runAgent: async () => {
+        ran++;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(ran, 1);
 });
 
 test("a stop leaves the draft a draft", async () => {
@@ -3998,6 +4054,97 @@ test("a batch that ends empty closes the draft it opened, keeps the branch and s
     /^Empty batch: backlog\/issue-3 has no change against main\. The agent left the theme without a commit/,
   );
   assert.ok(String(summary.zprava).endsWith(String(summary.duvod)));
+});
+
+const blockCalls = (calls: string[][]) =>
+  calls.filter((c) => c[0] === "issue" && (c[1] === "edit" || c[1] === "comment"));
+
+test("a theme that ends with no code change blocks each of its open issues with the reason", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  const posted: Posted[] = [];
+  // Tracking issue #10 lists #3, #4 and #5; #5 is closed, so it is not ready.
+  const backlog: Backlog = {
+    ready: [{ number: 3 }, { number: 4 }],
+    tracking: [{ number: 10, body: "- #3\n- #4\n- #5" }],
+  };
+  await withHookSecret(() =>
+    unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...hookDeps,
+          fetch: captureFetch(posted),
+          gh: () => {},
+          ghOutput: batchGhWith(ghCalls, [
+            ["pr list --state open", "[]"],
+            ["api repos/{owner}/{repo}/compare/main...backlog/tracking-10", "0"],
+          ]),
+          backlog: () => backlog,
+          commitMessage: () => "",
+          runAgent: async () => okResult(),
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    ),
+  );
+  const close = ghCalls.find(isPrCall("close")) ?? [];
+  assert.deepEqual(close.slice(0, 3), ["pr", "close", "9"]);
+  assert.match(close[4], /The branch stays, and the theme's open issues get `agent-blocked`\.$/);
+  const duvod = String(summaryOf(posted).duvod);
+  assert.match(duvod, /^Empty batch: backlog\/tracking-10 has no change against main\./);
+  const comment =
+    "The harness worked on this issue's theme (`backlog/tracking-10`) and the theme ended with no code change, " +
+    `so it added \`agent-blocked\` and no run takes the issue. ${duvod} Remove the label to have it taken again.`;
+  assert.deepEqual(blockCalls(ghCalls), [
+    ["issue", "edit", "3", "--add-label", "agent-blocked"],
+    ["issue", "comment", "3", "--body", comment],
+    ["issue", "edit", "4", "--add-label", "agent-blocked"],
+    ["issue", "comment", "4", "--body", comment],
+  ]);
+  assert.deepEqual(ghCalls.filter(isPrCall("ready")), []);
+});
+
+test("a theme with a code change blocks no issue", async () => {
+  const { ghCalls } = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_ISSUE_3, "4"],
+    ],
+  );
+  assert.deepEqual(blockCalls(ghCalls), []);
+});
+
+test("an empty theme that was stopped keeps its issues ready: only a theme the agent ended is blocked", async () => {
+  const root = makeRepoRoot();
+  const { config } = webhookConfig(root);
+  const ghCalls: string[][] = [];
+  await withHookSecret(() =>
+    unpinned(() =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          ...hookDeps,
+          gh: () => {},
+          ghOutput: batchGhWith(ghCalls, [
+            ["pr list --state open", "[]"],
+            [COMPARE_ISSUE_3, "0"],
+          ]),
+          backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+          commitMessage: () => "",
+          // maxRuns is 1: a run without COMPLETE ends the loop as stopped.
+          runAgent: async () => incompleteResult(),
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 1,
+      ),
+    ),
+  );
+  assert.equal(ghCalls.filter(isPrCall("close")).length, 1);
+  assert.deepEqual(blockCalls(ghCalls), []);
+  const close = ghCalls.find(isPrCall("close")) ?? [];
+  assert.match(close[4], /the theme's open issues stay ready for a later start\./);
 });
 
 test("an empty batch names what its issues wait for", async () => {

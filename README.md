@@ -188,7 +188,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `hostPreStartTimeoutSeconds` | `600` | Each `hostPreStart` command is killed after this long together with everything it started, and `start` stops with the last 30 lines of its output |
 | `hostPostStop` | `[]` | Host commands run once when the loop ends, whatever ended it (`complete`, any `stopped`, `stop`, Ctrl-C), so a stack `hostPreStart` brought up does not stay up for weeks: `["supabase stop"]`, `["docker compose -f .sandcastle/scratch-db.yml down"]`. Same environment and output capture as `hostPreStart`. A failure never changes the outcome of the batch: the last 30 lines go to `loop.log` (or the `stop` terminal) and `notify` gets `host-post-stop-failed` (unless `notifyEvents` leaves it out) |
 | `hostPostStopTimeoutSeconds` | `600` | Each `hostPostStop` command is killed after this long together with everything it started |
-| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing), `priority` (default `priority`, added by a human: the issue goes first in the batch plan), `needsTriage` (default `needs-triage`, on the issues the harness files for review findings outside a PR's diff; created when missing) |
+| `labels` | see above | `ready`, `tracking`, `humanOnly`, `blocked` (default `agent-blocked`, added by the harness to a stuck issue and to the open issues of a theme the agent ended with no code change), `agent` (on every PR the loop opens), `closedByAgent` (on every issue it closes), `needsHuman` (default `needs-human`, added by a human to stop the merge pass on a PR; the harness never adds it, the batch summary lists PRs that carry it; created when missing), `priority` (default `priority`, added by a human: the issue goes first in the batch plan), `needsTriage` (default `needs-triage`, on the issues the harness files for review findings outside a PR's diff; created when missing) |
 | `pricing` | `{}` | Token prices per model id, USD per million tokens (`{ "input": 2, "output": 10, "cacheWrite"?: 2.5, "cacheRead"?: 0.2 }`), overriding the built-in table — see Usage and cost |
 | `commitPrefix` | `RALPH` | Commit message prefix |
 | `trustedAuthors` | people with write access (private repo), else repo owner | GitHub logins whose issue bodies and comments the agent and the reviewer see; the agent's own login is always added. Unset, resolved with `gh` at start: in a private repo the people with write access to it (write, maintain or admin, from a collaborator invite, a team, the organisation's base permission or organisation ownership; read-only and triage users are not trusted, as they could steer an agent that pushes), in a public or internal repo the repo owner (an organisation owner writes no comments, so a public org repo sets this). Set, the list replaces that default. Apps and bots are trusted only when listed. Other authors' text is left out and counted — see Prompt |
@@ -361,8 +361,7 @@ finished theme's own PR is still marked ready for review.
 
 ### Batch PR
 
-Without `webhook`, the agent opens the batch PR with its first issue. With
-`webhook` set, the harness keeps the PR of every theme instead:
+The harness keeps the PR of every theme, with or without `webhook`:
 
 - It opens the PR as a draft before the first iteration (label
   `labels.agent`, title `chore(sandcastle): batch <branch>`). An open PR of
@@ -387,10 +386,16 @@ Without `webhook`, the agent opens the batch PR with its first issue. With
   stays. The reason (what the theme's issues wait for, or that the agent
   left them without a commit) goes into the `batch-summary` message and its
   `duvod` field. A resumed PR, one this start did not open, is left alone.
+- When that batch is a theme the agent ended itself (`batch-summary` with
+  `ok`), every issue of the theme that is still workable gets
+  `labels.blocked` and a comment with the same reason, so no later start
+  takes the theme again with the same result. Remove the label to have the
+  issue taken again. A batch that was stopped or failed (a signal,
+  `maxRuns`, `maxHours`, a rejected token) leaves its issues ready.
 
 Every step is bookkeeping: a `gh` or `git` failure (60 s timeout each) is
-logged with gh's error text and the agent opens the PR as it would without
-the webhook. Repos whose CI skips draft PRs get no checks on the batch PR
+logged with gh's error text and the agent opens the PR with its first
+issue. Repos whose CI skips draft PRs get no checks on the batch PR
 until it is marked ready, so a review phase during the batch sees none.
 
 ### Iteration bounds
@@ -853,8 +858,7 @@ comes first, so an interrupted theme goes on on its branch. `start` and
 
 ### Webhook
 
-With `webhook` set, the batch PR opens as a draft at start (see Batch PR),
-and the supervisor also POSTs every lifecycle event as JSON
+With `webhook` set, the supervisor POSTs every lifecycle event as JSON
 to `webhook.url`, plus a `heartbeat` every 10 minutes while the loop runs
 (limit waits and backoffs included; the timer stops when the loop ends). The
 heartbeat goes to the webhook only, never to the `notify` command. A post
@@ -898,7 +902,7 @@ application/json`. The body:
 | `plan` | the batch plan of the last theme choice, one line (`1. backlog/issue-586 (#586; priority) 2. ...`); left out before the first choice and on a start without themes |
 | `plan_duvod` | why the plan has this order: the model's reason, or the rules |
 | `ceka_na_pr` | numbers of the unmerged PRs the remaining themes wait for; only on the `needs-human` that ends such a loop and on its `batch-summary` |
-| `duvod` | `batch-summary` only: why the batch ended empty and its draft PR was closed; left out otherwise |
+| `duvod` | `batch-summary` only: why the batch ended empty and its draft PR was closed (the comment on the issues it blocked says the same); left out otherwise |
 | `cas` | ISO time of the event |
 
 Posts go out one at a time in the order of the events, so a heartbeat never
@@ -1246,8 +1250,20 @@ session.
   nothing for it. A session whose transcript sandcastle did not capture has
   no `transcript` and no `claudeCodeVersion`.
 
-Nothing prunes `.sandcastle/logs/`; a transcript is a few MB at most. Writing
-the record never stops the loop: a failed write logs one line in `loop.log`.
+- **Retention.** Every loop start tidies the logs of earlier runs in
+  `.sandcastle/logs/`: the agent logs (`<branch>-<loop>-<name>.log`) and the
+  files under `sessions/<loop>/` are gzipped in place (`.log.gz`,
+  `.jsonl.gz`; `agentLog` and `transcript` in the record keep the name
+  without `.gz`) once the run is over, and removed when the run started more
+  than 12 months ago. A run is over when its last record in `runs.jsonl` is
+  `loop-end`, or when none of its logs changed for 24 hours; the starting
+  loop's own logs are never touched. `runs.jsonl`, `prompts/`, `loop.log`,
+  `egress.log` and any file without a loop id in its name stay as they are.
+  The start logs one line with the counts; a failure is logged and the loop
+  goes on.
+
+Writing the record never stops the loop: a failed write logs one line in
+`loop.log`.
 
 Outcomes stay on GitHub and are joined by `issue` and `prs`, and by the
 `branch` of the session (merged or not, `Regression of #<PR>`, `Scope cut of #<PR>`, `needs-human` set by a human,

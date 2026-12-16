@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 
-// With the loop webhook on and a backlog at start, the batch PR is the
-// harness's, not the agent's first issue's: a draft opens when the batch
-// starts, so the PR and its URL exist from the first event on (the webhook
-// carries it), every finished issue adds its `Closes #<n>` line, and after a
+// With a backlog at start, the batch PR is the harness's, not the agent's
+// first issue's: a draft opens when the batch starts, so the PR and its URL
+// exist from the first event on (the webhook, when one is set, carries it),
+// every finished issue adds its `Closes #<n>` line, and after a
 // batch that ended well the draft is marked ready for review (a resumed one
 // only when it carries the agent label). GitHub refuses a PR without commits, so a new batch branch starts
 // with an empty commit on mainBranch, made through the API. Every call goes
@@ -318,4 +318,35 @@ export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
   if (!view.isDraft || !/\bcloses\s+#\d+/i.test(body)) return false;
   gh(["pr", "ready", String(pr)]);
   return true;
+}
+
+/**
+ * Adds `label` to each issue and leaves `comment` on it; returns the issues
+ * labelled. An issue gh refuses is reported through `failed` and the rest
+ * goes on; the comment goes only to an issue that got the label, and a
+ * comment that fails leaves the issue labelled.
+ */
+export function blockIssues(
+  gh: Gh,
+  issues: number[],
+  label: string,
+  comment: string,
+  failed: (issue: number, reason: string) => void,
+): number[] {
+  const blocked: number[] = [];
+  for (const issue of issues) {
+    try {
+      gh(["issue", "edit", String(issue), "--add-label", label]);
+    } catch (e) {
+      failed(issue, (e as Error).message);
+      continue;
+    }
+    blocked.push(issue);
+    try {
+      gh(["issue", "comment", String(issue), "--body", comment]);
+    } catch (e) {
+      failed(issue, (e as Error).message);
+    }
+  }
+  return blocked;
 }

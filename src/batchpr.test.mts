@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  blockIssues,
   createBatchBranch,
   createDraftPr,
   dropFalseClosesOfBatchPr,
@@ -402,4 +403,51 @@ test("dropFalseClosesOfBatchPr throws when the PR cannot be read", () => {
     () => dropFalseClosesOfBatchPr(gh, 12, { label: "agent", branch: "b", own: true }),
     /HTTP 502/,
   );
+});
+
+test("blockIssues labels every issue and comments why", () => {
+  const { gh, calls } = fakeGh([
+    ["issue edit", ""],
+    ["issue comment", ""],
+  ]);
+  const failed: string[] = [];
+  const blocked = blockIssues(gh, [3, 4], "agent-blocked", "No code change.", (issue, reason) =>
+    failed.push(`${issue}: ${reason}`),
+  );
+  assert.deepEqual(blocked, [3, 4]);
+  assert.deepEqual(failed, []);
+  assert.deepEqual(calls, [
+    ["issue", "edit", "3", "--add-label", "agent-blocked"],
+    ["issue", "comment", "3", "--body", "No code change."],
+    ["issue", "edit", "4", "--add-label", "agent-blocked"],
+    ["issue", "comment", "4", "--body", "No code change."],
+  ]);
+});
+
+test("blockIssues goes on after an issue gh refuses, and comments only on a labelled one", () => {
+  const { gh, calls } = fakeGh([
+    ["issue edit 3", new Error("'agent-blocked' not found")],
+    ["issue edit 4", ""],
+    ["issue comment", ""],
+  ]);
+  const failed: string[] = [];
+  const blocked = blockIssues(gh, [3, 4], "agent-blocked", "No code change.", (issue, reason) =>
+    failed.push(`${issue}: ${reason}`),
+  );
+  assert.deepEqual(blocked, [4]);
+  assert.deepEqual(failed, ["3: 'agent-blocked' not found"]);
+  assert.ok(!calls.some((c) => c[1] === "comment" && c[2] === "3"));
+});
+
+test("blockIssues counts an issue as blocked when only its comment fails", () => {
+  const { gh } = fakeGh([
+    ["issue edit", ""],
+    ["issue comment", new Error("HTTP 502")],
+  ]);
+  const failed: string[] = [];
+  const blocked = blockIssues(gh, [3], "agent-blocked", "No code change.", (issue, reason) =>
+    failed.push(`${issue}: ${reason}`),
+  );
+  assert.deepEqual(blocked, [3]);
+  assert.deepEqual(failed, ["3: HTTP 502"]);
 });
