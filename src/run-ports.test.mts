@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runPaths } from "./run-dir.mts";
 import {
+  DB_NAME_ENV,
   DEFAULT_RUN_PORTS,
   expandRunEnv,
   portIsFree,
@@ -20,6 +22,7 @@ import {
   runEnv,
   runEnvFrom,
   runEnvShellLines,
+  runPortsStateDir,
   withRunEnv,
 } from "./run-ports.mts";
 import { writeStartMarker } from "./run-state.mts";
@@ -56,10 +59,10 @@ test("two runs never get the same port, in one repo or across repos", async () =
   const c = await reserveRunPorts(
     request(state, "r1", { project: "blog", repoRoot: "/repos/blog", tmux: "sandcastle-blog-r1" }),
   );
-  const used = [a, b, c].map((p) => [p.dbPort, p.dbPort + RUN_PORT_SLOT - 1] as const);
-  for (const [i, x] of used.entries())
-    for (const [j, y] of used.entries())
-      if (i !== j) assert.ok(x[1] < y[0] || y[1] < x[0], `${x} overlaps ${y}`);
+  // Slots of RUN_PORT_SLOT ports that do not overlap start at least that far apart.
+  const starts = [a, b, c].map((p) => p.dbPort).sort((x, y) => x - y);
+  assert.ok(Number(starts[1]) - Number(starts[0]) >= RUN_PORT_SLOT, starts.join(","));
+  assert.ok(Number(starts[2]) - Number(starts[1]) >= RUN_PORT_SLOT, starts.join(","));
 });
 
 test("a repo with a range of its own does not get ports another repo's run holds", async () => {
@@ -343,4 +346,37 @@ test("portIsFree sees a listener on the IPv6 loopback too", async (t) => {
     server.close();
     await once(server, "close");
   }
+});
+
+test("the registry is the user's, wherever the repo is; SANDCASTLE_STATE_DIR moves it", () => {
+  assert.equal(runPortsStateDir({ HOME: "/home/loop" }), "/home/loop/.cache/sandcastle/run-ports");
+  assert.equal(
+    runPortsStateDir({ HOME: "/home/loop", SANDCASTLE_STATE_DIR: "/tmp/state" }),
+    "/tmp/state",
+  );
+  // The database of a run is named after the project and the run.
+  assert.equal(runEnv("shop", "r7", { dbPort: 21022, portBase: 21023 })[DB_NAME_ENV], "shop-r7");
+});
+
+/** A repo in which run `runId` reserved the first ports and left the claim; then run r2 reserves, with nothing alive. */
+async function reserveAfter(runId: string, claim: string): Promise<[number, number | undefined]> {
+  const state = stateDir();
+  const root = mkdtempSync(join(tmpdir(), "run-ports-claim-"));
+  await reserveRunPorts(request(state, runId, { repoRoot: root }));
+  // Where the run's claim is (run-dir.mts), which run-ports.mts names on its own.
+  const file = join(root, runPaths("shop", runId).claim);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, claim);
+  const next = await reserveRunPorts(request(state, "r2", { repoRoot: root, alive: () => false }));
+  return [next.dbPort, reservedRunPorts({ repoRoot: root, runId, stateDir: state })?.dbPort];
+}
+
+test("a dead run whose hostPostStop failed or never finished keeps its ports: its stack may still be up on them", async () => {
+  // The next run gets the second slot, and the dead run's reservation stays.
+  assert.deepEqual(await reserveAfter("r1", "failed\n"), [21011, 21000]);
+  assert.deepEqual(await reserveAfter("r1", "running 2147483646\n"), [21011, 21000]);
+  // Run r0's claim is in the shared logs.
+  assert.deepEqual(await reserveAfter("r0", "failed\n"), [21011, 21000]);
+  // A stack that came down holds nothing.
+  assert.deepEqual(await reserveAfter("r1", "done\n"), [21000, undefined]);
 });

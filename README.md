@@ -913,7 +913,7 @@ cleanup does, once the run is over:
 ```
 
 `--run` cleans one run. `--orphans` cleans every numbered run of this clone
-that has a folder or a network and nothing alive: after a crash, a
+that has a folder, a network or ports in the registry and nothing alive: after a crash, a
 `kill -9`, a reboot. Run `r0` is cleaned only by `--run r0`, never as an
 orphan, and its directory (`.sandcastle/`) is never removed.
 
@@ -921,8 +921,9 @@ A run that is going on is refused (exit 75, nothing removed). It is going
 on while a launcher is starting it, while its tmux session exists, or while
 the supervisor in its `resources.json` is alive. A start is known by two
 notes in `.sandcastle/logs/starts/`: `<run>.pending.json`, which
-`bootstrap.sh` (for a `start` or `run` with `--run-id`) and then the
-launcher write before they wait for the update lock, and the start marker
+`bootstrap.sh` (for a `start`, or a `run` with its `--run-id`) and the launcher write before they wait for the update lock
+(a second start of the same run leaves the first one's note alone), and the
+start marker
 `<run>.json` it writes under that lock (it may be in `hostPreStart`, with
 ports reserved and no session yet). For every process the pid and its start
 time must match, so another process that got the pid later does not count.
@@ -974,10 +975,19 @@ this holds:
 
 A `hostPostStop` that failed or timed out, in the cleanup or at the run's
 own end, leaves `failed` in the run's claim file. The next cleanup runs the
-commands again, and the ports and the folder stay until they succeed. When
-the run's folder is gone while its ports are still on record, the cleanup
-puts the folder back for the claim, so the commands run before the ports are
-let go.
+commands again, and the ports and the folder stay until they succeed; the
+registry keeps the ports of such a run, and of one whose `hostPostStop` was
+cut off, away from other starts. When the run's folder is gone while its
+ports are still on record, the cleanup puts the folder back with the ports
+in it (`ports.json`) and the claim, so the commands run before the ports are
+let go and the next call finds the stack again. A claim that did not end
+well in a run with no ports on record is reported in `left`: the stack
+cannot be named, take it down by hand and remove the claim file.
+
+While the commands run the claim holds `running <pid> <start time of the
+process>`; the same pid started at another time (after a reboot) has
+abandoned it. A claim without the start time counts on its live pid for an
+hour.
 
 A container of the Sandcastle library that is neither on the run's network,
 nor on its record, nor mounting its clone is not the run's. With

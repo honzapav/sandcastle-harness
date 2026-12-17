@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   appendFileSync,
@@ -335,6 +335,13 @@ test("cleanup with bad arguments exits 1 and prints no JSON", () => {
   assert.match(result.stderr, /cleanup needs --run <id> or --orphans/);
 });
 
+/** The JSON file once it is there, waited for while the process lives; throws when it never came. */
+async function noteWhile(child: ChildProcess, path: string): Promise<Record<string, unknown>> {
+  for (let i = 0; i < 100 && !existsSync(path) && child.exitCode === null; i++)
+    await new Promise((r) => setTimeout(r, 50));
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
 test("a start says it has begun before it waits for the update lock, and takes the note back when it ends", async () => {
   const root = repo(valid);
   const lock = acquireDirLock(join(root, UPDATE_LOCK_PATH));
@@ -350,13 +357,9 @@ test("a start says it has begun before it waits for the update lock, and takes t
       stdio: "ignore",
     });
     const exited = once(child, "exit");
-    let seen: { runId: string; pid: number } | undefined;
-    for (let i = 0; i < 100 && !seen && child.exitCode === null; i++) {
-      await new Promise((r) => setTimeout(r, 50));
-      if (existsSync(pending)) seen = JSON.parse(readFileSync(pending, "utf8"));
-    }
-    assert.equal(seen?.runId, "r7");
-    assert.equal(seen?.pid, child.pid);
+    const seen = await noteWhile(child, pending);
+    assert.equal(seen.runId, "r7");
+    assert.equal(seen.pid, child.pid);
     await exited;
     assert.equal(existsSync(pending), false);
   } finally {

@@ -14,7 +14,7 @@ import { MainTreeError } from "./main-tree.mts";
 import { assertRunNames } from "./run-dir.mts";
 import { RunIdError } from "./run-id.mts";
 import { RunPortsError } from "./run-ports.mts";
-import { LockLostError, LockTimeoutError } from "./update-lock.mts";
+import { type DirLock, LockLostError, LockTimeoutError, UPDATE_LOCK_ENV } from "./update-lock.mts";
 
 // What `start` and `check` do while they hold the update lock
 // (update-lock.mts): bring the shared clone to origin/<main> and the harness
@@ -128,7 +128,6 @@ function refuseStart(steps: UpdateSteps, active: ActiveRun[]): void {
 }
 
 export function updateSharedClone(steps: UpdateSteps): void {
-  const { config, reexec, log } = steps;
   steps.assertHeld();
   handOverIfReplaced(steps);
   const active = steps.activeRuns();
@@ -139,44 +138,58 @@ export function updateSharedClone(steps: UpdateSteps): void {
   // Runs right before the install is compared, so the pin is the one just
   // pulled. When only the checkout moved, the same launcher is started again
   // so config.json is read from the pulled tree, not the one this process
-  // loaded before the pull.
+  // loaded before the pull. That hand-over does not touch the install, so it
+  // happens under running runs too.
   const pulled = steps.checkMainTree(() => steps.assertHeld());
   const state = steps.installState();
-  const stale = state !== null && installIsStale(state, config.harnessUpdates);
+  const stale = state !== null && installIsStale(state, steps.config.harnessUpdates);
+  const reread = (): void => {
+    if (pulled && !steps.reexec) steps.handOver("self", "Pulled new commits");
+  };
   if (active.length > 0) {
-    // The hand-over to the same launcher does not touch the install.
-    if (pulled && !reexec) steps.handOver("self", "Pulled new commits");
-    if (state?.runningFromInstall)
-      log(
-        `Runs of this repo are going on (${describeRuns(active)}): the harness stays at v${state.installed} until they end.`,
-      );
-    const until = `it is installed by the first start after every run of this repo has ended (going on: ${describeRuns(active)})`;
-    if (stale)
-      log(
-        `${UPDATE_PENDING} ${SANDCASTLE_PACKAGE_PATH} pins harness v${state.pinned}, the installed harness is v${state.installed}; ${until}.`,
-      );
-    else {
-      const release = steps.pendingRelease();
-      if (release !== null)
-        log(
-          `${UPDATE_PENDING} harness v${release} is released, the installed harness is v${state?.installed}; ${until}.`,
-        );
-    }
-    return;
-  }
-  if (!stale) {
-    if (pulled && !reexec) steps.handOver("self", "Pulled new commits");
+    reread();
+    reportPending(steps, active, stale ? state : null, state);
+  } else if (stale) reinstall(steps, state);
+  else {
+    reread();
     steps.followLatestRelease();
-    return;
   }
+}
+
+/** Under runs nothing is installed; says what waits for them to end. */
+function reportPending(
+  steps: UpdateSteps,
+  active: ActiveRun[],
+  stale: HarnessInstallState | null,
+  state: HarnessInstallState | null,
+): void {
+  const runs = describeRuns(active);
+  if (state?.runningFromInstall)
+    steps.log(
+      `Runs of this repo are going on (${runs}): the harness stays at v${state.installed} until they end.`,
+    );
+  const until = `it is installed by the first start after every run of this repo has ended (going on: ${runs})`;
+  const release = stale ? null : steps.pendingRelease();
+  if (stale)
+    steps.log(
+      `${UPDATE_PENDING} ${SANDCASTLE_PACKAGE_PATH} pins harness v${stale.pinned}, the installed harness is v${stale.installed}; ${until}.`,
+    );
+  else if (release !== null)
+    steps.log(
+      `${UPDATE_PENDING} harness v${release} is released, the installed harness is v${state?.installed}; ${until}.`,
+    );
+}
+
+/** `npm ci` to the pin just pulled, then the installed copy takes over. */
+function reinstall(steps: UpdateSteps, state: HarnessInstallState): void {
   const mismatch = `${SANDCASTLE_PACKAGE_PATH} pins harness v${state.pinned}, the installed harness is v${state.installed}`;
   // A lockfile that still resolves the old sha leaves the install stale after
   // `npm ci`; that needs the regenerate step from README/Upgrade.
   const regenerate =
     `${mismatch} even after npm ci: the lockfile still resolves the old commit. Regenerate it:\n` +
     `  (cd ${SANDCASTLE_DIR} && rm -rf package-lock.json node_modules && npm install) and commit package.json + package-lock.json.`;
-  if (reexec) throw new InstallError(regenerate);
-  log(`${mismatch}; running npm ci in ${SANDCASTLE_DIR}.`);
+  if (steps.reexec) throw new InstallError(regenerate);
+  steps.log(`${mismatch}; running npm ci in ${SANDCASTLE_DIR}.`);
   steps.assertHeld();
   const status = steps.npmCi();
   if (status !== 0)
@@ -251,4 +264,27 @@ export function exitCodeFor(error: unknown): number | undefined {
   )
     return 1;
   return undefined;
+}
+
+/**
+ * Runs `run`, the launcher handed over to, with the update lock this process
+ * holds. A launcher that takes a handed lock gets its generation in the
+ * environment `run` is given, and this process stays the holder on record
+ * while it waits; for any other launcher the lock is let go first, since it
+ * would wait for it. Afterwards the lock is let go in any case: the copy may
+ * have ended before it did.
+ */
+export function handOverWithLock<T>(
+  lock: DirLock | undefined,
+  adopts: boolean,
+  run: (lockEnv: Record<string, string>) => T,
+): T {
+  if (lock === undefined) return run({});
+  const pass = adopts && lock.held();
+  if (!pass) lock();
+  try {
+    return run(pass ? { [UPDATE_LOCK_ENV]: String(lock.generation) } : {});
+  } finally {
+    lock();
+  }
 }

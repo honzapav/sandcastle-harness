@@ -11,7 +11,7 @@ import type { HarnessConfig } from "./config.mts";
 
 export class MainTreeError extends Error {}
 
-export const FETCH_TIMEOUT_MS = 120_000;
+const FETCH_TIMEOUT_MS = 120_000;
 
 // Git on the loop machine runs without hooks and fsmonitor (agentrepo.mts).
 function git(args: string[], cwd: string): string {

@@ -12,6 +12,7 @@ import { RunIdError } from "./run-id.mts";
 import { RunPortsError } from "./run-ports.mts";
 import {
   exitCodeFor,
+  handOverWithLock,
   InstallError,
   launcherAdoptsLock,
   RetryableStartError,
@@ -20,7 +21,12 @@ import {
   updateForUnreadableConfig,
   updateSharedClone,
 } from "./start-update.mts";
-import { LockLostError, LockTimeoutError } from "./update-lock.mts";
+import {
+  acquireDirLock,
+  LockLostError,
+  LockTimeoutError,
+  UPDATE_LOCK_ENV,
+} from "./update-lock.mts";
 
 // The part of a start that runs holding the update lock, with every effect
 // replaced by a recorder: what it does, in which order, and what it refuses.
@@ -368,4 +374,36 @@ test("a dispatched start checks what the live runs work under the lock, before i
   const plain = steps({ activeRuns: () => [running("r4")] });
   updateSharedClone(plain.steps);
   assert.ok(plain.calls.includes("mark"));
+});
+
+test("a hand-over passes the held lock to a launcher that takes it, lets it go first for one that does not, and lets it go afterwards either way", () => {
+  const lockDir = (): string => join(mkdtempSync(join(tmpdir(), "hand-over-")), "lock");
+
+  const passed = acquireDirLock(lockDir());
+  const seen = handOverWithLock(passed, true, (env) => ({ env, held: passed.held() }));
+  assert.deepEqual(seen, { env: { [UPDATE_LOCK_ENV]: String(passed.generation) }, held: true });
+  assert.equal(passed.held(), false);
+
+  const older = acquireDirLock(lockDir());
+  assert.deepEqual(
+    handOverWithLock(older, false, (env) => ({ env, held: older.held() })),
+    { env: {}, held: false },
+  );
+
+  // The copy threw (or ended) without letting go: the lock is free all the same.
+  const failed = acquireDirLock(lockDir());
+  assert.throws(
+    () =>
+      handOverWithLock(failed, true, () => {
+        throw new Error("spawn failed");
+      }),
+    /spawn failed/,
+  );
+  assert.equal(failed.held(), false);
+
+  // No lock held (a command that never took it): nothing to pass.
+  assert.deepEqual(
+    handOverWithLock(undefined, true, (env) => env),
+    {},
+  );
 });

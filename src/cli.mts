@@ -120,6 +120,7 @@ import {
 } from "./secretstore.mts";
 import {
   exitCodeFor,
+  handOverWithLock,
   launcherAdoptsLock,
   RETRYABLE_EXIT_CODE,
   UPDATE_PENDING,
@@ -452,22 +453,16 @@ function handOver(launcher: string, reason: string): never {
   }
   console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
   removeStartMarker?.();
-  const lock = heldLock;
-  const pass = lock?.held() === true && launcherAdoptsLock(launcher);
-  if (!pass) lock?.();
-  const rerun = spawnSync(launcher, process.argv.slice(2), {
-    stdio: "inherit",
-    env: {
-      ...process.env,
-      [REEXEC_ENV]: "1",
-      ...(pass ? { [UPDATE_LOCK_ENV]: String(lock?.generation) } : {}),
-    },
+  const ended = handOverWithLock(heldLock, launcherAdoptsLock(launcher), (lockEnv) => {
+    const rerun = spawnSync(launcher, process.argv.slice(2), {
+      stdio: "inherit",
+      env: { ...process.env, [REEXEC_ENV]: "1", ...lockEnv },
+    });
+    return { status: rerun.status, signal: rerun.signal };
   });
-  // A copy that ended before it let go of the lock.
-  lock?.();
   // Killed before it answered: the reply is this launcher's to give.
-  if (rerun.status === null && JSON_MODE) throw handOverEnded(rerun.signal);
-  process.exit(rerun.status ?? 1);
+  if (ended.status === null && JSON_MODE) throw handOverEnded(ended.signal);
+  process.exit(ended.status ?? 1);
 }
 
 function requiredTools(config: HarnessConfig): string[] {
@@ -508,24 +503,24 @@ function checkDocker(config: HarnessConfig): void {
 
 function buildImageIfNeeded(config: HarnessConfig): void {
   const created = imageCreated(config.image);
-  const imageClaudeCode = created === null ? null : claudeCodeInImage(config.image);
-  const latestClaudeCode = created === null ? null : latestPublishedClaudeCode();
+  const claudeCode =
+    created === null
+      ? { image: null, latest: null }
+      : { image: claudeCodeInImage(config.image), latest: latestPublishedClaudeCode() };
   const reason = imageBuildReason({
     imageCreated: created,
     dockerfileModified: statSync(DOCKERFILE_PATH).mtime,
-    imageClaudeCode,
-    latestClaudeCode,
+    imageClaudeCode: claudeCode.image,
+    latestClaudeCode: claudeCode.latest,
   });
-  if (reason === "missing") buildImage(config, `Docker image ${config.image} is missing`);
-  else if (reason === "dockerfile-newer")
-    buildImage(config, `${DOCKERFILE_PATH} is newer than image ${config.image}`);
-  else if (reason === "claude-code-outdated") {
-    buildImage(
-      config,
-      `Image ${config.image} has Claude Code ${imageClaudeCode}, the latest is ${latestClaudeCode}`,
-      true,
-    );
-  }
+  if (reason === null) return;
+  const why = {
+    missing: `Docker image ${config.image} is missing`,
+    "dockerfile-newer": `${DOCKERFILE_PATH} is newer than image ${config.image}`,
+    "claude-code-outdated": `Image ${config.image} has Claude Code ${claudeCode.image}, the latest is ${claudeCode.latest}`,
+  };
+  // An outdated Claude Code sits in a cached layer: built without the cache.
+  buildImage(config, why[reason], reason === "claude-code-outdated");
 }
 
 // A newer model can need a newer Claude Code than the image was built with

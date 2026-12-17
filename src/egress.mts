@@ -52,23 +52,28 @@ export function hostPortName(value: string): string | undefined {
   return offset === 0 ? `$${PORT_BASE_ENV}` : `$${PORT_BASE_ENV}+${offset}`;
 }
 
+/** The variable a named port stands for and the offset after it; no variable for any other text. */
+function namedPortParts(port: string): { name: string | undefined; offset: number } {
+  const m = HOST_PORT_NAME_RE.exec(port) ?? [];
+  return { name: m[1] ?? m[2], offset: Number(m[3] ?? 0) };
+}
+
+function namedPort(port: string, env: Record<string, string>): number {
+  const { name, offset } = namedPortParts(port);
+  const base = Number(env[name ?? ""]);
+  if (Number.isInteger(base) && base >= 1) return base + offset;
+  throw new Error(
+    `egress.hostPorts names ${port}, but this start has no ${name ?? "such port"}: the run's ports are reserved only with perRunDatabase or --run-id`,
+  );
+}
+
 /**
  * egress.hostPorts with the run's ports filled in from its variables. Throws
  * when a named port has no value (the start reserved none), or when two
  * entries come out as the same port or as the proxy's own.
  */
 export function resolveHostPorts(ports: HostPort[], env: Record<string, string>): number[] {
-  const resolved = ports.map((port) => {
-    if (typeof port === "number") return port;
-    const m = HOST_PORT_NAME_RE.exec(port);
-    const name = m?.[1] ?? m?.[2];
-    const base = name === undefined ? Number.NaN : Number(env[name]);
-    if (!Number.isInteger(base) || base < 1)
-      throw new Error(
-        `egress.hostPorts names ${port}, but this start has no ${name ?? "such port"}: the run's ports are reserved only with perRunDatabase or --run-id`,
-      );
-    return base + Number(m?.[3] ?? 0);
-  });
+  const resolved = ports.map((port) => (typeof port === "number" ? port : namedPort(port, env)));
   if (new Set(resolved).size !== resolved.length)
     throw new Error(
       `egress.hostPorts lists a port twice once the run's ports are filled in: ${resolved.join(", ")}`,

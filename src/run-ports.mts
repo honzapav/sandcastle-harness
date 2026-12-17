@@ -2,7 +2,12 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { RUN_ID_ENV } from "./run-id.mts";
+import {
+  HOST_POST_STOP_CLAIM_FILE,
+  HOST_POST_STOP_CLAIM_PATH,
+  hostPostStopState,
+} from "./host.mts";
+import { DEFAULT_RUN_ID, RUN_ID_ENV } from "./run-id.mts";
 import { liveStartMarker, tmuxSessionAlive } from "./run-state.mts";
 import { acquireDirLock, type DirLockOptions } from "./update-lock.mts";
 
@@ -69,7 +74,7 @@ export interface PortHolder {
 }
 
 /** The record of a run's ports in its directory (`portsFile`). */
-export interface RunPortsRecord {
+interface RunPortsRecord {
   runId: string;
   dbName: string;
   dbPort: number;
@@ -172,6 +177,25 @@ function holderAlive(holder: PortHolder): boolean {
   );
 }
 
+/**
+ * A run that is over holds its ports on while its hostPostStop failed or
+ * never finished: the stack hostPreStart brought up may still listen on
+ * them, and a cleanup needs them to take it down. The claim is where
+ * run-dir.mts places it, which this module cannot import (run-dir.mts reads
+ * egress.mts, which reads this one); run-ports.test.mts holds the two together.
+ */
+function stackMayBeUp(holder: PortHolder): boolean {
+  const claim =
+    holder.runId === DEFAULT_RUN_ID
+      ? HOST_POST_STOP_CLAIM_PATH
+      : `.sandcastle/runs/${holder.runId}/${HOST_POST_STOP_CLAIM_FILE}`;
+  try {
+    return ["failed", "running", "abandoned"].includes(hostPostStopState(holder.repoRoot, claim));
+  } catch {
+    return false;
+  }
+}
+
 /** Per user: ports are the machine's, whichever repo asks. */
 export function runPortsStateDir(env: NodeJS.ProcessEnv = process.env): string {
   return (
@@ -187,20 +211,21 @@ function readRegistry(stateDir: string): PortHolder[] {
       reservations?: unknown;
     };
     if (!Array.isArray(parsed.reservations)) return [];
-    return parsed.reservations.filter(
-      (h): h is PortHolder =>
-        typeof h === "object" &&
-        h !== null &&
-        Number.isInteger((h as PortHolder).dbPort) &&
-        typeof (h as PortHolder).runId === "string" &&
-        typeof (h as PortHolder).repoRoot === "string" &&
-        typeof (h as PortHolder).tmux === "string",
-    );
+    return parsed.reservations.filter(isPortHolder);
   } catch {
     // No registry yet, or a torn one: nothing is known to be reserved, and
     // the bind check still refuses a port something listens on.
     return [];
   }
+}
+
+function isPortHolder(value: unknown): value is PortHolder {
+  if (typeof value !== "object" || value === null) return false;
+  const holder = value as Record<string, unknown>;
+  return (
+    Number.isInteger(holder.dbPort) &&
+    ["runId", "repoRoot", "tmux"].every((key) => typeof holder[key] === "string")
+  );
 }
 
 /** Written aside and renamed in, so a reader never sees half of it. */
@@ -272,7 +297,8 @@ async function slotIsFree(start: number, isFree: (port: number) => Promise<boole
 export async function reserveRunPorts(options: ReserveOptions): Promise<RunPorts> {
   const stateDir = options.stateDir ?? runPortsStateDir();
   const isFree = options.isFree ?? portIsFree;
-  const alive = options.alive ?? holderAlive;
+  const going = options.alive ?? holderAlive;
+  const alive = (holder: PortHolder): boolean => going(holder) || stackMayBeUp(holder);
   const { from, to } = options.range;
   mkdirSync(stateDir, { recursive: true });
   const release = acquireDirLock(join(stateDir, "lock"), options.lock);

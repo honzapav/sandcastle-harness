@@ -525,14 +525,17 @@ test("networkContainers lists the full ids of the containers attached to the net
   const foreign = "f".repeat(64);
   const calls: string[][] = [];
   let down = false;
+  const answers: Record<string, (target: string) => string> = {
+    "network inspect": () => net,
+    "ps -a": () => `${proxy}\n${agent}\n${foreign}`,
+    "container inspect": (target) =>
+      target === foreign ? "b".repeat(64) : `${"b".repeat(64)} ${net} `,
+  };
   const exec = async (args: string[]): Promise<string> => {
     calls.push(args);
     if (down) throw new Error("Cannot connect to the Docker daemon");
-    if (args[0] === "network" && args[1] === "inspect") return net;
-    if (args[0] === "ps") return `${proxy}\n${agent}\n${foreign}`;
-    if (args[0] === "container" && args[1] === "inspect")
-      return args.at(-1) === foreign ? "b".repeat(64) : `${"b".repeat(64)} ${net} `;
-    return "";
+    const answer = answers[`${args[0]} ${args[1]}`] as (target: string) => string;
+    return answer(args.at(-1) as string);
   };
   assert.deepEqual(await networkContainers("sandcastle-egress-shop-r7", exec), [proxy, agent]);
   assert.deepEqual(calls[1], [
@@ -770,17 +773,14 @@ test("createRunDocker reads docker's answers and tells a missing object from a d
   const missing = (what: string): never => {
     throw Object.assign(new Error("Command failed"), { stderr: `Error: No such ${what}: x\n` });
   };
-  const docker = createRunDocker((args) => {
-    calls.push(args);
-    const [a, b] = args;
-    const target = args[args.length - 1];
-    if (a === "network" && b === "inspect") {
+  const answers: Record<string, (target: string) => string> = {
+    "network inspect": (target) => {
       if (target === "gone") return missing("network");
       if (target === "down") throw new Error("Cannot connect to the Docker daemon");
       // docker resolves an id prefix too; the name it answers with is what counts.
       return JSON.stringify({ Id: hex("1"), Name: "net-full-name", Labels: { k: "v" } });
-    }
-    if (a === "container" && b === "inspect") {
+    },
+    "container inspect": (target) => {
       if (target === "gone") return missing("container");
       return JSON.stringify({
         Id: hex("2"),
@@ -788,10 +788,16 @@ test("createRunDocker reads docker's answers and tells a missing object from a d
         Config: { Labels: null },
         NetworkSettings: { Networks: { net: { NetworkID: hex("1") } } },
       });
-    }
-    if (a === "ps") return `${hex("2")}\n${hex("3")}\n`;
-    if (a === "network" && b === "ls") return "net-a\nnet-b\n";
-    return "";
+    },
+    "ps -a": () => `${hex("2")}\n${hex("3")}\n`,
+    "network ls": () => "net-a\nnet-b\n",
+    "rm -f": () => "",
+    "network rm": () => "",
+  };
+  const docker = createRunDocker((args) => {
+    calls.push(args);
+    const answer = answers[`${args[0]} ${args[1]}`] as (target: string) => string;
+    return answer(args[args.length - 1] as string);
   });
   assert.equal(docker.network("gone"), undefined);
   assert.throws(() => docker.network("down"), /Cannot connect/);
@@ -1174,16 +1180,45 @@ test("a launcher that has begun a start and waits for the update lock keeps its 
   assert.deepEqual(findOrphans("shop", s.deps), ["r7"]);
 });
 
-test("the pending marker of a launcher that died goes with the run, and another launcher's is not removed by the first", async () => {
+test("the pending marker of a launcher that died goes with the run", async () => {
   const s = setup();
   await leaveRun(s, "shop", "r7");
-  const removeFirst = writePendingStart(s.root, "r7", { pid: 888, startedAt: () => STARTED });
-  writePendingStart(s.root, "r7", { pid: 999, startedAt: () => STARTED });
-  removeFirst();
-  assert.equal(existsSync(pendingStartPath(s.root, "r7")), true);
+  writePendingStart(s.root, "r7", { pid: 888, startedAt: () => STARTED });
   const result = await cleanupRun("shop", "r7", s.deps);
   assert.deepEqual(result.left, []);
   assert.equal(existsSync(pendingStartPath(s.root, "r7")), false);
+});
+
+test("a second start of the same run neither overwrites nor removes the first one's pending marker", () => {
+  const root = mkdtempSync(join(tmpdir(), "cleanup-pending-"));
+  const path = pendingStartPath(root, "r7");
+  const probe = { alive: (pid: number) => pid === 888 || pid === 999, startedAt: () => STARTED };
+  const removeFirst = writePendingStart(root, "r7", { pid: 888, ...probe });
+  const first = readFileSync(path, "utf8");
+  // The first launcher lives: the second leaves its marker as it is.
+  const removeSecond = writePendingStart(root, "r7", { pid: 999, ...probe });
+  assert.equal(readFileSync(path, "utf8"), first);
+  removeSecond();
+  assert.equal(readFileSync(path, "utf8"), first);
+  removeFirst();
+  assert.equal(existsSync(path), false);
+
+  // The marker of a launcher that died is replaced.
+  writePendingStart(root, "r7", { pid: 777, alive: () => true, startedAt: () => STARTED });
+  const removeLive = writePendingStart(root, "r7", { pid: 999, ...probe });
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).pid, 999);
+  removeLive();
+  assert.equal(existsSync(path), false);
+
+  // bootstrap.sh wrote the marker and became this launcher (exec keeps the pid): it is its own.
+  writeFileSync(
+    path,
+    JSON.stringify({ runId: "r7", pid: 999, started: STARTED, at: "2026-12-17T08:00:00Z" }),
+  );
+  const removeOwn = writePendingStart(root, "r7", { pid: 999, ...probe });
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).at, "2026-12-17T08:00:00Z");
+  removeOwn();
+  assert.equal(existsSync(path), false);
 });
 
 // The ports on record are checked before hostPostStop acts on them.
@@ -1486,4 +1521,120 @@ test("a run whose unfinished work was not pushed keeps its folder: everything el
   assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r7")), false);
   // A run without a folder has nothing to keep.
   assert.deepEqual((await cleanupRun("shop", "r7", { ...s.deps, keepRunDir: "x" })).left, []);
+});
+
+// The ports of a stack that may be up are never forgotten.
+
+test("the folder put back for the claim holds the run's ports: a failed hostPostStop is found again after the registry forgot the run", async () => {
+  const s = setup();
+  const tmp = mkdtempSync(join(tmpdir(), "cleanup-mark-"));
+  const mark = join(tmp, "ran");
+  const broken = join(tmp, "broken");
+  writeFileSync(broken, "");
+  s.deps.hostPostStop = realPostStop(s.root, [
+    `echo "down $SANDCASTLE_DB_NAME $SANDCASTLE_DB_PORT" >> '${mark}'; test ! -e '${broken}'`,
+  ]);
+  const run = await leaveRun(s, "shop", "r7");
+  rmSync(join(s.root, run.paths.dir), { recursive: true });
+
+  const first = await cleanupRun("shop", "r7", s.deps);
+  assert.match(first.left.join("\n"), /^hostPostStop: /);
+  assert.deepEqual(
+    (({ runId, dbName, dbPort, portBase }) => ({ runId, dbName, dbPort, portBase }))(
+      JSON.parse(readFileSync(join(s.root, run.paths.ports), "utf8")),
+    ),
+    { runId: "r7", dbName: "shop-r7", dbPort: run.ports.dbPort, portBase: run.ports.dbPort + 1 },
+  );
+  // The next start of any run drops the dead run from the registry.
+  writeFileSync(join(s.stateDir, "ports.json"), '{"reservations":[]}\n');
+
+  const second = await cleanupRun("shop", "r7", s.deps);
+  assert.equal(readFileSync(mark, "utf8"), `down shop-r7 ${run.ports.dbPort}\n`.repeat(2));
+  assert.match(second.left.join("\n"), /^hostPostStop: /);
+  assert.equal(existsSync(join(s.root, run.paths.dir)), true);
+
+  rmSync(broken);
+  const third = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(third.left, []);
+  assert.equal(readFileSync(mark, "utf8"), `down shop-r7 ${run.ports.dbPort}\n`.repeat(3));
+  assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+});
+
+test("a claim that says the stack did not come down, with no ports on record, is never a run with no stack", async () => {
+  for (const [claim, said] of [
+    ["failed\n", /failed/],
+    ["running 2147483646\n", /cut off/],
+    [`running ${process.pid}\n`, /running/],
+  ] as const) {
+    const s = setup();
+    const dir = join(s.root, ".sandcastle", "runs", "r4");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "host-post-stop.claim"), claim);
+    const c = io();
+    assert.equal(await runCleanupCommand({ ...one, runId: "r4" }, "shop", s.deps, c.io), 3, claim);
+    const printed = JSON.parse(c.out[0] as string);
+    assert.equal(printed.left.length, 1, claim);
+    assert.match(printed.left[0], /^hostPostStop: not run, .*no ports on record/);
+    assert.match(printed.left[0], said);
+    assert.deepEqual(s.posts, []);
+    assert.equal(existsSync(join(dir, "host-post-stop.claim")), true, claim);
+  }
+});
+
+test("cleanup --orphans finds a run that has only its ports in the registry, of this project and clone", async () => {
+  const s = setup();
+  const run = await leaveRun(s, "shop", "r7");
+  // Nothing but the registry entry is left of r7.
+  rmSync(join(s.root, run.paths.dir), { recursive: true });
+  rmSync(run.paths.ghDir, { recursive: true });
+  s.world.networks = [];
+  s.world.containers = [];
+  // Entries that are not this clone's numbered runs of this project.
+  const other = setup();
+  await reserveRunPorts({
+    project: "shop",
+    runId: "r8",
+    repoRoot: other.root,
+    tmux: "sandcastle-shop-r8",
+    range: DEFAULT_RUN_PORTS,
+    stateDir: s.stateDir,
+    isFree: async () => true,
+    alive: () => true,
+  });
+  const registry = join(s.stateDir, "ports.json");
+  const holders = JSON.parse(readFileSync(registry, "utf8"));
+  const own = holders.reservations.find((h: { runId: string }) => h.runId === "r7");
+  holders.reservations.push(
+    { ...own, project: "book", runId: "r9", dbPort: 21500 },
+    { ...own, runId: "r0", dbPort: 21600 },
+    { ...own, runId: "shop-r7", dbPort: 21700 },
+  );
+  writeFileSync(registry, JSON.stringify(holders));
+
+  assert.deepEqual(findOrphans("shop", s.deps), ["r7"]);
+  const c = io();
+  assert.equal(await runCleanupCommand(all, "shop", s.deps, c.io), 0);
+  const printed = JSON.parse(c.out[0] as string);
+  assert.deepEqual(
+    printed.runs.map((r: { runId: string }) => r.runId),
+    ["r7"],
+  );
+  assert.equal(s.posts[0]?.SANDCASTLE_DB_PORT, String(run.ports.dbPort));
+  assert.equal(
+    reservedRunPorts({ repoRoot: s.root, runId: "r7", stateDir: s.stateDir }),
+    undefined,
+  );
+  assert.equal(existsSync(join(s.root, run.paths.dir)), false);
+  assert.equal(JSON.parse(readFileSync(registry, "utf8")).reservations.length, 4);
+  assert.deepEqual(findOrphans("shop", s.deps), []);
+});
+
+test("a gh config directory that is not marked is reported with what to remove by hand", async () => {
+  const s = setup();
+  const run = await leaveRun(s, "shop", "r7");
+  rmSync(join(run.paths.ghDir, GH_DIR_MARKER));
+  const result = await cleanupRun("shop", "r7", s.deps);
+  assert.equal(result.skipped.length, 1);
+  assert.ok(result.skipped[0]?.includes(`rm -r '${run.paths.ghDir}'`), result.skipped[0]);
+  assert.match(result.skipped[0] as string, /run r0 of project shop-r7/);
 });

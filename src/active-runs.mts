@@ -91,26 +91,28 @@ export function sessionsIn(listed: string, repoRoot: string): string[] {
  * project: every loop has a tmux server of its own on a socket named like
  * its session, and the session's start directory is the clone (cli.mts).
  */
-export function cloneTmuxSessions(repoRoot: string): string[] {
-  // Where tmux keeps its sockets: $TMUX_TMPDIR or /tmp, then tmux-<uid>.
-  const dir = join(process.env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid?.() ?? ""}`);
-  let sockets: string[];
-  try {
-    sockets = readdirSync(dir).filter((name) => name.startsWith("sandcastle-"));
-  } catch {
-    // No directory: no tmux server of this user was ever started.
-    return [];
-  }
+function cloneTmuxSessions(repoRoot: string): string[] {
   const found: string[] = [];
-  for (const socket of sockets) {
+  for (const socket of sandcastleSockets()) {
     const listed = spawnSync(
       "tmux",
       ["-L", socket, "list-sessions", "-F", "#{session_name}\t#{session_path}"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 },
     );
-    if (listed.status === 0) found.push(...sessionsIn(listed.stdout ?? "", repoRoot));
+    if (listed.status === 0) found.push(...sessionsIn(listed.stdout, repoRoot));
   }
   return [...new Set(found)];
+}
+
+/** The tmux sockets of loops: tmux keeps them in $TMUX_TMPDIR or /tmp, under tmux-<uid>. */
+function sandcastleSockets(): string[] {
+  const dir = join(process.env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid?.()}`);
+  try {
+    return readdirSync(dir).filter((name) => name.startsWith("sandcastle-"));
+  } catch {
+    // No directory: no tmux server of this user was ever started.
+    return [];
+  }
 }
 
 /** The run id a session name ends in; r0 for a name without one. */
@@ -132,37 +134,48 @@ export function activeRuns(options: {
   cloneSessions?: () => string[];
 }): ActiveRun[] {
   const { repoRoot, project } = options;
-  const probe = options.probe ?? {};
-  const sessionAlive = options.sessionAlive ?? tmuxSessionAlive;
-  const starting = startingRunIds(repoRoot, probe);
-  const sessions = new Map<string, string>();
+  const look: Look = {
+    repoRoot,
+    project,
+    probe: options.probe ?? {},
+    sessionAlive: options.sessionAlive ?? tmuxSessionAlive,
+    sessions: new Map(),
+  };
+  const known = project === undefined ? [] : [DEFAULT_RUN_ID];
   if (project === undefined)
     for (const name of (options.cloneSessions ?? (() => cloneTmuxSessions(repoRoot)))())
-      sessions.set(runIdOfSession(name), name);
-  const ids = [
-    ...new Set([
-      ...(project === undefined ? [] : [DEFAULT_RUN_ID]),
-      ...sessions.keys(),
-      ...listRunIds(repoRoot),
-      ...starting,
-    ]),
-  ].sort(byRunNumber);
-  const runs: ActiveRun[] = [];
-  for (const runId of ids) {
-    const session = project === undefined ? "" : runPaths(project, runId).tmux;
-    const found = sessions.get(runId);
-    if (found !== undefined) runs.push({ runId, state: "running", session: found });
-    else if (session !== "" && sessionAlive(session))
-      runs.push({ runId, state: "running", session });
-    else if (starting.includes(runId)) {
-      const pid = liveStartMarker(repoRoot, runId, probe)?.pid;
-      runs.push({ runId, state: "starting", session, ...(pid === undefined ? {} : { pid }) });
-    } else {
-      const pid = liveSupervisor(repoRoot, runId, probe);
-      if (pid !== undefined) runs.push({ runId, state: "stopping", session, pid });
-    }
-  }
-  return runs;
+      look.sessions.set(runIdOfSession(name), name);
+  const ids = new Set([
+    ...known,
+    ...look.sessions.keys(),
+    ...listRunIds(repoRoot),
+    ...startingRunIds(repoRoot, look.probe),
+  ]);
+  return [...ids]
+    .sort(byRunNumber)
+    .map((runId) => runState(runId, look))
+    .filter((run) => run !== undefined);
+}
+
+interface Look {
+  repoRoot: string;
+  project: string | undefined;
+  probe: ProcessProbe;
+  sessionAlive: (name: string) => boolean;
+  /** Without a project: run id to the session found for it in this clone. */
+  sessions: Map<string, string>;
+}
+
+/** What the run is doing, or undefined when nothing of it is alive. */
+function runState(runId: string, look: Look): ActiveRun | undefined {
+  const found = look.sessions.get(runId);
+  if (found !== undefined) return { runId, state: "running", session: found };
+  const session = look.project === undefined ? "" : runPaths(look.project, runId).tmux;
+  if (session !== "" && look.sessionAlive(session)) return { runId, state: "running", session };
+  const marker = liveStartMarker(look.repoRoot, runId, look.probe);
+  if (marker) return { runId, state: "starting", session, pid: marker.pid };
+  const pid = liveSupervisor(look.repoRoot, runId, look.probe);
+  return pid === undefined ? undefined : { runId, state: "stopping", session, pid };
 }
 
 /** `r7 (running), r9 (starting)`: the runs as an error or a log line names them. */
