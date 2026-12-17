@@ -23,6 +23,9 @@ import { acquireDirLock, adoptDirLock, processStartedAt } from "./update-lock.mt
 const TEMPLATE = fileURLToPath(new URL("../templates/bootstrap.sh", import.meta.url));
 const NODELESS_PATH = "/usr/bin:/bin";
 
+// What a start time looks like here: boot id and clock ticks on Linux, a date from ps elsewhere.
+const STARTED_RE = process.platform === "linux" ? /^[0-9a-f-]+:[0-9]+$/ : /\d{2}:\d{2}:\d{2}/;
+
 function executable(path: string, body: string): void {
   writeFileSync(path, body, "utf8");
   chmodSync(path, 0o755);
@@ -137,7 +140,7 @@ test("a launcher that can take the lock is handed it, still held, so nothing rep
   const holder = JSON.parse(readFileSync(join(fixture.lock, "1.json"), "utf8"));
   assert.ok(Number.isInteger(holder.pid) && Number.isInteger(holder.at));
   assert.equal(typeof holder.token, "string");
-  assert.match(holder.started, /\d{2}:\d{2}:\d{2}/);
+  assert.match(holder.started, STARTED_RE);
   // The stub launcher ended without letting go: its pid is gone, the lock is free.
   assert.equal(adoptDirLock(fixture.lock, 1)?.held(), true);
   acquireDirLock(fixture.lock, { timeoutMs: 0 })();

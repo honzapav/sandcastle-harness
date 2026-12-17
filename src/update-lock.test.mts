@@ -28,6 +28,9 @@ import {
 
 const MODULE = fileURLToPath(new URL("./update-lock.mts", import.meta.url));
 
+// What a start time looks like here: boot id and clock ticks on Linux, a date from ps elsewhere.
+const STARTED_RE = process.platform === "linux" ? /^[0-9a-f-]+:[0-9]+$/ : /\d{2}:\d{2}:\d{2}/;
+
 const makeDir = (): string => mkdtempSync(join(tmpdir(), "update-lock-"));
 const noPause = (): void => {};
 
@@ -207,7 +210,7 @@ test("a holder with the same pid and start time keeps the lock", () => {
 
 test("processStartedAt tells this process from a pid that does not exist", () => {
   const mine = processStartedAt(process.pid);
-  assert.match(String(mine), /\d{2}:\d{2}:\d{2}/);
+  assert.match(String(mine), STARTED_RE);
   assert.equal(processStartedAt(process.pid), mine);
   assert.equal(processStartedAt(2 ** 30), undefined);
 });
