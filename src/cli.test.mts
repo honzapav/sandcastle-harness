@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { pendingStartPath } from "./cleanup.mts";
 import { writeStartMarker } from "./run-state.mts";
 import { acquireDirLock, UPDATE_LOCK_ENV, UPDATE_LOCK_PATH } from "./update-lock.mts";
 
@@ -28,6 +29,12 @@ const CLI = fileURLToPath(new URL("./cli.mts", import.meta.url));
 function repo(config: Record<string, unknown>): string {
   const root = mkdtempSync(join(tmpdir(), "cli-"));
   mkdirSync(join(root, ".sandcastle"));
+  writeFileSync(join(root, ".sandcastle/config.json"), JSON.stringify(config));
+  return root;
+}
+
+/** The same repo with another config. */
+function repoConfig(root: string, config: Record<string, unknown>): string {
   writeFileSync(join(root, ".sandcastle/config.json"), JSON.stringify(config));
   return root;
 }
@@ -137,6 +144,225 @@ test("a start that waited for the lock while the install was replaced hands over
   acquireDirLock(lockDir, { timeoutMs: 0 })();
 });
 
+// `cleanup` as a process. Docker and tmux are scripts of this test on PATH,
+// never the real ones; the home and the port registry are throwaway too.
+
+function fakeTools(scripts: { docker?: string; tmux?: string }): NodeJS.ProcessEnv {
+  const bin = mkdtempSync(join(tmpdir(), "cli-bin-"));
+  for (const [name, body] of Object.entries(scripts)) {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  return {
+    PATH: `${bin}:${process.env.PATH}`,
+    HOME: mkdtempSync(join(tmpdir(), "cli-home-")),
+    SANDCASTLE_STATE_DIR: mkdtempSync(join(tmpdir(), "cli-ports-")),
+  };
+}
+
+// tmux's answer for "no such session"; a docker with nothing in it.
+const NO_SESSION = "exit 1";
+const EMPTY_DOCKER = [
+  'echo "$*" >> "$DOCKER_CALLS"',
+  'case "$1 $2" in',
+  '  "network inspect"|"container inspect") echo "Error response from daemon: No such object" >&2; exit 1 ;;',
+  "esac",
+  "exit 0",
+].join("\n");
+const DOCKER_DOWN =
+  'echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2; exit 1';
+
+/** A run folder with something in it, as a dead run leaves it. */
+function leftRun(root: string, runId: string): string {
+  const dir = join(root, ".sandcastle", "runs", runId);
+  mkdirSync(join(dir, "agent-repo"), { recursive: true });
+  writeFileSync(join(dir, "agent-repo", "file.txt"), "work\n");
+  return dir;
+}
+
+test("cleanup --run --json: one JSON object on stdout, exit 0 when nothing is left", () => {
+  const root = repo(valid);
+  const dir = leftRun(root, "r7");
+  const calls = join(mkdtempSync(join(tmpdir(), "cli-calls-")), "docker");
+  const env = { ...fakeTools({ docker: EMPTY_DOCKER, tmux: NO_SESSION }), DOCKER_CALLS: calls };
+  const result = cli(root, ["cleanup", "--run", "r7", "--json"], env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    schema: 1,
+    runId: "r7",
+    removed: ["dir .sandcastle/runs/r7"],
+    left: [],
+    skipped: [],
+  });
+  assert.match(result.stderr, /r7: removed dir \.sandcastle\/runs\/r7/);
+  assert.equal(existsSync(dir), false);
+  // Docker was asked and told to remove nothing.
+  const asked = readFileSync(calls, "utf8");
+  assert.match(asked, /network inspect/);
+  assert.doesNotMatch(asked, /^(rm|network rm) /m);
+  // Again: nothing there, still clean.
+  const again = cli(root, ["cleanup", "--run", "r7", "--json"], env);
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(JSON.parse(again.stdout).removed, []);
+});
+
+test("cleanup with tmux that cannot be asked refuses with exit 75 and removes nothing", () => {
+  const root = repo(valid);
+  const dir = leftRun(root, "r7");
+  const calls = join(mkdtempSync(join(tmpdir(), "cli-calls-")), "docker");
+  // Not 0 (a session) and not 1 (no session): tmux itself failed.
+  const env = { ...fakeTools({ docker: EMPTY_DOCKER, tmux: "exit 127" }), DOCKER_CALLS: calls };
+  const result = cli(root, ["cleanup", "--run", "r7", "--json"], env);
+  assert.equal(result.status, 75, result.stderr);
+  const printed = JSON.parse(result.stdout);
+  assert.match(printed.refused, /tmux could not be asked about session sandcastle-shop-r7/);
+  assert.deepEqual([printed.removed, printed.left], [[], []]);
+  assert.equal(existsSync(join(dir, "agent-repo", "file.txt")), true);
+  assert.equal(existsSync(calls), false);
+  // Run r0, a loop started by hand, is refused the same way.
+  const r0 = cli(root, ["cleanup", "--run", "r0", "--json"], env);
+  assert.equal(r0.status, 75, r0.stderr);
+  // --orphans passes the run over and says so.
+  const orphans = cli(root, ["cleanup", "--orphans", "--json"], env);
+  assert.equal(orphans.status, 75, orphans.stderr);
+  assert.match(JSON.parse(orphans.stdout).runs[0].refused, /tmux could not be asked/);
+  assert.equal(existsSync(join(dir, "agent-repo", "file.txt")), true);
+});
+
+test("cleanup --orphans --json with docker down: dockerUnavailable in the JSON and exit 3", () => {
+  const root = repo(valid);
+  const env = fakeTools({ docker: DOCKER_DOWN, tmux: NO_SESSION });
+  const none = cli(root, ["cleanup", "--orphans", "--json"], env);
+  assert.equal(none.status, 3, none.stderr);
+  assert.deepEqual(JSON.parse(none.stdout), { schema: 1, runs: [], dockerUnavailable: true });
+
+  const dir = leftRun(root, "r7");
+  const some = cli(root, ["cleanup", "--orphans", "--json"], env);
+  assert.equal(some.status, 3, some.stderr);
+  const printed = JSON.parse(some.stdout);
+  assert.equal(printed.dockerUnavailable, true);
+  assert.equal(printed.runs[0].runId, "r7");
+  assert.match(printed.runs[0].left[0], /^docker: .*Cannot connect to the Docker daemon/);
+  // What docker holds is unknown, so the folder stays for the next call.
+  assert.equal(existsSync(join(dir, "agent-repo", "file.txt")), true);
+});
+
+test("cleanup with ports that another run holds leaves hostPostStop alone and exits 3", () => {
+  const mark = join(mkdtempSync(join(tmpdir(), "cli-mark-")), "ran");
+  const root = repo({ ...valid, hostPostStop: [`echo down >> '${mark}'`] });
+  const dir = leftRun(root, "r7");
+  writeFileSync(
+    join(dir, "ports.json"),
+    JSON.stringify({ runId: "r7", dbName: "shop-r7", dbPort: 21011, portBase: 21012 }),
+  );
+  // Run r2 of another clone holds the same ports and has a session.
+  const env = fakeTools({
+    docker: EMPTY_DOCKER,
+    tmux: 'case "$*" in *sandcastle-book-r2*) exit 0 ;; esac; exit 1',
+  });
+  writeFileSync(
+    join(env.SANDCASTLE_STATE_DIR as string, "ports.json"),
+    JSON.stringify({
+      reservations: [
+        {
+          dbPort: 21011,
+          project: "book",
+          runId: "r2",
+          repoRoot: "/repos/book",
+          tmux: "sandcastle-book-r2",
+          at: "2026-12-16T09:00:00.000Z",
+        },
+      ],
+    }),
+  );
+  const result = cli(root, ["cleanup", "--run", "r7", "--json"], {
+    ...env,
+    DOCKER_CALLS: "/dev/null",
+  });
+  assert.equal(result.status, 3, result.stderr);
+  assert.match(
+    JSON.parse(result.stdout).left[0],
+    /^hostPostStop: not run, ports from 21011 are now held by run r2 of \/repos\/book/,
+  );
+  assert.equal(existsSync(mark), false);
+  assert.equal(existsSync(join(dir, "ports.json")), true);
+});
+
+test("cleanup runs a failed hostPostStop again on the next call: exit 3, then 0", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "cli-mark-"));
+  const broken = join(tmp, "broken");
+  writeFileSync(broken, "");
+  const root = repo({
+    ...valid,
+    hostPostStop: [`echo "$SANDCASTLE_DB_NAME" >> '${join(tmp, "ran")}'; test ! -e '${broken}'`],
+  });
+  const dir = leftRun(root, "r7");
+  writeFileSync(
+    join(dir, "ports.json"),
+    JSON.stringify({ runId: "r7", dbName: "shop-r7", dbPort: 21011, portBase: 21012 }),
+  );
+  const env = {
+    ...fakeTools({ docker: EMPTY_DOCKER, tmux: NO_SESSION }),
+    DOCKER_CALLS: "/dev/null",
+  };
+  const first = cli(root, ["cleanup", "--run", "r7", "--json"], env);
+  assert.equal(first.status, 3, first.stderr);
+  assert.match(JSON.parse(first.stdout).left[0], /^hostPostStop: hostPostStop command failed/);
+  assert.equal(readFileSync(join(dir, "host-post-stop.claim"), "utf8"), "failed\n");
+  const second = cli(root, ["cleanup", "--run", "r7", "--json"], env);
+  assert.equal(second.status, 3, second.stderr);
+  // Fixed: the third call takes the stack down and the folder goes.
+  const fixed = repoConfig(root, {
+    ...valid,
+    hostPostStop: [`echo "$SANDCASTLE_DB_NAME" >> '${join(tmp, "ran")}'`],
+  });
+  const third = cli(fixed, ["cleanup", "--run", "r7", "--json"], env);
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(readFileSync(join(tmp, "ran"), "utf8"), "shop-r7\nshop-r7\nshop-r7\n");
+  assert.equal(existsSync(dir), false);
+});
+
+test("cleanup with bad arguments exits 1 and prints no JSON", () => {
+  const root = repo(valid);
+  const result = cli(
+    root,
+    ["cleanup", "--json"],
+    fakeTools({ docker: DOCKER_DOWN, tmux: NO_SESSION }),
+  );
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /cleanup needs --run <id> or --orphans/);
+});
+
+test("a start says it has begun before it waits for the update lock, and takes the note back when it ends", async () => {
+  const root = repo(valid);
+  const lock = acquireDirLock(join(root, UPDATE_LOCK_PATH));
+  const pending = pendingStartPath(root, "r7");
+  try {
+    const child = spawn(process.execPath, [...process.execArgv, CLI, "start", "--run-id", "r7"], {
+      cwd: root,
+      env: {
+        ...process.env,
+        ...fakeTools({ docker: "exit 0", tmux: NO_SESSION }),
+        SANDCASTLE_LOCK_WAIT_SECONDS: "3",
+      },
+      stdio: "ignore",
+    });
+    const exited = once(child, "exit");
+    let seen: { runId: string; pid: number } | undefined;
+    for (let i = 0; i < 100 && !seen && child.exitCode === null; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      if (existsSync(pending)) seen = JSON.parse(readFileSync(pending, "utf8"));
+    }
+    assert.equal(seen?.runId, "r7");
+    assert.equal(seen?.pid, child.pid);
+    await exited;
+    assert.equal(existsSync(pending), false);
+  } finally {
+    lock();
+  }
+});
+
 // The Dispatcher's commands (src/commands/): stdout is one JSON object, also
 // for an error. tmux, gh and the other tools are stand-ins on PATH: no
 // session is looked up or started on this machine.
@@ -167,7 +393,7 @@ esac
 `;
 
 /** A PATH with stand-ins for the tools the launcher looks for; tmux has no session. */
-function fakeTools(): { path: string; ghLog: string; tmuxLog: string } {
+function dispatchTools(): { path: string; ghLog: string; tmuxLog: string } {
   const bin = mkdtempSync(join(tmpdir(), "cli-bin-"));
   const ghLog = join(bin, "gh.log");
   const tmuxLog = join(bin, "tmux.log");
@@ -181,7 +407,7 @@ function fakeTools(): { path: string; ghLog: string; tmuxLog: string } {
   return { path: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, ghLog, tmuxLog };
 }
 
-function dispatch(root: string, args: string[], tools = fakeTools()) {
+function dispatch(root: string, args: string[], tools = dispatchTools()) {
   const result = cli(root, args, { PATH: tools.path, FAKE_GH_LOG: tools.ghLog });
   const lines = result.stdout.split("\n").filter((line) => line !== "");
   return {
@@ -278,7 +504,7 @@ test("themes --json: one JSON object from four gh calls, and nothing written", (
 
 test("themes --json when GitHub cannot be read: exit 75 and a JSON error to repeat", () => {
   const root = repo(dispatched);
-  const tools = fakeTools();
+  const tools = dispatchTools();
   writeFileSync(join(dirname(tools.ghLog), "gh"), "#!/bin/sh\nexit 1\n");
   const result = dispatch(root, ["themes", "--json"], tools);
   assert.equal(result.status, 75, result.stderr);
@@ -304,7 +530,9 @@ test("run with arguments that are no run: exit 2 and a JSON error, nothing start
     assert.equal(errorOf(result.reply).reason, reason);
     assert.ok(!existsSync(result.tools.tmuxLog), "no tmux call");
   }
-  assert.ok(!existsSync(join(root, ".sandcastle/logs")));
+  // No record of a run, and the pending marker of each call went with it.
+  assert.ok(!existsSync(join(root, ".sandcastle/logs/runs")));
+  assert.deepEqual(readdirSync(join(root, ".sandcastle/logs/starts")), []);
 });
 
 test("run while another launcher is starting the same run: exit 75, reason run-starting, the other start's records untouched", () => {
@@ -372,7 +600,7 @@ test("a bare `run`, as the session of an older launcher calls it, is still the s
   // Not a git repo and gh answers nothing: the supervisor ends at its first git call.
   for (const command of ["run", "supervise"]) {
     const root = repo(dispatched);
-    const tools = fakeTools();
+    const tools = dispatchTools();
     writeFileSync(join(dirname(tools.ghLog), "gh"), "#!/bin/sh\nexit 1\n");
     const result = cli(root, [command], {
       PATH: tools.path,

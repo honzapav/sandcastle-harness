@@ -1,6 +1,16 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+import { activeRuns } from "./active-runs.mts";
 import type { DockerExec } from "./egress.mts";
 import type { HostPostStopResult } from "./host.mts";
 import { LOGS_DIR } from "./logs.mts";
@@ -8,12 +18,17 @@ import { listRunIds, RUNS_DIR, type RunPaths, runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId } from "./run-id.mts";
 import {
   DB_NAME_ENV,
+  type PortHolder,
+  type PortRange,
+  portHolders,
+  RUN_PORT_SLOT,
   releaseRunPorts,
   reservedRunPorts,
   runEnv,
   runPortsStateDir,
 } from "./run-ports.mts";
-import { liveStartMarker, startMarkerPath, tmuxSessionAlive } from "./run-state.mts";
+import { liveStartMarker, STARTS_DIR, startMarkerPath } from "./run-state.mts";
+import { RETRYABLE_EXIT_CODE } from "./start-update.mts";
 import {
   acquireDirLock,
   type DirLock,
@@ -36,13 +51,15 @@ import {
 //   cannot label) is attached to that network, checked against the network's
 //   id in the container's own settings, or its full id is in the run's
 //   resources.json, which the run's supervisor wrote.
+// - any container mounts the run's clone, whole path segments compared.
 // - the run's folder is `.sandcastle/runs/<run id>` of this clone; the ports
-//   are the registry's entry for this clone and run id.
+//   are the registry's entry for this clone and run id; the gh config
+//   directory carries the marker the run wrote into it.
 //
 // Every name is compared whole: `shop-r1` is the start of `shop-r10`, and
 // `shop` of `shop-api`. And nothing is removed while the run is alive
-// (runAliveReason): it has a tmux session, its supervisor lives, or its
-// launcher is still starting it (the start marker, run-state.mts).
+// (runLiveness): a launcher is starting it, it has a tmux session, or its
+// supervisor lives. When that cannot be found out, nothing is removed either.
 
 export const RESOURCES_FILE = "resources.json";
 
@@ -207,6 +224,9 @@ export interface RunDocker {
   containersOnNetwork(networkId: string): string[];
   /** Names of the networks carrying all the labels. */
   networksLabelled(labels: Record<string, string>): string[];
+  /** Ids of the containers that mount one of the directories or something under it; the caller checks each. */
+  containersMounting(dirs: string[]): Promise<string[]>;
+  /** With its anonymous volumes. */
   removeContainer(id: string): void;
   removeNetwork(id: string): void;
 }
@@ -224,7 +244,11 @@ const lines = (out: string): string[] =>
     .map((line) => line.trim())
     .filter((line) => line !== "");
 
-export function createRunDocker(exec: DockerExec = dockerCli): RunDocker {
+export function createRunDocker(
+  exec: DockerExec = dockerCli,
+  // The same docker, asked the way containersMounting asks.
+  execAsync: AsyncDockerExec = async (args) => exec(args),
+): RunDocker {
   const inspect = (args: string[]): Record<string, unknown> | undefined => {
     let out: string;
     try {
@@ -274,14 +298,36 @@ export function createRunDocker(exec: DockerExec = dockerCli): RunDocker {
       ]);
       return lines(exec(["network", "ls", ...filters, "--format", "{{.Name}}"]));
     },
+    containersMounting(dirs) {
+      return containersMounting(dirs, execAsync);
+    },
     removeContainer(id) {
-      exec(["rm", "-f", id]);
+      // -v: the anonymous volumes of the agent's container go with it.
+      exec(["rm", "-f", "-v", id]);
     },
     removeNetwork(id) {
       exec(["network", "rm", id]);
     },
   };
 }
+
+export type AsyncDockerExec = (args: string[]) => Promise<string>;
+
+/** How long one docker question of a running supervisor may take. */
+export const DOCKER_ASK_TIMEOUT_MS = 5_000;
+
+export const dockerCliAsync: AsyncDockerExec = (args) =>
+  new Promise((resolve, reject) => {
+    execFile(
+      "docker",
+      args,
+      { encoding: "utf8", timeout: DOCKER_ASK_TIMEOUT_MS },
+      (error, stdout, stderr) => {
+        if (error) reject(Object.assign(error, { stderr }));
+        else resolve(stdout.trim());
+      },
+    );
+  });
 
 /** Mount sources of the containers already looked at; a container's mounts never change. */
 const mountsSeen = new Map<string, string[]>();
@@ -291,33 +337,156 @@ const mountsSeen = new Map<string, string[]>();
  * something under it. Whole path segments: `runs/r1` is not `runs/r10`.
  * This is how a run finds the agent's container when it has no network of
  * its own (`egress.enabled: false`): the Sandcastle library mounts the
- * worktree in the run's clone into it. Empty when docker cannot say; never
- * throws.
+ * worktree in the run's clone into it. Rejects when docker cannot say.
  */
-export function containersMounting(dirs: string[], exec: DockerExec = dockerCli): string[] {
-  try {
-    return lines(exec(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"])).filter((id) => {
-      if (!CONTAINER_ID_RE.test(id)) return false;
-      let sources = mountsSeen.get(id);
-      if (!sources) {
-        sources = lines(
-          exec([
-            "container",
-            "inspect",
-            "--format",
-            "{{range .Mounts}}{{println .Source}}{{end}}",
-            id,
-          ]),
-        );
-        mountsSeen.set(id, sources);
-      }
-      return sources.some((source) =>
-        dirs.some((dir) => source === dir || source.startsWith(dir + sep)),
+export async function containersMounting(
+  dirs: string[],
+  exec: AsyncDockerExec = dockerCliAsync,
+): Promise<string[]> {
+  const found: string[] = [];
+  for (const id of lines(await exec(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"]))) {
+    if (!CONTAINER_ID_RE.test(id)) continue;
+    let sources = mountsSeen.get(id);
+    if (!sources) {
+      sources = lines(
+        await exec([
+          "container",
+          "inspect",
+          "--format",
+          "{{range .Mounts}}{{println .Source}}{{end}}",
+          id,
+        ]),
       );
-    });
+      mountsSeen.set(id, sources);
+    }
+    if (
+      sources.some((source) => dirs.some((dir) => source === dir || source.startsWith(dir + sep)))
+    )
+      found.push(id);
+  }
+  return found;
+}
+
+/** `<network id>/<container id>` of the containers already found attached. */
+const attachedSeen = new Set<string>();
+
+/**
+ * Full ids of the containers attached to the network of this name, stopped
+ * ones too, each checked against the network's id in its own settings.
+ * Rejects when docker cannot say.
+ */
+export async function networkContainers(
+  network: string,
+  exec: AsyncDockerExec = dockerCliAsync,
+): Promise<string[]> {
+  const id = await exec(["network", "inspect", "--format", "{{.Id}}", network]);
+  if (!CONTAINER_ID_RE.test(id)) return [];
+  const found: string[] = [];
+  // The filter may match more than the one network; each container's own
+  // settings say whether it is on it.
+  for (const container of lines(
+    await exec(["ps", "-a", "--no-trunc", "--filter", `network=${id}`, "--format", "{{.ID}}"]),
+  )) {
+    if (!CONTAINER_ID_RE.test(container)) continue;
+    if (!attachedSeen.has(`${id}/${container}`)) {
+      const networks = (
+        await exec([
+          "container",
+          "inspect",
+          "--format",
+          "{{range .NetworkSettings.Networks}}{{.NetworkID}} {{end}}",
+          container,
+        ])
+      ).split(/\s+/);
+      if (!networks.includes(id)) continue;
+      attachedSeen.add(`${id}/${container}`);
+    }
+    found.push(container);
+  }
+  return found;
+}
+
+/**
+ * Whether the tmux session of this name exists; undefined when tmux could
+ * not be asked (not installed, killed), which is not "no session".
+ */
+export function tmuxSession(socket: string): boolean | undefined {
+  const result = spawnSync("tmux", ["-L", socket, "has-session", "-t", socket], {
+    stdio: "ignore",
+    timeout: 10_000,
+  });
+  if (result.error || result.status === null) return undefined;
+  // 1 is tmux's "no such session" and "no server on this socket".
+  return result.status === 0 ? true : result.status === 1 ? false : undefined;
+}
+
+/**
+ * A launcher that has begun a start and may still wait for the update lock:
+ * `<run id>.pending.json` next to the start markers (run-state.mts), written
+ * before anything else and removed when the start ends. The start marker
+ * itself is written only under the lock, minutes later when another start
+ * holds it; a restart of a run would in between look like a dead run with a
+ * folder. Same shape as the start marker.
+ */
+export function pendingStartPath(repoRoot: string, runId: string): string {
+  return join(repoRoot, STARTS_DIR, `${parseRunId(runId)}.pending.json`);
+}
+
+interface PendingStart {
+  runId: string;
+  pid: number;
+  started?: string;
+  at: string;
+}
+
+function readPendingStart(path: string): PendingStart | undefined {
+  try {
+    const marker = JSON.parse(readFileSync(path, "utf8")) as PendingStart;
+    return Number.isInteger(marker?.pid) && typeof marker.runId === "string" ? marker : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Marks the run as about to start, by this process; returns the removal, which leaves another launcher's marker. */
+export function writePendingStart(
+  repoRoot: string,
+  runId: string,
+  options: { pid?: number; startedAt?: (pid: number) => string | undefined } = {},
+): () => void {
+  const pid = options.pid ?? process.pid;
+  const started = (options.startedAt ?? processStartedAt)(pid);
+  const path = pendingStartPath(repoRoot, runId);
+  const marker: PendingStart = {
+    runId: parseRunId(runId),
+    pid,
+    ...(started === undefined ? {} : { started }),
+    at: new Date().toISOString(),
+  };
+  mkdirSync(dirname(path), { recursive: true });
+  const aside = `${path}.${process.pid}.tmp`;
+  writeFileSync(aside, `${JSON.stringify(marker)}\n`);
+  renameSync(aside, path);
+  return () => {
+    const now = readPendingStart(path);
+    if (now && now.pid === marker.pid && now.at === marker.at) rmSync(path, { force: true });
+  };
+}
+
+/** Run ids that have a start marker or a pending one, live or not. */
+function markedRunIds(repoRoot: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(join(repoRoot, STARTS_DIR));
   } catch {
     return [];
   }
+  const ids = new Set<string>();
+  for (const name of names) {
+    const id = /^(r(?:0|[1-9][0-9]*))(?:\.pending)?\.json$/.exec(name)?.[1];
+    if (id) ids.add(id);
+  }
+  return [...ids];
 }
 
 export interface CleanupDeps {
@@ -327,47 +496,59 @@ export interface CleanupDeps {
   docker?: RunDocker;
   /**
    * Runs the repo's hostPostStop commands with the run's variables under the
-   * run's claim (host.mts); undefined when the repo has none.
+   * run's claim (host.mts), again when the run's own try failed; undefined
+   * when the repo has none.
    */
   hostPostStop?: (vars: Record<string, string>, claimPath: string) => Promise<HostPostStopResult>;
-  /** `perRunDatabase` of the repo: whether run r0 has variables at all. */
+  /** `perRunDatabase` of the repo. Off with hostPostStop: every run shares the one stack. */
   perRunDatabase: boolean;
+  /** `runPorts` of the repo: ports on record outside it are not a run's. */
+  runPorts: PortRange;
   log?: (line: string) => void;
   // Test seams; production asks the OS, tmux and the user's own directories.
   processAlive?: (pid: number) => boolean;
   processStart?: (pid: number) => string | undefined;
-  tmuxAlive?: (socket: string) => boolean;
+  /** undefined: tmux could not be asked. */
+  tmuxAlive?: (socket: string) => boolean | undefined;
+  /** Whether the run holding a port reservation is going on, whichever repo it is of. */
+  portHolderAlive?: (holder: PortHolder) => boolean;
   stateDir?: string;
   home?: string;
 }
 
-/** The cleanup did not start: nothing was removed. */
+/** The cleanup did not start: nothing was removed. Start it again later. */
 export class CleanupRefusedError extends Error {}
-/** The run is going on. */
+/** The run is going on or starting. */
 export class RunAliveError extends CleanupRefusedError {}
+/** Whether the run is going on could not be found out. */
+export class LivenessUnknownError extends CleanupRefusedError {}
 /** Another cleanup of the same run is at work. */
 export class CleanupBusyError extends CleanupRefusedError {}
 
+export type Liveness = { state: "dead" } | { state: "alive" | "unknown"; reason: string };
+
 /**
- * Why the run counts as going on, or undefined when nothing of it is alive:
- * its tmux session, a start of it still under way (the launcher's start
- * marker: it may be in hostPreStart, with ports reserved and no session
- * yet), or the supervisor on record in resources.json. A process counts
- * when its pid is alive and it started when the record says, so a later
- * process with the same pid does not; when ps cannot say, the pid decides
- * and the doubt keeps the run.
+ * Whether the run is going on. Alive: a launcher is starting it (the pending
+ * marker while it waits for the update lock, the start marker from there to
+ * the session: it may be in hostPreStart, with ports reserved), it has a
+ * tmux session, or the supervisor on record in resources.json lives. The
+ * markers are asked first, in the order a start changes them: the marker is
+ * removed only after the session is up. A process counts when its pid is
+ * alive and it started when the record says, so a later process with the
+ * same pid does not; when ps cannot say, the pid decides. Unknown: tmux
+ * could not be asked and nothing else says alive. Unknown is not dead.
  */
-export function runAliveReason(
-  project: string,
-  runId: string,
-  deps: CleanupDeps,
-): string | undefined {
+export function runLiveness(project: string, runId: string, deps: CleanupDeps): Liveness {
   const paths = runPaths(project, runId, deps.home);
-  if ((deps.tmuxAlive ?? tmuxSessionAlive)(paths.tmux)) return `tmux session ${paths.tmux}`;
   const alive = deps.processAlive ?? processAlive;
   const startedAt = deps.processStart ?? processStartedAt;
+  const pending = readPendingStart(pendingStartPath(deps.repoRoot, paths.runId));
+  if (pending && sameProcessAlive(pending, alive, startedAt))
+    return { state: "alive", reason: `starting, launcher process ${pending.pid} has begun` };
   const marker = liveStartMarker(deps.repoRoot, paths.runId, { alive, startedAt });
-  if (marker) return `starting, launcher process ${marker.pid}`;
+  if (marker) return { state: "alive", reason: `starting, launcher process ${marker.pid}` };
+  const session = (deps.tmuxAlive ?? tmuxSession)(paths.tmux);
+  if (session) return { state: "alive", reason: `tmux session ${paths.tmux}` };
   const resources = readRunResources(deps.repoRoot, project, runId);
   if (
     resources &&
@@ -377,8 +558,51 @@ export function runAliveReason(
       startedAt,
     )
   )
-    return `supervisor process ${resources.pid}`;
-  return undefined;
+    return { state: "alive", reason: `supervisor process ${resources.pid}` };
+  if (session === undefined)
+    return {
+      state: "unknown",
+      reason: `tmux could not be asked about session ${paths.tmux}, so whether the run is going on is not known`,
+    };
+  return { state: "dead" };
+}
+
+/** Why the run is not known to be over, or undefined when nothing of it is alive. */
+export function runAliveReason(
+  project: string,
+  runId: string,
+  deps: CleanupDeps,
+): string | undefined {
+  const liveness = runLiveness(project, runId, deps);
+  return liveness.state === "dead" ? undefined : liveness.reason;
+}
+
+/**
+ * The other runs of the repo, r0 included, that are running, starting or
+ * stopping: the detection a start uses for the same question
+ * (active-runs.mts), with a tmux that cannot be asked counted as a session,
+ * plus the launchers that have begun a start and wait for the update lock.
+ */
+function otherRunsGoingOn(project: string, runId: string, deps: CleanupDeps): string[] {
+  const probe = {
+    alive: deps.processAlive ?? processAlive,
+    startedAt: deps.processStart ?? processStartedAt,
+  };
+  const going = activeRuns({
+    repoRoot: deps.repoRoot,
+    project,
+    sessionAlive: (name) => (deps.tmuxAlive ?? tmuxSession)(name) !== false,
+    probe,
+  }).map((run) => `${run.runId} (${run.state})`);
+  const seen = new Set(going.map((entry) => entry.split(" ")[0]));
+  for (const id of markedRunIds(deps.repoRoot)) {
+    const pending = readPendingStart(pendingStartPath(deps.repoRoot, id));
+    if (!seen.has(id) && pending && sameProcessAlive(pending, probe.alive, probe.startedAt))
+      going.push(`${id} (starting)`);
+  }
+  return going
+    .filter((entry) => entry.split(" ")[0] !== runId)
+    .sort((a, b) => runNumber(a.split(" ")[0] as string) - runNumber(b.split(" ")[0] as string));
 }
 
 interface RunStack {
@@ -387,48 +611,73 @@ interface RunStack {
   portBase: number;
 }
 
-const isPort = (value: unknown): value is number =>
-  Number.isInteger(value) && (value as number) > 0 && (value as number) < 65536;
-
 /**
  * The database name and ports hostPostStop needs to take this run's stack
- * down: from the run's own record first (ports.json, then resources.json), since
- * the registry forgets a dead run at the next start; from the registry last.
- * Run r0's record is `.sandcastle/logs/run-ports.json`.
+ * down: from the run's own record first (ports.json, written when the ports
+ * were reserved, then resources.json), since the registry forgets a dead
+ * run at the next start; from the registry last. Run r0's record is
+ * `.sandcastle/logs/run-ports.json`.
+ *
+ * hostPostStop acts on what the values name, so a record counts only when
+ * it is exactly what a start of this run writes: the name `<project>-<run
+ * id>`, a slot inside the repo's `runPorts`, the block right after the
+ * database port. `invalid` says a record was there and none was that.
  */
 function runStack(
   project: string,
   paths: RunPaths,
   resources: RunResources | undefined,
   deps: CleanupDeps,
-): RunStack | undefined {
+): { stack?: RunStack; invalid?: string } {
+  const candidates: { from: string; stack: RunStack }[] = [];
   try {
-    // The record the start wrote when it reserved the ports, before hostPreStart.
-    const file = join(deps.repoRoot, paths.ports);
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-    if (
-      parsed.runId === paths.runId &&
-      typeof parsed.dbName === "string" &&
-      isPort(parsed.dbPort) &&
-      isPort(parsed.portBase)
-    )
-      return { dbName: parsed.dbName, dbPort: parsed.dbPort, portBase: parsed.portBase };
+    const parsed = JSON.parse(readFileSync(join(deps.repoRoot, paths.ports), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    candidates.push({
+      from: paths.ports,
+      stack: {
+        dbName: parsed.runId === paths.runId ? String(parsed.dbName) : "",
+        dbPort: Number(parsed.dbPort),
+        portBase: Number(parsed.portBase),
+      },
+    });
   } catch {
-    // No such file, or not one to trust: the next source.
+    // No such file, or not JSON: the next source.
   }
-  const dbName = runEnv(project, paths.runId, { dbPort: 0, portBase: 0 })[DB_NAME_ENV] as string;
   if (resources?.db)
-    return {
-      dbName: resources.db.name,
-      dbPort: resources.db.port,
-      portBase: resources.db.port + 1,
-    };
+    candidates.push({
+      from: RESOURCES_FILE,
+      stack: {
+        dbName: resources.db.name,
+        dbPort: resources.db.port,
+        portBase: resources.db.port + 1,
+      },
+    });
   const reserved = reservedRunPorts({
     repoRoot: deps.repoRoot,
     runId: paths.runId,
     stateDir: deps.stateDir ?? runPortsStateDir(),
   });
-  return reserved ? { dbName, ...reserved } : undefined;
+  const dbName = runEnv(project, paths.runId, { dbPort: 0, portBase: 0 })[DB_NAME_ENV] as string;
+  if (reserved) candidates.push({ from: "the port registry", stack: { dbName, ...reserved } });
+  const { from, to } = deps.runPorts;
+  const valid = candidates.find(
+    ({ stack }) =>
+      stack.dbName === dbName &&
+      Number.isInteger(stack.dbPort) &&
+      stack.dbPort >= from &&
+      stack.dbPort + RUN_PORT_SLOT - 1 <= to &&
+      stack.portBase === stack.dbPort + 1,
+  );
+  if (valid) return { stack: valid.stack };
+  if (candidates.length === 0) return {};
+  return {
+    invalid: candidates
+      .map(({ from: where, stack }) => `${where}: ${stack.dbName || "?"} on ${stack.dbPort}`)
+      .join("; "),
+  };
 }
 
 export interface CleanupResult {
@@ -437,9 +686,9 @@ export interface CleanupResult {
   removed: string[];
   /** What is the run's and is still there, with the reason; the run's folder stays while this is not empty. */
   left: string[];
-  /** What carries the run's name but could not be tied to it, and was not touched. */
+  /** What carries the run's name but could not be tied to it, or is shared with a run going on, and was not touched. */
   skipped: string[];
-  /** cleanupOrphans: the run turned out to be alive. */
+  /** The cleanup did not start: the run is going on, cannot be told to be over, or is being cleaned. */
   refused?: string;
 }
 
@@ -449,13 +698,24 @@ const reason = (e: unknown): string =>
     .trim()
     .split("\n")[0] as string;
 
-function removeDockerResources(
+/** The run's clone as docker may name it: as given and with symlinks resolved. */
+function cloneDirs(repoRoot: string, paths: RunPaths): string[] {
+  const dir = resolve(repoRoot, paths.agentRepo);
+  try {
+    return [...new Set([dir, realpathSync(dir)])];
+  } catch {
+    return [dir];
+  }
+}
+
+async function removeDockerResources(
   docker: RunDocker,
+  repoRoot: string,
   paths: RunPaths,
   labels: Record<string, string>,
   recorded: string[],
   result: CleanupResult,
-): void {
+): Promise<void> {
   const found = docker.network(paths.network);
   const network = found && hasLabels(found.labels, labels) ? found : undefined;
   if (found && !network)
@@ -472,7 +732,12 @@ function removeDockerResources(
         ours.set(container.id, container);
     }
   }
-  for (const id of recorded) {
+  // What the run recorded, and what mounts its clone right now: a container
+  // that came up after the last record must not outlive the folder it mounts.
+  for (const id of [
+    ...recorded,
+    ...(await docker.containersMounting(cloneDirs(repoRoot, paths))),
+  ]) {
     const container = docker.container(id);
     // The full id itself, not whatever docker resolves the string to.
     if (container && container.id === id) ours.set(container.id, container);
@@ -505,13 +770,47 @@ function removeDockerResources(
   }
 }
 
+/** Per-run locks of the cleanup, under the shared logs directory (they outlive the run's folder). */
+export const CLEANUP_LOCKS = `${LOGS_DIR}/cleanup-lock`;
+
+/** In a numbered run's gh config directory: whose it is. The name alone is also run r0's of project `<project>-r<number>`. */
+export const GH_DIR_MARKER = "sandcastle-run.json";
+
+/** Marks the gh config directory as this run's; nothing when the directory does not exist. */
+export function writeGhDirMarker(
+  dir: string,
+  project: string,
+  runId: string,
+  repoRoot: string,
+): void {
+  if (!existsSync(dir)) return;
+  writeFileSync(
+    join(dir, GH_DIR_MARKER),
+    `${JSON.stringify({ project, runId: parseRunId(runId), repoRoot })}\n`,
+  );
+}
+
+function ghDirIsRuns(dir: string, project: string, runId: string, repoRoot: string): boolean {
+  try {
+    const marker = JSON.parse(readFileSync(join(dir, GH_DIR_MARKER), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    return marker.project === project && marker.runId === runId && marker.repoRoot === repoRoot;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Removes what run `runId` of the project left on this machine and reports
  * it. Safe to call again: a run with nothing left gives an empty result.
- * Throws RunAliveError for a run that is going on or starting, and
- * CleanupBusyError when another cleanup of the same run is at work. Run r0
- * (a loop started without a run id) is cleaned only when asked for by id,
- * and its directory, `.sandcastle` itself, is never removed.
+ * Throws a CleanupRefusedError, with nothing removed, for a run that is
+ * going on or starting (RunAliveError), whose liveness cannot be found out
+ * (LivenessUnknownError), or that another cleanup is at work on
+ * (CleanupBusyError). Run r0 (a loop started without a run id) is cleaned
+ * only when asked for by id, and its directory, `.sandcastle` itself, is
+ * never removed.
  */
 export async function cleanupRun(
   project: string,
@@ -536,22 +835,38 @@ export async function cleanupRun(
   }
 }
 
-/** Per-run locks of the cleanup, under the shared logs directory (they outlive the run's folder). */
-export const CLEANUP_LOCKS = `${LOGS_DIR}/cleanup-lock`;
-
 async function cleanupLocked(
   project: string,
   id: string,
   deps: CleanupDeps,
 ): Promise<CleanupResult> {
-  const paths = runPaths(project, id, deps.home);
-  const log = deps.log ?? (() => {});
-  const alive = runAliveReason(project, id, deps);
-  if (alive)
+  const liveness = runLiveness(project, id, deps);
+  if (liveness.state === "alive")
     throw new RunAliveError(
-      `Run ${id} of ${project} is going on (${alive}); nothing was removed. Stop it first: sandcastle-loop stop --run-id ${id}`,
+      `Run ${id} of ${project} is going on (${liveness.reason}); nothing was removed. Stop it first: sandcastle-loop stop --run-id ${id}`,
+    );
+  if (liveness.state === "unknown")
+    throw new LivenessUnknownError(
+      `Run ${id} of ${project} is not cleaned: ${liveness.reason}. Nothing was removed.`,
     );
   const result: CleanupResult = { runId: id, removed: [], left: [], skipped: [] };
+  try {
+    await removeRun(project, id, deps, result);
+  } catch (e) {
+    // What was done stays in the result; the rest is the run's and still there.
+    result.left.push(`the cleanup stopped on an error: ${reason(e)}`);
+  }
+  return result;
+}
+
+async function removeRun(
+  project: string,
+  id: string,
+  deps: CleanupDeps,
+  result: CleanupResult,
+): Promise<void> {
+  const paths = runPaths(project, id, deps.home);
+  const log = deps.log ?? (() => {});
   const numbered = id !== DEFAULT_RUN_ID;
   const resources = readRunResources(deps.repoRoot, project, id);
   const stateDir = deps.stateDir ?? runPortsStateDir();
@@ -559,8 +874,9 @@ async function cleanupLocked(
 
   if (deps.docker) {
     try {
-      removeDockerResources(
+      await removeDockerResources(
         deps.docker,
+        deps.repoRoot,
         paths,
         runLabels(project, id, deps.repoRoot),
         resources?.containers ?? [],
@@ -581,40 +897,14 @@ async function cleanupLocked(
       result.left.push(`run ${id} came alive during the cleanup (${now}); the rest was left`);
     return now !== undefined;
   };
-  if (cameAlive()) return result;
+  if (cameAlive()) return;
 
-  if (deps.hostPostStop) {
-    // Run r0 of a repo without perRunDatabase got no variables at its start
-    // (run-ports.mts) and gets none here.
-    const stack = runStack(project, paths, resources, deps);
-    const vars =
-      !numbered && !deps.perRunDatabase
-        ? {}
-        : stack
-          ? {
-              ...runEnv(project, id, { dbPort: stack.dbPort, portBase: stack.portBase }),
-              [DB_NAME_ENV]: stack.dbName,
-            }
-          : undefined;
-    if (vars === undefined) {
-      // No record of ports: the start ended before it reserved any, so
-      // before hostPreStart, and there is no stack of this run.
-      log(`Run ${id}: no ports on record, hostPostStop has no stack to take down.`);
-    } else {
-      try {
-        const outcome = await deps.hostPostStop(vars, paths.claim);
-        if (outcome.failure) result.left.push(`hostPostStop: ${outcome.failure}`);
-        else if (outcome.ran) result.removed.push("hostPostStop ran");
-      } catch (e) {
-        result.left.push(`hostPostStop: ${reason(e)}`);
-      }
-    }
-  }
+  if (deps.hostPostStop) await takeStackDown(project, paths, resources, deps, result, log);
 
-  if (cameAlive()) return result;
+  if (cameAlive()) return;
   // What is left of a start whose launcher died; a live one was refused above.
-  const marker = startMarkerPath(deps.repoRoot, id);
-  if (existsSync(marker)) {
+  for (const marker of [startMarkerPath(deps.repoRoot, id), pendingStartPath(deps.repoRoot, id)]) {
+    if (!existsSync(marker)) continue;
     rmSync(marker, { force: true });
     result.removed.push("start marker");
   }
@@ -624,8 +914,15 @@ async function cleanupLocked(
     releaseRunPorts({ repoRoot: deps.repoRoot, runId: id, stateDir });
     if (reserved) result.removed.push(`ports from ${reserved.dbPort}`);
   }
-  if (numbered) {
-    if (existsSync(paths.ghDir)) {
+  if (!numbered) return;
+  if (existsSync(paths.ghDir)) {
+    // The directory's name is also run r0's of a project named
+    // `<project>-<run id>`: only the one this run marked as its own goes.
+    if (!ghDirIsRuns(paths.ghDir, project, id, deps.repoRoot))
+      result.skipped.push(
+        `gh-config ${paths.ghDir}: not marked as run ${id} of this clone, left alone`,
+      );
+    else {
       try {
         rmSync(paths.ghDir, { recursive: true, force: true });
         result.removed.push(`gh-config ${paths.ghDir}`);
@@ -633,18 +930,111 @@ async function cleanupLocked(
         result.left.push(`gh-config ${paths.ghDir}: ${reason(e)}`);
       }
     }
+  }
+  const dir = join(deps.repoRoot, paths.dir);
+  // Only ever `.sandcastle/runs/<run id>`: run r0's directory is `.sandcastle`.
+  if (result.left.length === 0 && paths.dir === `${RUNS_DIR}/${id}` && existsSync(dir)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      result.removed.push(`dir ${paths.dir}`);
+    } catch (e) {
+      result.left.push(`dir ${paths.dir}: ${reason(e)}`);
+    }
+  }
+}
+
+/** The hostPostStop step: the stack hostPreStart brought up for this run goes down, when it is this run's alone to take down. */
+async function takeStackDown(
+  project: string,
+  paths: RunPaths,
+  resources: RunResources | undefined,
+  deps: CleanupDeps,
+  result: CleanupResult,
+  log: (line: string) => void,
+): Promise<void> {
+  const id = paths.runId;
+  const numbered = id !== DEFAULT_RUN_ID;
+  const stateDir = deps.stateDir ?? runPortsStateDir();
+  // Without perRunDatabase the repo's commands address one stack whichever
+  // run calls them (a start refuses a second run for the same reason,
+  // start-update.mts). Taking it down here would stop the database under a
+  // run that is going on.
+  if (!deps.perRunDatabase) {
+    const others = otherRunsGoingOn(project, id, deps);
+    if (others.length > 0) {
+      result.skipped.push(
+        `hostPostStop: not run, the repo has one stack for all its runs (perRunDatabase is off) and other runs are going on: ${others.join(", ")}`,
+      );
+      return;
+    }
+  }
+  // Run r0 of a repo without perRunDatabase got no variables at its start
+  // (run-ports.mts) and gets none here.
+  let vars: Record<string, string> = {};
+  if (numbered || deps.perRunDatabase) {
+    const { stack, invalid } = runStack(project, paths, resources, deps);
+    if (invalid !== undefined) {
+      result.left.push(
+        `hostPostStop: not run, the ports on record are not what a start of run ${id} writes (${invalid}; expected ${project}-${id} inside ${deps.runPorts.from}-${deps.runPorts.to}). Take the run's stack down by hand, then remove the record.`,
+      );
+      return;
+    }
+    if (!stack) {
+      // No record of ports: the start ended before it reserved any, so
+      // before hostPreStart, and there is no stack of this run.
+      log(`Run ${id}: no ports on record, hostPostStop has no stack to take down.`);
+      return;
+    }
+    // The registry gives a dead run's ports to the next start: the stack on
+    // them may be another run's by now.
+    const holderAlive =
+      deps.portHolderAlive ??
+      ((holder: PortHolder): boolean =>
+        (deps.tmuxAlive ?? tmuxSession)(holder.tmux) !== false ||
+        liveStartMarker(holder.repoRoot, holder.runId) !== undefined);
+    const other = portHolders(stateDir).find(
+      (holder) =>
+        !(holder.repoRoot === deps.repoRoot && holder.runId === id) &&
+        Math.abs(holder.dbPort - stack.dbPort) < RUN_PORT_SLOT &&
+        holderAlive(holder),
+    );
+    if (other) {
+      result.left.push(
+        `hostPostStop: not run, ports from ${stack.dbPort} are now held by run ${other.runId} of ${other.repoRoot}, which is going on`,
+      );
+      return;
+    }
+    vars = {
+      ...runEnv(project, id, { dbPort: stack.dbPort, portBase: stack.portBase }),
+      [DB_NAME_ENV]: stack.dbName,
+    };
+    // The claim of a numbered run is in its folder, and host.mts never
+    // brings the folder back: without it the commands would not run and
+    // nothing would say so, while the ports of a stack that may be up are
+    // let go. The cleanup holds the run's lock and found it dead, so the
+    // folder is its to put back; it goes again once the stack is down.
     const dir = join(deps.repoRoot, paths.dir);
-    // Only ever `.sandcastle/runs/<run id>`: run r0's directory is `.sandcastle`.
-    if (result.left.length === 0 && paths.dir === `${RUNS_DIR}/${id}` && existsSync(dir)) {
+    if (numbered && paths.dir === `${RUNS_DIR}/${id}` && !existsSync(dir)) {
       try {
-        rmSync(dir, { recursive: true, force: true });
-        result.removed.push(`dir ${paths.dir}`);
+        mkdirSync(dir, { recursive: true });
+        log(
+          `Run ${id}: its folder was gone while ports from ${stack.dbPort} are on record; put back for the hostPostStop claim.`,
+        );
       } catch (e) {
-        result.left.push(`dir ${paths.dir}: ${reason(e)}`);
+        result.left.push(
+          `hostPostStop: not run, the folder of run ${id} is gone and could not be put back for the claim (${reason(e)}); the stack on ports from ${stack.dbPort} may still be up. The ports stay reserved.`,
+        );
+        return;
       }
     }
   }
-  return result;
+  try {
+    const outcome = await deps.hostPostStop?.(vars, paths.claim);
+    if (outcome?.failure) result.left.push(`hostPostStop: ${outcome.failure}`);
+    else if (outcome?.ran) result.removed.push("hostPostStop ran");
+  } catch (e) {
+    result.left.push(`hostPostStop: ${reason(e)}`);
+  }
 }
 
 const runNumber = (runId: string): number => Number(runId.slice(1));
@@ -658,14 +1048,18 @@ function numberedRunId(value: string | undefined): string | undefined {
   }
 }
 
-/**
- * Ids of the numbered runs of this project and clone that have something on
- * the machine (a folder, whatever is left in it, or a labelled network) and
- * nothing alive, lowest first. Never r0: a loop started by hand is not the
- * Dispatcher's to clear.
- */
-export function findOrphans(project: string, deps: CleanupDeps): string[] {
+interface OrphanScan {
+  /** Runs with something on the machine and nothing alive. */
+  orphans: string[];
+  /** Runs with something on the machine whose liveness could not be found out. */
+  unknown: { runId: string; reason: string }[];
+  /** Set when docker could not be asked for the networks of runs: runs without a folder are not seen. */
+  dockerError?: string;
+}
+
+function scanOrphans(project: string, deps: CleanupDeps): OrphanScan {
   const ids = new Set<string>(listRunIds(deps.repoRoot));
+  let dockerError: string | undefined;
   if (deps.docker) {
     try {
       const wanted = { [LABEL_PROJECT]: project, [LABEL_REPO]: deps.repoRoot };
@@ -681,26 +1075,153 @@ export function findOrphans(project: string, deps: CleanupDeps): string[] {
           ids.add(id);
       }
     } catch (e) {
-      (deps.log ?? (() => {}))(`docker could not list the networks of runs: ${reason(e)}`);
+      dockerError = reason(e);
     }
   }
-  return [...ids]
-    .filter((id) => runAliveReason(project, id, deps) === undefined)
-    .sort((a, b) => runNumber(a) - runNumber(b));
+  const scan: OrphanScan = { orphans: [], unknown: [], ...(dockerError ? { dockerError } : {}) };
+  for (const id of [...ids].sort((a, b) => runNumber(a) - runNumber(b))) {
+    const liveness = runLiveness(project, id, deps);
+    if (liveness.state === "dead") scan.orphans.push(id);
+    else if (liveness.state === "unknown")
+      scan.unknown.push({ runId: id, reason: liveness.reason });
+  }
+  return scan;
 }
 
-/** Cleans every orphan (findOrphans). A run that came alive in between is reported as refused. */
-export async function cleanupOrphans(project: string, deps: CleanupDeps): Promise<CleanupResult[]> {
-  const results: CleanupResult[] = [];
-  for (const runId of findOrphans(project, deps)) {
-    try {
-      results.push(await cleanupRun(project, runId, deps));
-    } catch (e) {
-      if (!(e instanceof CleanupRefusedError)) throw e;
-      results.push({ runId, removed: [], left: [], skipped: [], refused: e.message });
+/**
+ * Ids of the numbered runs of this project and clone that have something on
+ * the machine (a folder, whatever is left in it, or a labelled network) and
+ * nothing alive, lowest first. Never r0: a loop started by hand is not the
+ * Dispatcher's to clear. A run whose liveness is unknown is not an orphan.
+ */
+export function findOrphans(project: string, deps: CleanupDeps): string[] {
+  return scanOrphans(project, deps).orphans;
+}
+
+export interface OrphansResult {
+  /** One entry per run looked at: cleaned, or refused. */
+  runs: CleanupResult[];
+  /** Docker could not be asked which runs have a network: a run without a folder may have been missed. */
+  dockerUnavailable: boolean;
+  /** What stopped the pass before every run was looked at; `runs` holds what was done until then. */
+  error?: string;
+}
+
+/**
+ * Cleans every orphan. A run that turned out to be going on, or whose
+ * liveness is unknown, is in `runs` as refused. Never throws: what was done
+ * before an error is in the result with the error.
+ */
+export async function cleanupOrphans(project: string, deps: CleanupDeps): Promise<OrphansResult> {
+  const result: OrphansResult = { runs: [], dockerUnavailable: false };
+  try {
+    const scan = scanOrphans(project, deps);
+    result.dockerUnavailable = scan.dockerError !== undefined;
+    if (scan.dockerError)
+      (deps.log ?? (() => {}))(`docker could not list the networks of runs: ${scan.dockerError}`);
+    for (const { runId, reason: why } of scan.unknown)
+      result.runs.push({
+        runId,
+        removed: [],
+        left: [],
+        skipped: [],
+        refused: `Run ${runId} of ${project} is not cleaned: ${why}. Nothing was removed.`,
+      });
+    for (const runId of scan.orphans) {
+      try {
+        result.runs.push(await cleanupRun(project, runId, deps));
+      } catch (e) {
+        if (!(e instanceof CleanupRefusedError)) throw e;
+        result.runs.push({ runId, removed: [], left: [], skipped: [], refused: e.message });
+      }
     }
+    result.runs.sort((a, b) => runNumber(a.runId) - runNumber(b.runId));
+  } catch (e) {
+    result.error = reason(e);
   }
-  return results;
+  return result;
+}
+
+/**
+ * Exit codes of `cleanup`. A caller that only reads the code must not take
+ * "could not tell" or "something is still there" for clean.
+ */
+export const CLEANUP_EXIT = {
+  /** Nothing of the run or runs is left, nothing was refused. */
+  clean: 0,
+  /** The command failed: bad arguments, an error outside a run's cleanup. */
+  error: 1,
+  /** Something is left (see `left`), or docker could not say which runs exist. */
+  left: 3,
+  /** Refused, nothing removed: the run is going on, its liveness is unknown, or another cleanup works on it. Call again later. */
+  refused: RETRYABLE_EXIT_CODE,
+} as const;
+
+export interface CleanupIo {
+  /** stdout: with --json exactly one line, the JSON object. */
+  out(line: string): void;
+  /** stderr: what was done, for a human. */
+  err(line: string): void;
+}
+
+function describeResult(result: CleanupResult, io: CleanupIo): void {
+  if (result.refused) {
+    io.err(result.refused);
+    return;
+  }
+  for (const line of result.removed) io.err(`${result.runId}: removed ${line}`);
+  for (const line of result.skipped) io.err(`${result.runId}: skipped ${line}`);
+  for (const line of result.left) io.err(`${result.runId}: LEFT ${line}`);
+  if (result.removed.length + result.skipped.length + result.left.length === 0)
+    io.err(`${result.runId}: nothing to remove`);
+}
+
+const exitFor = (results: CleanupResult[]): number =>
+  results.some((r) => r.left.length > 0)
+    ? CLEANUP_EXIT.left
+    : results.some((r) => r.refused !== undefined)
+      ? CLEANUP_EXIT.refused
+      : CLEANUP_EXIT.clean;
+
+/**
+ * The `cleanup` command: does the work, prints the result and returns the
+ * exit code. With --json the object is printed whatever happened.
+ */
+export async function runCleanupCommand(
+  args: CleanupArgs,
+  project: string,
+  deps: CleanupDeps,
+  io: CleanupIo,
+): Promise<number> {
+  if (args.orphans) {
+    const result = await cleanupOrphans(project, deps);
+    if (args.json) io.out(JSON.stringify({ schema: 1, ...result }));
+    for (const run of result.runs) describeResult(run, io);
+    if (result.dockerUnavailable)
+      io.err(
+        "LEFT docker could not be asked which runs have a network: a run without a folder may be left.",
+      );
+    if (result.error) io.err(`The cleanup stopped on an error: ${result.error}`);
+    else if (result.runs.length === 0 && !result.dockerUnavailable)
+      io.err("No run of this repo without a live process has anything left.");
+    if (result.error) return CLEANUP_EXIT.error;
+    const code = exitFor(result.runs);
+    return code === CLEANUP_EXIT.clean && result.dockerUnavailable ? CLEANUP_EXIT.left : code;
+  }
+  const runId = args.runId as string;
+  let result: CleanupResult;
+  let error: string | undefined;
+  try {
+    result = await cleanupRun(project, runId, deps);
+  } catch (e) {
+    result = { runId, removed: [], left: [], skipped: [] };
+    if (e instanceof CleanupRefusedError) result.refused = e.message;
+    else error = reason(e);
+  }
+  if (args.json) io.out(JSON.stringify({ schema: 1, ...result, ...(error ? { error } : {}) }));
+  if (error) io.err(`The cleanup of ${runId} failed: ${error}`);
+  else describeResult(result, io);
+  return error ? CLEANUP_EXIT.error : exitFor([result]);
 }
 
 export class CleanupArgsError extends Error {}

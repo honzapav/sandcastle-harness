@@ -62,8 +62,11 @@ import {
 } from "./bounds.mts";
 import {
   containersMounting,
+  DOCKER_ASK_TIMEOUT_MS,
+  networkContainers,
   recordRunContainers,
   runLabels,
+  writeGhDirMarker,
   writeRunResources,
 } from "./cleanup.mts";
 import { applyEnvOverrides, batchBranch, type HarnessConfig, REVIEW_ONLY_ENV } from "./config.mts";
@@ -491,8 +494,14 @@ export interface SupervisorDeps {
   onStopSignal?: (handler: (signal: string) => Promise<void>) => void;
   /** Docker mode with egress on: the allowlist proxy; production starts it with docker. */
   egress?: EgressRuntime;
-  /** Egress off: ids of the containers mounting the run's clone; production asks docker (cleanup.mts). */
-  containersMounting?: (dirs: string[]) => string[];
+  /**
+   * Full ids of the run's containers right now: `network` set, the ones on
+   * the run's network, otherwise (egress off) the ones mounting `dirs`, the
+   * run's clone. Production asks docker (cleanup.mts).
+   */
+  runContainers?: (where: { network?: string; dirs: string[] }) => Promise<string[]>;
+  /** How long the end of an agent run waits for that answer; production: one docker question's limit. */
+  runContainersWaitMs?: number;
   /** Builds the proxy from the run's options when `egress` is not given; production: createEgressRuntime. */
   createEgress?: (options: EgressOptions) => EgressRuntime;
   /** The webhook's HTTP client; production uses the global fetch. */
@@ -688,6 +697,10 @@ export async function runSupervisor(
     await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
     exit(1);
   }
+  // The directory's name is also run r0's of a project named
+  // `<project>-<run id>`: a cleanup removes only one this run marked.
+  if (config.githubApp && paths.runId !== DEFAULT_RUN_ID)
+    writeGhDirMarker(paths.ghDir, config.project, paths.runId, repoRoot);
   stopGithub = github.stop;
   revokeGithub = () => github.revoke?.() ?? Promise.resolve();
   await haltIfEnding();
@@ -1206,23 +1219,30 @@ export async function runSupervisor(
   // its network, or, without a network of its own (egress off), what mounts
   // its clone: that record is how a cleanup knows the container.
   const runClone = resolve(repoRoot, paths.agentRepo);
-  const runContainers = (): string[] => {
-    if (egress) return egress.containers?.() ?? [];
+  const runContainers = (): Promise<string[]> => {
     let real = runClone;
     try {
       real = realpathSync(runClone);
     } catch {
       // Not cloned yet.
     }
-    return (deps.containersMounting ?? containersMounting)([...new Set([runClone, real])]);
+    const dirs = [...new Set([runClone, real])];
+    if (deps.runContainers) return deps.runContainers({ network: egress?.network, dirs });
+    return egress ? networkContainers(egress.network) : containersMounting(dirs);
   };
-  const recordContainers = (): void => {
-    if (paths.runId === DEFAULT_RUN_ID || !inContainer) return;
-    try {
-      recordRunContainers(repoRoot, config.project, paths.runId, runContainers());
-    } catch (e) {
-      log(`Could not record the run's containers: ${(e as Error).message}`);
-    }
+  // Never in the way of the loop: docker is asked without blocking, one
+  // question at a time with a time limit, and a docker that does not answer
+  // only means nothing is recorded this time.
+  let recording: Promise<void> | undefined;
+  const recordContainers = (): Promise<void> => {
+    if (paths.runId === DEFAULT_RUN_ID || !inContainer) return Promise.resolve();
+    recording ??= runContainers()
+      .then((ids) => recordRunContainers(repoRoot, config.project, paths.runId, ids))
+      .catch(() => {})
+      .finally(() => {
+        recording = undefined;
+      });
+    return recording;
   };
   // A numbered run says which phase it is in when an agent call starts, and
   // keeps its state fresh from the call's stream (at most once a minute):
@@ -1247,19 +1267,29 @@ export async function runSupervisor(
   };
   const runAgent: typeof baseRunAgent = async (options) => {
     egress?.ensure();
-    recordContainers();
+    void recordContainers();
     // Soon after the start, when the agent's container is up, then at a slower pace.
-    const first = setTimeout(recordContainers, CONTAINER_FIRST_RECORD_MS);
-    const recording = setInterval(recordContainers, CONTAINER_RECORD_MS);
+    const first = setTimeout(() => void recordContainers(), CONTAINER_FIRST_RECORD_MS);
+    const every = setInterval(() => void recordContainers(), CONTAINER_RECORD_MS);
     first.unref();
-    recording.unref();
+    every.unref();
     const offset = egress?.mark() ?? 0;
     try {
       return await baseRunAgent(reported(options));
     } finally {
       clearTimeout(first);
-      clearInterval(recording);
-      recordContainers();
+      clearInterval(every);
+      // Once more, for a container the library could not remove; not longer
+      // than one docker question may take.
+      let giveUp: NodeJS.Timeout | undefined;
+      await Promise.race([
+        (recording ?? Promise.resolve()).then(() => recordContainers()),
+        new Promise<void>((done) => {
+          giveUp = setTimeout(done, deps.runContainersWaitMs ?? DOCKER_ASK_TIMEOUT_MS);
+          giveUp.unref();
+        }),
+      ]);
+      clearTimeout(giveUp);
       const refused = egress?.refusalsSince(offset);
       if (refused) log(refused);
     }

@@ -125,6 +125,8 @@ const baseDeps = {
     mark: () => 0,
     refusalsSince: () => undefined,
   },
+  // Never the real docker: a numbered run asks which containers are its own.
+  runContainers: async () => [] as string[],
 };
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
@@ -5959,6 +5961,7 @@ test("a numbered run puts itself on record: resources.json with its pid, databas
   const proxy = "1".repeat(64);
   const agent = "2".repeat(64);
   let agentUp = false;
+  let askedNetwork: string | undefined;
   const { egress: fakeEgress, ...deps } = baseDeps;
   await asRun(RUN_VARS, () =>
     assert.rejects(
@@ -5966,11 +5969,11 @@ test("a numbered run puts itself on record: resources.json with its pid, databas
         ...deps,
         createEgress: (options) => {
           egressOptions = options;
-          return {
-            ...fakeEgress,
-            network: options.network as string,
-            containers: () => (agentUp ? [proxy, agent] : [proxy]),
-          };
+          return { ...fakeEgress, network: options.network as string };
+        },
+        runContainers: async (where) => {
+          askedNetwork = where.network;
+          return agentUp ? [proxy, agent] : [proxy];
         },
         runAgent: async () => {
           agentUp = true;
@@ -5999,6 +6002,7 @@ test("a numbered run puts itself on record: resources.json with its pid, databas
     port: Number(RUN_VARS.SANDCASTLE_DB_PORT),
   });
   assert.deepEqual(resources.containers, [proxy, agent]);
+  assert.equal(askedNetwork, "sandcastle-egress-testproj-r7");
   // A numbered run refuses a network that is not its own (egress.mts).
   assert.equal(egressOptions?.requireLabels, true);
 });
@@ -6012,12 +6016,9 @@ test("run r0 writes no resources.json, and its network is labelled as r0's", asy
       ...deps,
       createEgress: (options) => {
         egressOptions = options;
-        return {
-          ...fakeEgress,
-          network: options.network as string,
-          containers: () => ["1".repeat(64)],
-        };
+        return { ...fakeEgress, network: options.network as string };
       },
+      runContainers: async () => ["1".repeat(64)],
       runAgent: async () => okResult(),
     }),
     (e: unknown) => e instanceof ExitError && e.code === 0,
@@ -6040,8 +6041,9 @@ test("a numbered run with egress off records the containers that mount its clone
       runSupervisor(config, root, {
         ...baseDeps,
         prepareAgentRepo: (repoRoot, _main, agentRepoPath) => join(repoRoot, agentRepoPath),
-        containersMounting: (dirs) => {
-          askedFor = dirs;
+        runContainers: async (where) => {
+          assert.equal(where.network, undefined);
+          askedFor = where.dirs;
           return agentUp ? [agent] : [];
         },
         runAgent: async () => {
@@ -6093,6 +6095,91 @@ test("a numbered run whose network is another run's ends before any agent run, a
   }
   assert.match(logged.join("\n"), /exists and is not run r7's/);
   assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8").trim().split(" ")[0], "r7");
+});
+
+test("a docker that does not answer does not hold the loop: recording the run's containers is given up on", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true });
+  let asked = 0;
+  const began = Date.now();
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runContainers: () => {
+          asked += 1;
+          return new Promise<string[]>(() => {});
+        },
+        runContainersWaitMs: 20,
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  // Asked, never answered: nothing is on record and the run went on.
+  assert.equal(asked, 1);
+  assert.ok(Date.now() - began < 4_000);
+  const resources = JSON.parse(
+    readFileSync(join(root, ".sandcastle", "runs", "r7", "resources.json"), "utf8"),
+  );
+  assert.deepEqual(resources.containers, []);
+});
+
+test("a docker that fails does not end the run", async () => {
+  const root = makeRepoRoot();
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(runConfig(root, { perRunDatabase: true }), root, {
+        ...baseDeps,
+        runContainers: async () => {
+          throw new Error("Cannot connect to the Docker daemon");
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+});
+
+test("a numbered run with an App marks its gh config directory as its own; run r0 does not", async () => {
+  const home = mkdtempSync(join(tmpdir(), "supervisor-home-"));
+  const realHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    for (const numbered of [true, false]) {
+      const root = makeRepoRoot();
+      let dir: string | undefined;
+      const run = () =>
+        assert.rejects(
+          runSupervisor(normalizeConfig(APP_CONFIG), root, {
+            ...baseDeps,
+            startGithubAuth: async (_config, options) => {
+              dir = options.dir ?? join(home, "gh-r0");
+              mkdirSync(dir, { recursive: true });
+              return { agentEnv: {}, mounts: [], stop: () => {} };
+            },
+            runAgent: async () => okResult(),
+          }),
+          (e: unknown) => e instanceof ExitError && e.code === 0,
+        );
+      if (numbered) await asRun(RUN_VARS, run);
+      else await run();
+      const marker = join(dir as string, "sandcastle-run.json");
+      if (!numbered) {
+        assert.equal(existsSync(marker), false);
+        continue;
+      }
+      assert.equal(dir, join(home, ".cache", "sandcastle", "github-app", "appproj-r7"));
+      assert.deepEqual(JSON.parse(readFileSync(marker, "utf8")), {
+        project: "appproj",
+        runId: "r7",
+        repoRoot: root,
+      });
+    }
+  } finally {
+    if (realHome === undefined) delete process.env.HOME;
+    else process.env.HOME = realHome;
+  }
 });
 
 // The Dispatcher's runs (src/commands/, ADR-0004): a numbered run reports to

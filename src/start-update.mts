@@ -2,14 +2,19 @@ import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type ActiveRun, describeRuns } from "./active-runs.mts";
 import type { HarnessConfig } from "./config.mts";
+import { ConfigError } from "./config.mts";
 import {
   type HarnessInstallState,
   installIsStale,
   SANDCASTLE_DIR,
   SANDCASTLE_PACKAGE_PATH,
 } from "./install.mts";
+import { StartError } from "./launch.mts";
+import { MainTreeError } from "./main-tree.mts";
 import { assertRunNames } from "./run-dir.mts";
-import { DEFAULT_RUN_ID } from "./run-id.mts";
+import { RunIdError } from "./run-id.mts";
+import { RunPortsError } from "./run-ports.mts";
+import { LockLostError, LockTimeoutError } from "./update-lock.mts";
 
 // What `start` and `check` do while they hold the update lock
 // (update-lock.mts): bring the shared clone to origin/<main> and the harness
@@ -99,9 +104,19 @@ function refuseStart(steps: UpdateSteps, active: ActiveRun[]): void {
       `Run ${runId} is already being started${same.pid === undefined ? "" : ` by process ${same.pid}`}; wait for that start to end.`,
       "run-starting",
     );
+  // After a `stop` the run's supervisor goes on until its hostPostStop is
+  // over; a new supervisor of the same run would share its directory, its
+  // record and its stack with it.
+  const ending = active.find((run) => run.runId === runId && run.state === "stopping");
+  if (ending)
+    throw new RetryableStartError(
+      `Run ${runId} is not started yet: the supervisor of its last loop (process ${ending.pid}) is still finishing; start again when it has ended.`,
+    );
   const others = active.filter((run) => run.runId !== runId);
   const hooks = config.hostPreStart.length + config.hostPostStop.length > 0;
-  if (runId !== DEFAULT_RUN_ID && hooks && !config.perRunDatabase && others.length > 0)
+  // Either way round: a start without a run id under a numbered run, or a
+  // numbered one under any other.
+  if (hooks && !config.perRunDatabase && others.length > 0)
     throw new RetryableStartError(
       `Run ${runId} is not started: this repo has hostPreStart/hostPostStop commands and perRunDatabase is false, so its runs share one stack, and the hostPostStop of one run would take it down under the other. Going on: ${describeRuns(others)}. Start again when it is over, or make the stack per run (perRunDatabase: true, see README, Runs).`,
       "shared-stack",
@@ -206,4 +221,30 @@ export function launcherAdoptsLock(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The exit status of the launcher for an error it reports as a message:
+ * RETRYABLE_EXIT_CODE when nothing is wrong with the repo and the same start
+ * will work later (another start holds a lock, runs are going on, every port
+ * of the range is some run's), 1 when a retry does not fix it, undefined for
+ * an error that is not the launcher's to word (a bug: it is thrown on).
+ */
+export function exitCodeFor(error: unknown): number | undefined {
+  if (
+    error instanceof RetryableStartError ||
+    error instanceof LockTimeoutError ||
+    error instanceof LockLostError ||
+    error instanceof RunPortsError
+  )
+    return RETRYABLE_EXIT_CODE;
+  if (
+    error instanceof StartError ||
+    error instanceof ConfigError ||
+    error instanceof MainTreeError ||
+    error instanceof RunIdError ||
+    error instanceof InstallError
+  )
+    return 1;
+  return undefined;
 }

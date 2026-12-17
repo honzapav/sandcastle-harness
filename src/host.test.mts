@@ -555,3 +555,50 @@ test("a numbered run's claim does not bring back a run directory that was remove
   // Run r0's claim lives in the logs directory, which a first start creates.
   assert.equal(claimHostPostStop(root), true);
 });
+
+test("a failed hostPostStop leaves a claim that says so, and a caller that asks for it runs the commands again", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-failed-"));
+  const mark = join(root, "ran");
+  const options = { repoRoot: root, timeoutSeconds: 5, log: () => {} };
+  const first = await runHostPostStop([`echo try >> ${mark}; exit 1`], options);
+  assert.match(first.failure ?? "", /exit 1/);
+  assert.match(readFileSync(join(root, HOST_POST_STOP_CLAIM_PATH), "utf8"), /^failed\n/);
+  assert.equal(hostPostStopState(root), "failed");
+
+  // The other party of the same loop end (stop after the supervisor) does not run them twice.
+  assert.deepEqual(await runHostPostStop([`echo other >> ${mark}`], options), {
+    ran: false,
+    failure: null,
+  });
+  // A cleanup does: the stack may still be up. It fails again and stays to be retried.
+  const again = await runHostPostStop([`echo try >> ${mark}; exit 1`], {
+    ...options,
+    retryFailed: true,
+  });
+  assert.equal(again.ran, true);
+  assert.match(again.failure ?? "", /exit 1/);
+  assert.equal(hostPostStopState(root), "failed");
+  // Once it succeeds the claim is done, and nothing runs it again.
+  assert.deepEqual(
+    await runHostPostStop([`echo down >> ${mark}`], { ...options, retryFailed: true }),
+    { ran: true, failure: null },
+  );
+  assert.equal(hostPostStopState(root), "done");
+  assert.deepEqual(
+    await runHostPostStop([`echo never >> ${mark}`], { ...options, retryFailed: true }),
+    { ran: false, failure: null },
+  );
+  assert.equal(readFileSync(mark, "utf8"), "try\ntry\ndown\n");
+});
+
+test("a hostPostStop that timed out is a failed one", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-timeout-"));
+  const result = await runHostPostStop(["sleep 5"], {
+    repoRoot: root,
+    timeoutSeconds: 0.2,
+    killGraceMs: 50,
+    log: () => {},
+  });
+  assert.match(result.failure ?? "", /timed out|did not finish|killed/i);
+  assert.equal(hostPostStopState(root), "failed");
+});

@@ -10,13 +10,12 @@ import { checkLines } from "./check.mts";
 import {
   CleanupArgsError,
   type CleanupDeps,
-  CleanupRefusedError,
-  type CleanupResult,
-  cleanupOrphans,
   cleanupRun,
   createRunDocker,
   parseCleanupArgs,
   runAliveReason,
+  runCleanupCommand,
+  writePendingStart,
 } from "./cleanup.mts";
 import { CommandError, describeError, errorReply, printJson } from "./commands/json.mts";
 import { isSupervisorCall, parseRunArgs, runReply, takeRunFlag } from "./commands/run.mts";
@@ -73,18 +72,12 @@ import {
   startedLines,
   stopRunVars,
 } from "./launch.mts";
-import { checkMainTree, MainTreeError } from "./main-tree.mts";
+import { checkMainTree } from "./main-tree.mts";
 import { createNotifier, type NotifyEvent } from "./notify.mts";
 import { notifyCommandFor } from "./notifygate.mts";
 import { type RunPaths, runPaths } from "./run-dir.mts";
-import { DEFAULT_RUN_ID, RunIdError, takeRunId } from "./run-id.mts";
-import {
-  RunPortsError,
-  reservedRunPorts,
-  reserveRunPorts,
-  runEnv,
-  withRunEnv,
-} from "./run-ports.mts";
+import { DEFAULT_RUN_ID, takeRunId } from "./run-id.mts";
+import { reservedRunPorts, reserveRunPorts, runEnv, withRunEnv } from "./run-ports.mts";
 import {
   clearRunRecords,
   LAUNCH_FILE,
@@ -104,10 +97,9 @@ import {
   secretValue,
 } from "./secretstore.mts";
 import {
-  InstallError,
+  exitCodeFor,
   launcherAdoptsLock,
   RETRYABLE_EXIT_CODE,
-  RetryableStartError,
   UPDATE_PENDING,
   updateForUnreadableConfig,
   updateSharedClone,
@@ -117,8 +109,6 @@ import {
   adoptDirLock,
   type DirLock,
   IMAGE_LOCK_PATH,
-  LockLostError,
-  LockTimeoutError,
   sameProcessAlive,
   UPDATE_LOCK_ENV,
   UPDATE_LOCK_PATH,
@@ -837,6 +827,7 @@ function cleanupDeps(config: HarnessConfig, say: (line: string) => void): Cleanu
     repoRoot: process.cwd(),
     docker: config.sandbox === "host" ? undefined : createRunDocker(),
     perRunDatabase: config.perRunDatabase,
+    runPorts: config.runPorts,
     log: say,
     hostPostStop:
       config.hostPostStop.length === 0
@@ -847,52 +838,23 @@ function cleanupDeps(config: HarnessConfig, say: (line: string) => void): Cleanu
               env: hostCommandEnv(withRunEnv(process.env, vars)),
               timeoutSeconds: config.hostPostStopTimeoutSeconds,
               log: say,
+              // The run's own try may have failed with the stack still up.
+              retryFailed: true,
             }),
   };
 }
 
 // What a run left on this machine goes away: `--run <id>` for one run,
 // `--orphans` for every numbered run of this clone with nothing alive
-// (cleanup.mts). With --json stdout is one JSON object and everything else
-// goes to stderr. A run that is going on is refused, exit 1.
+// (cleanup.mts, which also has the exit codes). With --json stdout is one
+// JSON object and everything else goes to stderr.
 async function cleanup(config: HarnessConfig, argv: string[]): Promise<void> {
   const args = parseCleanupArgs(argv);
   const say = (line: string): void => console.error(line);
-  const deps = cleanupDeps(config, say);
-  const describe = (result: CleanupResult): void => {
-    if (result.refused) {
-      say(result.refused);
-      return;
-    }
-    for (const line of result.removed) say(`${result.runId}: removed ${line}`);
-    for (const line of result.skipped) say(`${result.runId}: skipped ${line}`);
-    for (const line of result.left) say(`${result.runId}: LEFT ${line}`);
-    if (result.removed.length + result.skipped.length + result.left.length === 0)
-      say(`${result.runId}: nothing to remove`);
-  };
-  if (args.orphans) {
-    const runs = await cleanupOrphans(config.project, deps);
-    if (args.json) console.log(JSON.stringify({ schema: 1, runs }));
-    for (const result of runs) describe(result);
-    if (runs.length === 0) say("No run of this repo without a live process has anything left.");
-    return;
-  }
-  let result: CleanupResult;
-  try {
-    result = await cleanupRun(config.project, args.runId as string, deps);
-  } catch (e) {
-    if (!(e instanceof CleanupRefusedError)) throw e;
-    result = {
-      runId: args.runId as string,
-      removed: [],
-      left: [],
-      skipped: [],
-      refused: e.message,
-    };
-    process.exitCode = 1;
-  }
-  if (args.json) console.log(JSON.stringify({ schema: 1, ...result }));
-  describe(result);
+  process.exitCode = await runCleanupCommand(args, config.project, cleanupDeps(config, say), {
+    out: (line) => console.log(line),
+    err: say,
+  });
 }
 
 // ---- The Dispatcher's commands (src/commands/). ----
@@ -937,7 +899,11 @@ function statusDeps(config: HarnessConfig, deps: CleanupDeps): StatusDeps {
 
 /** What `status --json` reads with: no docker, no host command, nothing that changes anything. */
 function readOnlyDeps(config: HarnessConfig): CleanupDeps {
-  return { repoRoot: process.cwd(), perRunDatabase: config.perRunDatabase };
+  return {
+    repoRoot: process.cwd(),
+    perRunDatabase: config.perRunDatabase,
+    runPorts: config.runPorts,
+  };
 }
 
 /** `status --run <id> --json`: reads the run's records and what is alive; changes nothing. */
@@ -996,7 +962,7 @@ function usage(): never {
     "       sandcastle-loop cleanup --run r<number> [--json] | cleanup --orphans [--json]",
   );
   console.error(
-    "  cleanup: removes what a run that is over left on this machine (containers on its network, the network, the proxy, its hostPostStop stack, ports, folder); --orphans: every numbered run of this repo with nothing alive. Logs stay",
+    "  cleanup: removes what a run that is over left on this machine (containers on its network, the network, the proxy, its hostPostStop stack, ports, folder); --orphans: every numbered run of this repo with nothing alive. Logs stay. Exit 0: nothing left; 3: something left; 75: refused, call again later; 1: error",
   );
   console.error(
     "  --run-id: the run this call is about, numbered by the Dispatcher; several runs of one repo go on at once, each with its own copy of the repo, tmux socket, network and ports. Without it: run r0, the one loop of a manual start",
@@ -1130,6 +1096,12 @@ async function main(): Promise<void> {
     handedLock?.();
     handedLock = undefined;
   }
+  // A start says so before it waits for the update lock, here or while its
+  // config is read: until the start marker is written under that lock, a
+  // cleanup would take a run being started again for a dead one with a
+  // folder (cleanup.mts). Gone with the launcher, however it ends.
+  if ((command === "start" || command === "run") && existsSync(SANDCASTLE_DIR))
+    process.on("exit", writePendingStart(process.cwd(), RUN_ID));
   await run(loadConfigOrUpdate(command), args[1], reviewOnly, args.slice(1));
 }
 
@@ -1148,27 +1120,15 @@ main().catch((e: unknown) => {
     console.error(e.message);
     process.exit(e.exitCode);
   }
-  // Nothing is wrong with the repo: another start holds a lock, or runs are
-  // going on. The caller starts again later.
-  if (
-    e instanceof RetryableStartError ||
-    e instanceof LockTimeoutError ||
-    e instanceof LockLostError
-  ) {
-    console.error(`${e.message}\nNot started; start again later (exit ${RETRYABLE_EXIT_CODE}).`);
-    process.exit(RETRYABLE_EXIT_CODE);
-  }
-  if (
-    e instanceof StartError ||
-    e instanceof ConfigError ||
-    e instanceof MainTreeError ||
-    e instanceof RunIdError ||
-    e instanceof RunPortsError ||
-    e instanceof CleanupArgsError ||
-    e instanceof InstallError
-  ) {
-    console.error(e.message);
-    process.exit(1);
-  }
-  throw e;
+  const code = e instanceof CleanupArgsError ? 1 : exitCodeFor(e);
+  if (code === undefined) throw e;
+  const message = (e as Error).message;
+  // Nothing is wrong with the repo: another start holds a lock, runs are
+  // going on, or no ports are left. The caller starts again later.
+  console.error(
+    code === RETRYABLE_EXIT_CODE
+      ? `${message}\nNot started; start again later (exit ${RETRYABLE_EXIT_CODE}).`
+      : message,
+  );
+  process.exit(code);
 });

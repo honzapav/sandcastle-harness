@@ -333,6 +333,11 @@ export async function reserveRunPorts(options: ReserveOptions): Promise<RunPorts
   }
 }
 
+/** Every reservation on record, of runs that are over too; whether a holder is going on is the caller's to find out (cleanup.mts). */
+export function portHolders(stateDir: string = runPortsStateDir()): PortHolder[] {
+  return readRegistry(stateDir);
+}
+
 /**
  * The ports a run holds, or undefined when none are known: from the registry,
  * and when its entry is gone (dropped as over by another start) from the

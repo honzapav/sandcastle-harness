@@ -545,49 +545,6 @@ test("the network and the proxy are labelled as the run's, so a cleanup can tell
   assert.ok(at < run.indexOf("sandcastle:shop"));
 });
 
-test("containers() lists the full ids of the containers attached to the run's network and nothing else", () => {
-  const net = "a".repeat(64);
-  const proxy = "1".repeat(64);
-  const agent = "2".repeat(64);
-  const foreign = "3".repeat(64);
-  const calls: string[][] = [];
-  let down = false;
-  const runtime = createEgressRuntime({
-    project: "shop",
-    image: "sandcastle:shop",
-    repoRoot: mkdtempSync(join(tmpdir(), "egress-list-")),
-    allow: [],
-    docker: (args) => {
-      calls.push(args);
-      if (down) throw new Error("Cannot connect to the Docker daemon");
-      if (args[0] === "network" && args[1] === "inspect") return net;
-      if (args[0] === "ps") return `${proxy}\n${agent}\n${foreign}`;
-      if (args[0] === "container" && args[1] === "inspect")
-        return args.at(-1) === foreign ? "b".repeat(64) : `${"b".repeat(64)} ${net} `;
-      return "";
-    },
-  });
-  assert.deepEqual(runtime.containers?.(), [proxy, agent]);
-  assert.deepEqual(calls[1], [
-    "ps",
-    "-a",
-    "--no-trunc",
-    "--filter",
-    `network=${net}`,
-    "--format",
-    "{{.ID}}",
-  ]);
-  // A container checked once is not inspected again.
-  calls.length = 0;
-  assert.deepEqual(runtime.containers?.(), [proxy, agent]);
-  assert.deepEqual(
-    calls.filter((args) => args[0] === "container").map((args) => args.at(-1)),
-    [foreign],
-  );
-  down = true;
-  assert.deepEqual(runtime.containers?.(), []);
-});
-
 test("a numbered run does not start on a network that is not its own", () => {
   const labels = {
     "sandcastle.project": "shop",
