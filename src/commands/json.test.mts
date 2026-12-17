@@ -18,6 +18,7 @@ import {
   handOverEnded,
   handOverExit,
   handOverRefusal,
+  handOverReply,
   harnessTooOld,
   launcherKnowsCommands,
 } from "./json.mts";
@@ -95,15 +96,28 @@ test("what a hand-over comes to: refused before it for a launcher without the co
   const old = join(dir, "bin", "sandcastle-loop");
   writeFileSync(old, "#!/bin/sh\n");
   assert.equal(handOverRefusal(false, old), undefined);
-  const refusal = handOverRefusal(true, old);
-  assert.equal(refusal?.reason, "harness-too-old");
-  assert.match(refusal?.message ?? "", /v0\.33\.3/);
+  const refusal = handOverRefusal(true, old) as CommandError;
+  assert.equal(refusal.reason, "harness-too-old");
+  assert.match(refusal.message, /v0\.33\.3/);
+  assert.match(refusal.message, /bootstrap\.sh check/);
   assert.equal(handOverExit(true, { status: 3, signal: null }), 3);
   assert.equal(handOverExit(false, { status: null, signal: "SIGKILL" }), 1);
   // It answered before the signal: the answer stands, no second object.
   assert.equal(handOverExit(true, { status: null, signal: "SIGKILL", replied: true }), 1);
   assert.throws(
     () => handOverExit(true, { status: null, signal: "SIGKILL" }),
+    (e: unknown) => e instanceof CommandError && e.reason === "handover-failed",
+  );
+});
+
+test("the reply of a launcher a call was handed over to: passed on whole, or a JSON error when it was cut off", () => {
+  const reply = Buffer.from('{"schema":1}\n');
+  assert.equal(handOverReply({ stdout: reply }), reply);
+  assert.equal(handOverReply({ stdout: null }).length, 0);
+  // Over the buffer: what came is cut off and is not passed on.
+  const cut = Object.assign(new Error("spawnSync ENOBUFS"), { code: "ENOBUFS" });
+  assert.throws(
+    () => handOverReply({ stdout: reply, error: cut }),
     (e: unknown) => e instanceof CommandError && e.reason === "handover-failed",
   );
 });

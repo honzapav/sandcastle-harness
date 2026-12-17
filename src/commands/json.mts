@@ -131,7 +131,7 @@ function launcherVersion(path: string): string {
 export function harnessTooOld(version: string): CommandError {
   return new CommandError(
     "harness-too-old",
-    `The harness this repo installs (v${version}) is from before the Dispatcher's commands (v${DISPATCHER_COMMANDS_SINCE}); nothing was started. Pin a newer harness in .sandcastle/package.json.`,
+    `The harness installed here (v${version}) is from before the Dispatcher's commands (v${DISPATCHER_COMMANDS_SINCE}); nothing was started. If .sandcastle/package.json already pins a newer harness, run ./.sandcastle/bootstrap.sh check once to install it; otherwise pin one there.`,
   );
 }
 
@@ -162,4 +162,14 @@ export function handOverExit(
   // Its reply is out already: a second object would break the one-object contract.
   if (json && ended.replied !== true) throw handOverEnded(ended.signal);
   return 1;
+}
+
+/** What a launcher a JSON call was handed over to printed, to pass on; a reply cut off at the buffer is an error. */
+export function handOverReply(rerun: { stdout?: Buffer | null; error?: Error }): Buffer {
+  if ((rerun.error as { code?: unknown } | undefined)?.code === "ENOBUFS")
+    throw new CommandError(
+      "handover-failed",
+      "The reply of the harness this call was handed over to was larger than the launcher passes on; it was not passed on.",
+    );
+  return rerun.stdout ?? Buffer.alloc(0);
 }

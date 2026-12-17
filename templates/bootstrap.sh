@@ -13,7 +13,9 @@
 # there, also when this script refuses or fails before the launcher:
 # `{"schema":1,"error":{"reason":…,"message":…,"retryable":…}}` with reason
 # `update-in-progress` (exit 75), `update-lock-failed`, `node-missing`,
-# `install-failed` or `harness-too-old` (exit 1).
+# `install-failed` or `harness-too-old` (exit 1), `launcher-crashed` (exit
+# 75: a reading command's launcher ended without an answer), and
+# `bootstrap-failed` (exit 1) for anything else that ends this script.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +27,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # an older launcher's loop.
 BOOT_COMMAND=""
 BOOT_JSON=""
+BOOT_ANSWERED=""
 boot_args() {
   local arg value="" json="" count=0
   for arg in "$@"; do
@@ -48,15 +51,31 @@ boot_args() {
 # Ends the script: the message on stderr and, for a JSON command, the error
 # object on stdout. $1 reason, $2 message, $3 retryable (true/false), $4 exit code.
 boot_fail() {
-  local message
   echo "$2" >&2
-  if [[ -n "$BOOT_JSON" ]]; then
-    message="$(printf '%s' "$2" | tr '\n\t\r' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g')"
-    printf '{"schema":1,"error":{"reason":"%s","message":"%s","retryable":%s}}\n' \
-      "$1" "$message" "$3"
-  fi
+  boot_reply "$1" "$2" "$3"
   exit "$4"
 }
+
+# The error object of a JSON command, once: control characters are left out
+# of the message, backslashes and quotes escaped.
+boot_reply() {
+  local message
+  if [[ -z "$BOOT_JSON" || -n "$BOOT_ANSWERED" ]]; then return 0; fi
+  BOOT_ANSWERED=1
+  message="$(printf '%s' "$2" | tr '\n\t\r' '   ' | LC_ALL=C tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g')" || message="$1"
+  printf '{"schema":1,"error":{"reason":"%s","message":"%s","retryable":%s}}\n' \
+    "$1" "$message" "$3"
+}
+
+# On any exit of this script that has not answered: a JSON command still gets
+# its one object. First in every EXIT trap, while $? is the exit status.
+boot_on_exit() {
+  local code=$?
+  if ((code != 0)); then
+    boot_reply bootstrap-failed "bootstrap.sh ended with exit $code before the launcher answered; see stderr." false
+  fi
+}
+trap boot_on_exit EXIT
 
 boot_args "$@"
 
@@ -272,26 +291,53 @@ guard_dispatcher() {
   local version
   case "$BOOT_COMMAND" in run | themes | status | stop) ;; *) return 0 ;; esac
   if [[ -z "$BOOT_JSON" || -f "$HARNESS/src/commands/run.mts" ]]; then return 0; fi
-  version="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$HARNESS/package.json" 2>/dev/null | head -1)"
-  boot_fail harness-too-old "The harness this repo installs (v${version:-unknown}) is from before the Dispatcher's commands (v0.34.0); nothing was started. Pin a newer harness in .sandcastle/package.json." false 1
+  version="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$HARNESS/package.json" 2>/dev/null | head -1)" || version=""
+  boot_fail harness-too-old "The harness installed here (v${version:-unknown}) is from before the Dispatcher's commands (v0.34.0); nothing was started. If .sandcastle/package.json already pins a newer harness, run ./.sandcastle/bootstrap.sh check once to install it; otherwise pin one there." false 1
 }
 
-# Reading commands with a harness installed run on it as it is: they do not
-# wait for another start's update (a `stop` must not wait for its `npm ci`).
-# The launcher takes no update lock for them either.
+# A reading command on the installed launcher. In JSON mode its stdout is
+# passed on from here: a launcher that ends without an answer (node fell over
+# a half-written install) still yields one object.
+run_reading() {
+  local out code
+  if [[ -z "$BOOT_JSON" ]]; then
+    trap - EXIT
+    exec "$LAUNCHER" "$@"
+  fi
+  set +e
+  out="$("$LAUNCHER" "$@")"
+  code=$?
+  set -e
+  if [[ -z "$out" ]]; then
+    boot_fail launcher-crashed "The harness launcher ended with exit $code and no answer; repeat the call." true 75
+  fi
+  BOOT_ANSWERED=1
+  printf '%s\n' "$out"
+  exit "$code"
+}
+
+# Reading commands with a harness installed run on it as it is and never wait
+# for the update lock (a `stop` must not wait for another start's `npm ci`).
+# While another start holds the lock the install may be half replaced: they
+# are refused at once, to be repeated.
 case "$BOOT_COMMAND" in
   themes | status | stop | cleanup)
     if [[ -x "$LAUNCHER" ]]; then
+      mkdir -p "$LOCK_DIR"
+      holder="$(lock_holder "$(lock_highest)")"
+      if [[ -n "$holder" ]]; then
+        boot_fail update-in-progress "Another start (process $holder) is updating this clone. Nothing was read or changed; repeat the call (exit 75)." true 75
+      fi
       guard_dispatcher
-      exec "$LAUNCHER" "$@"
+      run_reading "$@"
     fi
     ;;
 esac
 
 pending_mark "$@"
-trap pending_remove EXIT
+trap 'boot_on_exit; pending_remove' EXIT
 lock_acquire
-trap 'lock_release; pending_remove' EXIT
+trap 'boot_on_exit; lock_release; pending_remove' EXIT
 
 if [[ ! -x "$LAUNCHER" ]]; then
   # A repo that holds the harness on one version commits a lockfile and gets
@@ -310,6 +356,15 @@ if [[ ! -x "$LAUNCHER" ]]; then
   boot_fail install-failed "Harness install did not produce $LAUNCHER; check .sandcastle/package.json and the git credentials for the harness repo." false 1
 fi
 guard_dispatcher
+
+# A reading command needs no lock once the harness is installed.
+case "$BOOT_COMMAND" in
+  themes | status | stop | cleanup)
+    lock_release
+    trap 'boot_on_exit; pending_remove' EXIT
+    run_reading "$@"
+    ;;
+esac
 
 # The launcher goes on under the lock taken here (this process becomes it, so
 # the holder on record stays right) and lets go of it itself. A harness from

@@ -1053,12 +1053,17 @@ Each prints exactly one JSON object with `"schema": 1` on stdout, in one
 line, and nothing else there, also when flags come before the command
 (`--json status --run r27`); every other line of the launcher and of the
 tools it runs goes to stderr. `bootstrap.sh` keeps to this too: when it
-refuses or fails before the launcher runs, it prints the error object
+refuses or fails before the launcher answers, it prints the error object
 itself (reasons `update-in-progress`, `update-lock-failed`, `node-missing`,
-`install-failed`, `harness-too-old`). `themes`, `status`, `stop` and
-`cleanup` with an installed harness run on it at once and never wait for the
-update lock, so a `stop` never waits for another start's `npm ci`; `run`, and
-any command that has to install the harness first, waits for the lock up to
+`install-failed`, `harness-too-old`, `launcher-crashed`, `bootstrap-failed`).
+`themes`, `status`, `stop` and `cleanup` with an installed harness never
+wait for the update lock, so a `stop` never waits for another start's
+`npm ci`: while another start holds the lock they answer
+`update-in-progress` at once, otherwise they run on the installed harness.
+When its launcher ends without printing anything (node fell over a
+half-written install), the answer is `launcher-crashed`, exit 75; a launcher
+that answered is passed on as it is, exit code included. `run`, and any
+command that has to install the harness first, waits for the lock up to
 `SANDCASTLE_LOCK_WAIT_SECONDS` (900). A copy of `bootstrap.sh` from before
 these commands prints npm's output on stdout when it installs the harness
 and has none of this: copy the template again. `fixtures/contract/` holds one example of every reply;
@@ -1076,13 +1081,14 @@ An error is a reply too:
 | 3 | `stop` only. The reply is the command's answer and the run is stopped, but something of it is still on the machine: `cleanup.left` says what. Call `cleanup --run <id>` until it exits 0. | |
 | 75 | Nothing is wrong and nothing was changed that the same call would not change again: repeat the call later. `retryable` is true. | see below |
 | 2 | The call itself is wrong. | `usage`, `invalid-theme`, `unknown-account` |
-| 1 | Any other error. | `config`, `start-failed`, `run-exists`, `stop-failed`, `harness-too-old`, `handover-failed`, `internal`; from `bootstrap.sh`: `node-missing`, `install-failed`, `update-lock-failed`, `harness-too-old` |
+| 1 | Any other error. | `config`, `start-failed`, `run-exists`, `stop-failed`, `harness-too-old`, `handover-failed`, `internal`; from `bootstrap.sh`: `node-missing`, `install-failed`, `update-lock-failed`, `harness-too-old`, `bootstrap-failed` |
 
 The reasons of exit 75:
 
 | `reason` | What is in the way | From |
 |---|---|---|
-| `update-in-progress` | another start holds the update lock and `bootstrap.sh` did not get it in time | `bootstrap.sh`: `run`, or any command while the harness is not installed |
+| `update-in-progress` | another start holds the update lock: `run` (and a command that must install the harness) did not get it in time; `themes`, `status`, `stop`, `cleanup` do not wait for it | `bootstrap.sh` |
+| `launcher-crashed` | the launcher of `themes`, `status`, `stop` or `cleanup` ended without an answer | `bootstrap.sh` |
 | `lock-timeout`, `lock-lost` | another start holds the update lock, or the lock was taken over | `run` |
 | `run-starting` | a launcher is starting this run id (it has begun, or holds the start marker) | `run`, `stop` |
 | `run-ending` | the supervisor of this run id's last loop is still finishing after a `stop` | `run` |
@@ -1200,11 +1206,14 @@ in every other state:
 | `no-record` | `unknown` | Nothing on this machine is on record for the run. |
 | `liveness-unknown` | `unknown` | There are records, but whether the run goes on cannot be told (tmux could not be asked). |
 
-`machineRestarted` is true when the machine booted after the run's
-supervisor started (`pidStartedAt` in `state.json`), or after its launch
-when no supervisor is on record (`launchedAt`); the boot time comes from
-`sysctl kern.boottime` on macOS and `/proc/stat` on Linux. It is `null`
-when that cannot be told and for a run that wrote its result.
+`machineRestarted` says whether the machine went down under a `failed` or
+`unknown` run: true when the run's last sign of life is before the
+machine's last boot. The last sign is the last `state.json` its supervisor
+wrote (`updatedAt`), or its launch (`launchedAt`) when no supervisor is on
+record; on Linux the supervisor's recorded start names the boot it lived
+in, which settles it. The boot time comes from `sysctl kern.boottime` on
+macOS and `/proc/stat` on Linux. It is `null` in every other state, for a
+run whose result says it failed, and when it cannot be told.
 
 The supervisor writes `state.json` while the run goes on and `result.json`
 at its end, both in the run's log directory
@@ -1284,11 +1293,12 @@ container could write the run's clone, its git config included, so:
   branch. Otherwise (origin's branch moved during the run, origin no longer
   has the branch, for instance once its PR was merged and the branch
   deleted, the sha is not known, or in host mode origin is not an ancestor)
-  it goes to a branch of its own, `sandcastle-wip/<run id>/<branch>`, and
-  `wip.ref` names it: nothing anybody else pushed is undone and no deleted
-  branch is made again. When that branch already holds other work of the
-  run, the push goes to `<that name>-2`, then `-3`, up to `-10`; nothing
-  earlier is ever replaced, and when all ten are taken nothing is pushed. Commits the agent made and did not
+  it goes to a branch of its own, `sandcastle-wip/<run id>/<slot>/<branch>`,
+  and `wip.ref` names it: nothing anybody else pushed is undone and no
+  deleted branch is made again. The slot is the first of 1 to 10 that origin
+  has nothing at (or already has this commit at); it is pushed only while
+  origin still has nothing there, so nothing earlier is ever replaced, and
+  when all ten are taken nothing is pushed. Commits the agent made and did not
   push are not read as commits: their files are in the worktree and go in
   the one commit. It goes to the URL of the host repo's `origin`;
 - a link is committed as a link; more than 5,000 changed files, a file over

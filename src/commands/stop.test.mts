@@ -191,7 +191,7 @@ const NOT_PUSHED: WipResult = {
 const PUSHED: WipResult = {
   pushed: true,
   commit: "3f9c2b7d1e4a5f60718293a4b5c6d7e8f9012345",
-  ref: "sandcastle-wip/r27/backlog/issue-14",
+  ref: "sandcastle-wip/r27/1/backlog/issue-14",
   reason: null,
   leftOut: false,
 };

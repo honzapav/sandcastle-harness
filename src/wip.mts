@@ -43,7 +43,7 @@ import type { WipResult } from "./run-result.mts";
 // - Where the worktree was checked out is read from the clone as plain
 //   files. Only when that commit is still origin's tip does the work go to
 //   the branch itself; otherwise it goes to a branch of its own
-//   (`sandcastle-wip/<run>/<branch>`), so nothing anybody pushed is undone.
+//   (`sandcastle-wip/<run>/<slot>/<branch>`), so nothing anybody pushed is undone.
 
 const GIT_TIMEOUT_MS = 120_000;
 
@@ -119,8 +119,8 @@ export function cloneDirs(clone: string): string[] {
 }
 
 /** The branch on origin that takes a run's unfinished work when it cannot go to `branch` itself. */
-export function wipRef(runId: string, branch: string): string {
-  return `sandcastle-wip/${runId}/${branch}`;
+export function wipRef(runId: string, branch: string, slot = 1): string {
+  return `sandcastle-wip/${runId}/${slot}/${branch}`;
 }
 
 export interface WipLimits {
@@ -701,7 +701,7 @@ function isAncestor(g: PushGit, commit: string, of: string): boolean {
   }
 }
 
-/** How many separate branches one run may leave for one branch: `<ref>`, `<ref>-2`, … */
+/** How many separate branches one run may leave for one branch: slots 1 to 10. */
 const WIP_REF_SLOTS = 10;
 
 /**
@@ -710,10 +710,7 @@ const WIP_REF_SLOTS = 10;
  * earlier push of the run left there.
  */
 function freeWipRef(g: PushGit, o: WipOptions, commit: string): { ref: string; there: boolean } {
-  const base = wipRef(o.runId, o.branch);
-  const names = Array.from({ length: WIP_REF_SLOTS }, (_, i) =>
-    i === 0 ? base : `${base}-${i + 1}`,
-  );
+  const names = Array.from({ length: WIP_REF_SLOTS }, (_, i) => wipRef(o.runId, o.branch, i + 1));
   let listed: string;
   try {
     listed = g.remote("ls-remote", g.url, ...names.map((name) => `refs/heads/${name}`));
@@ -730,7 +727,7 @@ function freeWipRef(g: PushGit, o: WipOptions, commit: string): { ref: string; t
     if (sha === undefined || sha === commit) return { ref: name, there: sha === commit };
   }
   throw new WipRefused(
-    `origin already holds ${WIP_REF_SLOTS} separate branches of run ${o.runId} for ${o.branch} (${base}, ${base}-2, ...); nothing was pushed`,
+    `origin already holds ${WIP_REF_SLOTS} separate branches of run ${o.runId} for ${o.branch} (${names[0]} to ${names.at(-1)}); nothing was pushed`,
   );
 }
 
@@ -807,7 +804,9 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   if (target.there) return result;
   o.beforePush?.();
   try {
-    g.remote("push", "--quiet", g.url, `${commit}:refs/heads/${target.ref}`);
+    // A slot is taken only while origin still has nothing there: a push never goes over another's.
+    const lease = onBranch ? [] : [`--force-with-lease=refs/heads/${target.ref}:`];
+    g.remote("push", "--quiet", ...lease, g.url, `${commit}:refs/heads/${target.ref}`);
   } catch (e) {
     throw new WipRefused(`git push of ${target.ref} failed: ${firstLine(e)}`);
   }

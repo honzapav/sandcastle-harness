@@ -421,27 +421,23 @@ const READING = [
   ["cleanup", "--run", "r5", "--json"],
 ];
 
-test("reading commands with a harness installed run on it at once, also while another start holds the update lock", () => {
+test("reading commands with a harness installed run on it without the update lock, and its answer is passed on as it is", () => {
   const fixture = repo({ launcher: true, knowsCommands: true });
-  const held = acquireDirLock(fixture.lock);
-  try {
-    for (const args of READING) {
-      const started = Date.now();
-      const result = spawnSync("bash", [fixture.bootstrap, ...args], {
-        encoding: "utf8",
-        env: { ...fixture.env, SANDCASTLE_LOCK_WAIT_SECONDS: "30" },
-        timeout: 20_000,
-      });
-      assert.equal(result.status, 0, result.stderr);
-      assert.ok(Date.now() - started < 10_000, args.join(" "));
-    }
-    assert.deepEqual(
-      logLines(fixture.log),
-      READING.map((args) => `launcher ${args.join(" ")}`),
-    );
-  } finally {
-    held();
+  const launcher = join(dirname(fixture.lock), "..", "node_modules", ".bin", "sandcastle-loop");
+  executable(launcher, `#!/bin/sh\necho "launcher $*" >> ${fixture.log}\necho '{"schema":1}'\n`);
+  // An update that has ended: its generation is let go.
+  acquireDirLock(fixture.lock)();
+  for (const args of READING) {
+    const result = run(fixture, args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '{"schema":1}\n', args.join(" "));
   }
+  assert.deepEqual(
+    logLines(fixture.log),
+    READING.map((args) => `launcher ${args.join(" ")}`),
+  );
+  // No generation of the update lock was taken for them.
+  assert.equal(existsSync(join(fixture.lock, "2.json")), false);
 });
 
 test("a JSON command that cannot get the update lock: exit 75 and one JSON error update-in-progress on stdout", () => {
@@ -565,4 +561,63 @@ test("a JSON command is not handed to a harness from before the Dispatcher's com
   assert.equal(run(fixture, ["start"]).status, 0);
   assert.equal(run(fixture, ["status"]).status, 0);
   assert.deepEqual(logLines(fixture.log), ["launcher start", "launcher status"]);
+});
+
+test("a half-installed harness without a package.json still gets one JSON error, not a silent exit", () => {
+  const fixture = repo({ launcher: true });
+  for (const args of [
+    ["themes", "--json"],
+    ["run", "--theme", "backlog/issue-4", "--run-id", "r5"],
+  ]) {
+    const result = run(fixture, args);
+    assert.equal(result.status, 1, result.stderr);
+    const error = errorOut(result.stdout);
+    assert.equal(error.reason, "harness-too-old");
+    assert.match(error.message, /vunknown/);
+    // What to do when package.json already pins a newer harness.
+    assert.match(error.message, /bootstrap\.sh check/);
+  }
+});
+
+test("a reading command while another start holds the update lock: update-in-progress at once, never harness-too-old", () => {
+  // An old launcher, half replaced: what it says while the update goes on is not to be trusted.
+  const fixture = repo({ launcher: true });
+  const held = acquireDirLock(fixture.lock);
+  try {
+    const started = Date.now();
+    const result = spawnSync("bash", [fixture.bootstrap, "status", "--run", "r5", "--json"], {
+      encoding: "utf8",
+      env: { ...fixture.env, SANDCASTLE_LOCK_WAIT_SECONDS: "30" },
+      timeout: 20_000,
+    });
+    assert.equal(result.status, 75, result.stderr);
+    assert.ok(Date.now() - started < 10_000);
+    const error = errorOut(result.stdout);
+    assert.equal(error.reason, "update-in-progress");
+    assert.equal(error.retryable, true);
+    assert.deepEqual(logLines(fixture.log), []);
+  } finally {
+    held();
+  }
+});
+
+test("a launcher that dies without an answer in a reading JSON command: one JSON error launcher-crashed, exit 75; an answer is passed on as it is", () => {
+  const fixture = repo({ launcher: true, knowsCommands: true });
+  const launcher = join(dirname(fixture.lock), "..", "node_modules", ".bin", "sandcastle-loop");
+  executable(launcher, "#!/bin/sh\necho 'SyntaxError: half a file' >&2\nexit 1\n");
+  const crashed = run(fixture, ["status", "--run", "r5", "--json"]);
+  assert.equal(crashed.status, 75, crashed.stderr);
+  assert.equal(errorOut(crashed.stdout).reason, "launcher-crashed");
+  assert.equal(errorOut(crashed.stdout).retryable, true);
+  assert.match(crashed.stderr, /half a file/);
+  executable(launcher, `#!/bin/sh\necho '{"schema":1,"cleanup":{}}'\nexit 3\n`);
+  const answered = run(fixture, ["stop", "--run", "r5", "--json"]);
+  assert.equal(answered.status, 3);
+  assert.equal(answered.stdout, '{"schema":1,"cleanup":{}}\n');
+});
+
+test("the error object leaves out control characters a message may hold", () => {
+  const json = bootFail(["themes", "--json"], "bell\u0007 and escape\u001b[31m and nul-free");
+  const error = errorOut(json.stdout);
+  assert.equal(error.message, "bell and escape[31m and nul-free");
 });

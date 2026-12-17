@@ -305,18 +305,37 @@ test("why a run is failed or unknown, as a cause a program can switch on", () =>
   assert.equal(runStatus(done).cause, null);
 });
 
-test("whether the machine restarted since the run's supervisor or launcher started", () => {
-  const rebooted = (deps: StatusDeps): StatusDeps => ({
-    ...deps,
-    boot: { bootedAt: () => Date.parse("2026-12-17T00:00:00.000Z"), bootId: () => undefined },
-  });
+test("whether the machine restarted under a failed or unknown run: its last sign of life is before the boot", () => {
+  const bootAt =
+    (at: string) =>
+    (deps: StatusDeps): StatusDeps => ({
+      ...deps,
+      boot: { bootedAt: () => Date.parse(at), bootId: () => undefined },
+    });
   const gone = repo("r27");
+  // Started on the 16th, wrote its state last at 10:31 that day.
   writeJsonFile(runFile(gone.repoRoot, gone.paths, STATE_FILE), {
     ...WORKING,
+    startedAt: "2026-12-16T10:00:20.000Z",
     pidStartedAt: new Date("2026-12-16T10:00:19.000Z").toString().slice(0, 24),
   });
-  assert.equal(runStatus(gone).machineRestarted, false);
-  assert.equal(runStatus(rebooted(gone)).machineRestarted, true);
+  assert.equal(runStatus(bootAt("2026-12-17T00:00:00.000Z")(gone)).machineRestarted, true);
+  // A boot between its start and its last write: the supervisor lived on after it, the boot did not end it.
+  assert.equal(runStatus(bootAt("2026-12-16T10:15:00.000Z")(gone)).machineRestarted, false);
+  // Linux: the supervisor's start names its boot.
+  const linux = repo("r28");
+  writeJsonFile(runFile(linux.repoRoot, linux.paths, STATE_FILE), {
+    ...WORKING,
+    runId: "r28",
+    pidStartedAt: "1f6c-0001:4711",
+  });
+  const newBoot = { bootedAt: () => undefined, bootId: () => "1f6c-0002" };
+  assert.equal(runStatus({ ...linux, boot: newBoot }).machineRestarted, true);
+  assert.equal(
+    runStatus({ ...linux, boot: { ...newBoot, bootId: () => "1f6c-0001" } }).machineRestarted,
+    false,
+  );
+  // Launched and gone, or unknown: the launch is its only sign.
   const launched = repo("r30");
   writeJsonFile(runFile(launched.repoRoot, launched.paths, LAUNCH_FILE), {
     schema: 1,
@@ -325,6 +344,20 @@ test("whether the machine restarted since the run's supervisor or launcher start
     account: null,
     launchedAt: "2026-12-16T10:00:00.000Z",
   });
-  assert.equal(runStatus(rebooted(launched)).machineRestarted, true);
+  const after = bootAt("2026-12-17T00:00:00.000Z");
+  assert.equal(runStatus(after(launched)).machineRestarted, true);
+  const tmuxDown = {
+    ...launched,
+    liveness: () => ({ state: "unknown", reason: "tmux down" }) as const,
+  };
+  assert.equal(runStatus(after(tmuxDown)).machineRestarted, true);
   assert.equal(runStatus(repo("r99")).machineRestarted, null);
+  // A run that goes on, or that ended by itself, has no restart to tell of.
+  const working = { ...gone, processAlive: () => true };
+  assert.equal(runStatus(after(working)).machineRestarted, null);
+  const preparing = {
+    ...launched,
+    liveness: () => ({ state: "alive", reason: "starting" }) as const,
+  };
+  assert.equal(runStatus(after(preparing)).machineRestarted, null);
 });

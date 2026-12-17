@@ -25,6 +25,7 @@ import {
   errorReply,
   handOverExit,
   handOverRefusal,
+  handOverReply,
   printJson,
 } from "./commands/json.mts";
 import {
@@ -469,7 +470,7 @@ function handOver(launcher: string, reason: string): never {
       env: { ...process.env, [REEXEC_ENV]: "1", ...lockEnv },
       maxBuffer: 64 * 1024 * 1024,
     });
-    const reply = rerun.stdout ?? Buffer.alloc(0);
+    const reply = JSON_MODE ? handOverReply(rerun) : Buffer.alloc(0);
     if (reply.length > 0) writeSync(1, reply);
     return { status: rerun.status, signal: rerun.signal, replied: reply.length > 0 };
   });

@@ -148,10 +148,12 @@ test("uncommitted work goes to the branch on origin as one commit on top of it",
     assert.throws(() => git(repo, "cat-file", "-e", `${tip}^{commit}`));
 });
 
-const WIP_REF = "sandcastle-wip/r7/backlog/issue-4";
+const WIP_REF = "sandcastle-wip/r7/1/backlog/issue-4";
 
-test("the separate branch of a run's unfinished work is named after the run and the branch", () => {
+test("the separate branch of a run's unfinished work is named after the run, a slot number and the branch", () => {
   assert.equal(wipRef("r7", BRANCH), WIP_REF);
+  // A slot never reads as another branch's name: the number stands before the branch.
+  assert.equal(wipRef("r7", BRANCH, 2), "sandcastle-wip/r7/2/backlog/issue-4");
 });
 
 test("commits the agent did not push are not read: the worktree goes to the run's separate branch, origin's branch stays", async () => {
@@ -259,13 +261,27 @@ test("a second push of a run's unfinished work with other content goes to a new 
   writeFileSync(join(r.worktree, "new.txt"), "second\n");
   const second = await wip(r);
   assert.equal(second.pushed, true, String(second.reason));
-  assert.equal(second.ref, `${WIP_REF}-2`);
+  assert.equal(second.ref, wipRef("r7", BRANCH, 2));
   assert.equal(git(r.origin, "show", `${WIP_REF}:new.txt`), "first");
-  assert.equal(git(r.origin, "show", `${WIP_REF}-2:new.txt`), "second");
+  assert.equal(git(r.origin, "show", `${wipRef("r7", BRANCH, 2)}:new.txt`), "second");
   // The same work again is already there.
   const again = await wip(r);
   assert.equal(again.pushed, true, String(again.reason));
-  assert.match(String(again.ref), /^sandcastle-wip\/r7\/backlog\/issue-4(-2|-3)?$/);
+  assert.match(String(again.ref), /^sandcastle-wip\/r7\/[123]\/backlog\/issue-4$/);
+});
+
+test("a slot somebody takes between the look and the push is not pushed over", async () => {
+  const r = setup();
+  git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
+  writeFileSync(join(r.worktree, "new.txt"), "new\n");
+  const main = git(r.origin, "rev-parse", "main");
+  // Takes the free slot with the commit the work stands on: a plain push would fast-forward it.
+  const result = await wip(r, {
+    beforePush: () => git(r.origin, "update-ref", `refs/heads/${WIP_REF}`, main),
+  });
+  assert.equal(result.pushed, false);
+  assert.match(String(result.reason), /git push of sandcastle-wip\/r7\/1\/backlog\/issue-4 failed/);
+  assert.equal(git(r.origin, "rev-parse", WIP_REF), main);
 });
 
 test("host mode: a worktree that cannot follow the pushed commit is still a push that happened", async () => {

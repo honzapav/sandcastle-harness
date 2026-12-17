@@ -19,5 +19,5 @@
   "harnessUpdatePending": false,
   "wip": null,
   "cause": null,
-  "machineRestarted": false
+  "machineRestarted": null
 }

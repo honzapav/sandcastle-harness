@@ -51,13 +51,14 @@ export function systemBoot(): Boot {
 const LINUX_STARTED = /^([0-9a-f-]+):\d+$/;
 
 /**
- * Whether a process that started at `started` (as processStartedAt writes
- * it), or a launch at `launchedAt` (ISO), was before the last boot; null when
- * it cannot be told.
+ * Whether a run's last sign of life (`lastSign`, ISO) was before the last
+ * boot: the machine went down under it. On Linux the start time of its
+ * supervisor (`started`, as processStartedAt writes it) names the boot it
+ * lived in, which settles it. Null when it cannot be told.
  */
-export function startedBeforeBoot(
+export function lastSignBeforeBoot(
   started: string | null | undefined,
-  launchedAt: string | null | undefined,
+  lastSign: string | null | undefined,
   boot: Boot,
 ): boolean | null {
   const linux = started ? LINUX_STARTED.exec(started) : null;
@@ -65,7 +66,7 @@ export function startedBeforeBoot(
     const id = boot.bootId();
     return id === undefined ? null : linux[1] !== id;
   }
-  const at = Date.parse(started || launchedAt || "");
+  const at = Date.parse(lastSign || "");
   const booted = boot.bootedAt();
   if (Number.isNaN(at) || booted === undefined) return null;
   return at < booted;
