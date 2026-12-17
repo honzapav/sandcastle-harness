@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "harness": "0.34.0",
+  "minHarness": "0.34.0",
+  "perRunDatabase": true,
+  "incomplete": false,
+  "themes": [
+    {
+      "branch": "backlog/tracking-10",
+      "issues": [
+        {
+          "number": 11,
+          "title": "Export endpoint for orders",
+          "labels": ["ready-for-agent", "priority"],
+          "author": "honzapav",
+          "updatedAt": "2026-12-15T09:12:00Z"
+        },
+        {
+          "number": 12,
+          "title": "Export button in the order list",
+          "labels": ["ready-for-agent"],
+          "author": "honzapav",
+          "updatedAt": "2026-12-15T09:14:00Z"
+        }
+      ],
+      "dependsOn": [],
+      "openPr": 31,
+      "workable": true,
+      "wait": null,
+      "activeRun": null,
+      "missingPredecessors": []
+    },
+    {
+      "branch": "backlog/issue-14",
+      "issues": [
+        {
+          "number": 14,
+          "title": "Email the export to the customer",
+          "labels": ["ready-for-agent", "bug"],
+          "author": "honzapav",
+          "updatedAt": "2026-12-16T07:30:00Z"
+        }
+      ],
+      "dependsOn": ["backlog/tracking-10"],
+      "openPr": null,
+      "workable": false,
+      "wait": "#14 waits for #12 (open)",
+      "activeRun": null,
+      "missingPredecessors": []
+    },
+    {
+      "branch": "backlog/issue-15",
+      "issues": [
+        {
+          "number": 15,
+          "title": null,
+          "labels": ["ready-for-agent", "in-session"],
+          "author": "somebody-else",
+          "updatedAt": "2026-12-16T08:00:00Z"
+        }
+      ],
+      "dependsOn": [],
+      "openPr": null,
+      "workable": true,
+      "wait": null,
+      "activeRun": null,
+      "missingPredecessors": []
+    }
+  ]
+}

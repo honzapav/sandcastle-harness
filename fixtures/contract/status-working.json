@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "runId": "r27",
+  "state": "working",
+  "phase": "implement",
+  "startedAt": "2026-12-16T10:00:20.000Z",
+  "endedAt": null,
+  "branch": "backlog/issue-14",
+  "pr": {
+    "number": 33,
+    "url": "https://github.com/acme/shop/pull/33"
+  },
+  "changedFiles": null,
+  "changedFilesTruncated": false,
+  "costUsd": 1.8421,
+  "usage": {
+    "inputTokens": 1200,
+    "cacheCreationInputTokens": 48000,
+    "cacheReadInputTokens": 910000,
+    "outputTokens": 21000
+  },
+  "outcome": null,
+  "reason": null,
+  "blocked": [],
+  "blockFailed": [],
+  "account": {
+    "name": "tempo",
+    "fiveHour": 42.12,
+    "sevenDay": 61,
+    "at": "2026-12-16T10:31:07.000Z"
+  },
+  "harnessUpdatePending": true,
+  "wip": null,
+  "cause": null,
+  "machineRestarted": null
+}

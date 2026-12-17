@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "runId": "r99",
+  "state": "unknown",
+  "phase": null,
+  "startedAt": null,
+  "endedAt": null,
+  "branch": null,
+  "pr": null,
+  "changedFiles": null,
+  "changedFilesTruncated": false,
+  "costUsd": null,
+  "usage": null,
+  "outcome": null,
+  "reason": "Nothing on this machine is on record for run r99.",
+  "blocked": [],
+  "blockFailed": [],
+  "account": null,
+  "harnessUpdatePending": false,
+  "wip": null,
+  "cause": "no-record",
+  "machineRestarted": null
+}

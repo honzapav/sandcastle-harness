@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { LOGS_DIR } from "./logs.mts";
 import type { TokenUsage } from "./pricing.mts";
 
 // The loop's record for later analysis: one JSON line per loop start, agent
@@ -118,13 +119,16 @@ export interface ArchivedSession {
   claudeCodeVersion?: string;
 }
 
+/** `logsDir` is the run's logs directory relative to repoRoot (run-dir.mts); default run r0's. */
 export function createRunLog(
   repoRoot: string,
   startedAt: Date,
   warn: (message: string) => void,
+  logsDir: string = LOGS_DIR,
 ): RunLog {
   const loop = loopId(startedAt);
-  const recordsPath = resolve(repoRoot, RUNS_LOG_PATH);
+  const recordsFile = join(logsDir, basename(RUNS_LOG_PATH));
+  const recordsPath = resolve(repoRoot, recordsFile);
   // One warning per kind of failure: a full disk must not fill loop.log too.
   const warned = new Set<string>();
   const report = (kind: string, e: unknown) => {
@@ -140,14 +144,14 @@ export function createRunLog(
         const line = { schema: RUN_RECORD_SCHEMA, loop, at: new Date().toISOString(), ...record };
         appendFileSync(recordsPath, `${JSON.stringify(line)}\n`);
       } catch (e) {
-        report(`writing ${RUNS_LOG_PATH}`, e);
+        report(`writing ${recordsFile}`, e);
       }
     },
     archivePrompt(promptFile) {
       try {
         const text = readFileSync(promptFile);
         const hash = createHash("sha256").update(text).digest("hex").slice(0, 16);
-        const target = resolve(repoRoot, PROMPTS_DIR, `${hash}.md`);
+        const target = resolve(repoRoot, logsDir, basename(PROMPTS_DIR), `${hash}.md`);
         if (!existsSync(target)) {
           mkdirSync(dirname(target), { recursive: true });
           copyFileSync(promptFile, target);
@@ -162,7 +166,7 @@ export function createRunLog(
       if (!sessionFilePath?.endsWith(".jsonl") || !existsSync(sessionFilePath)) return undefined;
       try {
         const sessionId = basename(sessionFilePath, ".jsonl");
-        const dir = resolve(repoRoot, SESSIONS_DIR, loop, name);
+        const dir = resolve(repoRoot, logsDir, basename(SESSIONS_DIR), loop, name);
         mkdirSync(dir, { recursive: true });
         const target = join(dir, `${sessionId}.jsonl`);
         copyFileSync(sessionFilePath, target);

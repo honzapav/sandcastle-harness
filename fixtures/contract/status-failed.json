@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "runId": "r29",
+  "state": "failed",
+  "phase": null,
+  "startedAt": "2026-12-16T12:00:00.000Z",
+  "endedAt": null,
+  "branch": "backlog/issue-14",
+  "pr": {
+    "number": 33,
+    "url": "https://github.com/acme/shop/pull/33"
+  },
+  "changedFiles": null,
+  "changedFilesTruncated": false,
+  "costUsd": 0.9,
+  "usage": null,
+  "outcome": "failed",
+  "reason": "The run's supervisor (process 48211) is gone and left no result.",
+  "blocked": [],
+  "blockFailed": [],
+  "account": null,
+  "harnessUpdatePending": false,
+  "wip": null,
+  "cause": "supervisor-gone",
+  "machineRestarted": false
+}

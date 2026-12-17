@@ -1,12 +1,19 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isLogin } from "./authors.mts";
-import { EGRESS_PORT, type EgressConfig, isEgressHost } from "./egress.mts";
+import {
+  EGRESS_PORT,
+  type EgressConfig,
+  type HostPort,
+  hostPortName,
+  isEgressHost,
+} from "./egress.mts";
 import type { GithubAppConfig } from "./githubapp.mts";
 import type { HarnessUpdates } from "./install.mts";
 import type { NotifyEvent } from "./notify.mts";
 import { ALL_NOTIFY_EVENTS, isNotifyEvent } from "./notifygate.mts";
 import type { ModelPrice } from "./pricing.mts";
+import { DEFAULT_RUN_PORTS, type PortRange, RUN_PORT_SLOT } from "./run-ports.mts";
 import { RESERVED_SECRET_NAMES, type SecretKind } from "./secrets.mts";
 import { DEFAULT_MAIN_BRANCH } from "./settings.mts";
 import type { TelemetryConfig } from "./telemetry.mts";
@@ -229,6 +236,16 @@ export interface HarnessConfig {
    * hosts to the defaults; `hostPorts` opens single host TCP ports.
    */
   egress: EgressConfig;
+  /**
+   * The repo's host commands and sandbox use the run's variables
+   * (SANDCASTLE_RUN_ID, SANDCASTLE_DB_NAME, SANDCASTLE_DB_PORT,
+   * SANDCASTLE_PORT_BASE; run-ports.mts), so every run brings up a database
+   * of its own and several runs may go on at once. Default false: a start
+   * without `--run-id` then reserves no ports and passes no variables.
+   */
+  perRunDatabase: boolean;
+  /** Host ports the runs' ports are taken from. Default 21000-21999. */
+  runPorts: PortRange;
 }
 
 export const CONFIG_PATH = ".sandcastle/config.json";
@@ -345,6 +362,8 @@ export const KNOWN_KEYS = {
     "notifyEvents",
     "webhook",
     "egress",
+    "perRunDatabase",
+    "runPorts",
   ],
   keychain: ["claudeToken", "claudeTokens", "githubToken", "sandboxSecrets", "notifySecrets"],
   labels: [
@@ -366,6 +385,7 @@ export const KNOWN_KEYS = {
   telemetry: ["endpoint", "headerKeychainService", "resourceAttributes", "logUserPrompts"],
   webhook: ["url", "secretKeychainService"],
   egress: ["enabled", "allow", "hostPorts"],
+  runPorts: ["from", "to"],
 } as const;
 
 function rejectUnknownKeys(
@@ -739,7 +759,7 @@ function telemetry(value: unknown): TelemetryConfig | undefined {
   };
 }
 
-function egress(value: unknown): EgressConfig {
+function egress(value: unknown, perRunDatabase: boolean): EgressConfig {
   if (value === undefined) return { enabled: true, allow: [], hostPorts: [] };
   if (!isRecord(value))
     throw new ConfigError("egress must be an object with enabled, allow and/or hostPorts");
@@ -752,25 +772,54 @@ function egress(value: unknown): EgressConfig {
     throw new ConfigError(
       `egress.allow: not a host name (host, *.domain or .domain; no scheme, port or path): ${invalid.join(", ")}`,
     );
-  return { enabled, allow, hostPorts: hostPorts(value.hostPorts, enabled) };
+  return { enabled, allow, hostPorts: hostPorts(value.hostPorts, enabled, perRunDatabase) };
 }
 
-function hostPorts(value: unknown, enabled: boolean): number[] {
+const isTcpPort = (p: unknown): boolean =>
+  typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535;
+
+function hostPorts(value: unknown, enabled: boolean, perRunDatabase: boolean): HostPort[] {
   if (value === undefined) return [];
   if (
     !Array.isArray(value) ||
-    value.some((p) => typeof p !== "number" || !Number.isInteger(p) || p < 1 || p > 65535)
+    value.some((p) => !isTcpPort(p) && (typeof p !== "string" || hostPortName(p) === undefined))
   )
-    throw new ConfigError("egress.hostPorts must be an array of TCP ports (1-65535)");
-  if (new Set(value).size !== value.length)
-    throw new ConfigError("egress.hostPorts lists a port twice");
+    throw new ConfigError(
+      "egress.hostPorts must be an array of TCP ports (1-65535) or names of the run's ports ($SANDCASTLE_DB_PORT, $SANDCASTLE_PORT_BASE, $SANDCASTLE_PORT_BASE+1 to +9)",
+    );
+  const distinct = new Set(value.map((p) => (typeof p === "string" ? hostPortName(p) : p)));
+  if (distinct.size !== value.length) throw new ConfigError("egress.hostPorts lists a port twice");
+  if (!perRunDatabase && value.some((p) => typeof p === "string"))
+    throw new ConfigError(
+      "egress.hostPorts names a port of the run, which needs perRunDatabase: true (a start without --run-id reserves ports only then)",
+    );
   if (value.includes(EGRESS_PORT))
     throw new ConfigError(`egress.hostPorts cannot forward ${EGRESS_PORT}, the proxy's own port`);
   if (!enabled && value.length > 0)
     throw new ConfigError(
       "egress.hostPorts needs the egress fence on; with egress.enabled false the container reaches the host directly",
     );
-  return value as number[];
+  return value as HostPort[];
+}
+
+function booleanOr(value: unknown, fallback: boolean, name: string): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") throw new ConfigError(`${name} must be a boolean`);
+  return value;
+}
+
+function runPorts(value: unknown): PortRange {
+  if (value === undefined) return { ...DEFAULT_RUN_PORTS };
+  if (!isRecord(value)) throw new ConfigError("runPorts must be an object with from and to");
+  rejectUnknownKeys(value, KNOWN_KEYS.runPorts, "runPorts");
+  const { from, to } = value;
+  if (![from, to].every((p) => isTcpPort(p) && (p as number) >= 1024))
+    throw new ConfigError("runPorts.from and runPorts.to must be TCP ports from 1024 to 65535");
+  if ((to as number) - (from as number) + 1 < RUN_PORT_SLOT)
+    throw new ConfigError(
+      `runPorts must hold at least ${RUN_PORT_SLOT} ports (one run), from below to`,
+    );
+  return { from: from as number, to: to as number };
 }
 
 function trustedAuthors(value: unknown): string[] | undefined {
@@ -905,6 +954,8 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   if (sandbox !== "docker" && sandbox !== "host")
     throw new ConfigError('sandbox must be "docker" or "host"');
 
+  const perRunDatabase = booleanOr(raw.perRunDatabase, false, "perRunDatabase");
+
   const requireMain = raw.requireMain === undefined ? DEFAULTS.requireMain : raw.requireMain;
   if (typeof requireMain !== "boolean") throw new ConfigError("requireMain must be a boolean");
 
@@ -967,7 +1018,9 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
     notify: raw.notify === undefined ? undefined : nonEmptyString(raw.notify, "notify"),
     notifyEvents: notifyEvents(raw.notifyEvents),
     webhook: webhook(raw.webhook),
-    egress: egress(raw.egress),
+    egress: egress(raw.egress, perRunDatabase),
+    perRunDatabase,
+    runPorts: runPorts(raw.runPorts),
   };
 }
 

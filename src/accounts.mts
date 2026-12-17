@@ -44,6 +44,8 @@ export interface Account {
   reason?: string;
   /** The latest rate-limit state its stream reported. */
   info?: RateLimitInfo;
+  /** Epoch ms at which `info` was read from the stream. */
+  infoAt?: number;
   /** A token Claude rejected: never tried again in this loop. */
   disabled?: boolean;
 }
@@ -223,6 +225,7 @@ export class AccountPool {
     account.exhaustedUntil = 0;
     account.reason = undefined;
     account.info = undefined;
+    account.infoAt = undefined;
   }
 
   /**
@@ -278,6 +281,7 @@ export class LimitGuard {
     const info = parseRateLimitEvent(line);
     if (!info) return undefined;
     this.account.info = info;
+    this.account.infoAt = this.now();
     const reason = limitTrip(info);
     if (!reason || this.tripped) return undefined;
     this.tripped = { reason, until: resetOf(info, this.now()) };

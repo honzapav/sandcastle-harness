@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "runId": "r27",
+  "state": "stopped",
+  "phase": null,
+  "startedAt": "2026-12-16T10:00:20.000Z",
+  "endedAt": "2026-12-16T10:40:12.000Z",
+  "branch": "backlog/issue-14",
+  "pr": {
+    "number": 33,
+    "url": "https://github.com/acme/shop/pull/33"
+  },
+  "changedFiles": ["src/export/email.ts"],
+  "changedFilesTruncated": false,
+  "costUsd": 2.01,
+  "usage": {
+    "inputTokens": 1500,
+    "cacheCreationInputTokens": 60000,
+    "cacheReadInputTokens": 1000000,
+    "outputTokens": 24000
+  },
+  "outcome": "stopped",
+  "reason": "stopped by SIGHUP",
+  "blocked": [],
+  "blockFailed": [],
+  "account": {
+    "name": "tempo",
+    "fiveHour": 44,
+    "sevenDay": 61.2,
+    "at": "2026-12-16T10:39:50.000Z"
+  },
+  "harnessUpdatePending": false,
+  "wip": {
+    "pushed": true,
+    "commit": "3f9c2b7d1e4a5f60718293a4b5c6d7e8f9012345",
+    "ref": "backlog/issue-14",
+    "reason": null,
+    "leftOut": false
+  },
+  "cause": null,
+  "machineRestarted": null,
+  "cleanup": {
+    "removed": ["ports from 21022"],
+    "left": ["docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock"],
+    "skipped": [],
+    "dockerUnavailable": true
+  }
+}

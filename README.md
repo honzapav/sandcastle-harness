@@ -36,7 +36,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
    | `config.json` | `templates/config.json` — see Config |
    | `prompt.project.md` | `templates/prompt.project.md` — gate, tests, docs, repo rules |
    | `Dockerfile` | `templates/Dockerfile` plus the repo's build dependencies |
-   | `bootstrap.sh` | `templates/bootstrap.sh` — the one command the loop is driven with; installs the harness when it is missing (keep it executable: `chmod +x`) |
+   | `bootstrap.sh` | `templates/bootstrap.sh` — the one command the loop is driven with; installs the harness when it is missing, holding the update lock the launcher's own updates take (keep it executable: `chmod +x`; copy it again when the harness changes it, see Upgrade) |
    | `README.md` | optional, repo-specific notes |
 
    Add to the repo `.gitignore`:
@@ -45,6 +45,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
    .sandcastle/logs/
    .sandcastle/worktrees/
    .sandcastle/agent-repo/
+   .sandcastle/runs/
    .sandcastle/node_modules/
    .sandcastle/prompt.generated.md
    .sandcastle/prompt.*.generated.md
@@ -205,6 +206,8 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `notifyEvents` | unset | List of event names the `notify` command gets instead of the default selection — see Notifications |
 | `webhook` | unset | `{ "url", "secretKeychainService" }`: every lifecycle event and a heartbeat every 10 minutes as a signed JSON POST to `url`; the HMAC secret comes from the Keychain — see Webhook |
 | `egress` | `{ "enabled": true, "allow": [], "hostPorts": [] }` | Docker mode: the container reaches the outside only through an allowlist proxy. `allow` adds hosts to the defaults (`*.domain` for subdomains), `hostPorts` opens single TCP ports of the Docker host as `egress-proxy:<port>` (a scratch database), `enabled: false` turns the fence off — see Network egress |
+| `perRunDatabase` | `false` | The repo's `hostPreStart`, `hostPostStop` and `sandboxEnv` use the run's variables, so every run brings up a database of its own and several runs may go on at once — see Runs |
+| `runPorts` | `{ "from": 21000, "to": 21999 }` | Host ports a run's database port and port block are taken from — see Runs |
 
 Unknown keys are refused at start (`unknown config key: ...`, with the known
 keys listed), so a typo cannot silently leave a default in force. This holds
@@ -801,6 +804,520 @@ once the harness is installed.
 The launcher reads every other `claudeTokens` entry too, for the switch on a
 limit. A profile is a Keychain lookup only; one loop per project either way.
 
+### Runs
+
+A start is a run. `start` without `--run-id` is run `r0`: one loop per repo,
+with the paths and names listed in this README. The Dispatcher starts
+numbered runs, several at once in one repo:
+
+```bash
+./.sandcastle/bootstrap.sh start --run-id r27
+./.sandcastle/bootstrap.sh stop --run-id r27
+```
+
+A numbered run shares the clone it is started in (config, Dockerfile, the
+harness install; the fast-forward and the install run one start at a time,
+under the update lock `.sandcastle/logs/update-lock`) and keeps everything
+else to itself:
+
+| | run `r0` | run `r27` |
+|---|---|---|
+| directory | `.sandcastle/` | `.sandcastle/runs/r27/` |
+| agent's clone (docker) | `.sandcastle/agent-repo/` | `.sandcastle/runs/r27/agent-repo/` |
+| logs | `.sandcastle/logs/` | `.sandcastle/logs/runs/r27/` |
+| generated prompts | `.sandcastle/` | `.sandcastle/runs/r27/prompts/` |
+| reserved ports | `.sandcastle/logs/run-ports.json` (only with `perRunDatabase`) | `.sandcastle/runs/r27/ports.json` |
+| start marker | `.sandcastle/logs/starts/r0.json` | `.sandcastle/logs/starts/r27.json` |
+| tmux socket and session | `sandcastle-<project>` | `sandcastle-<project>-r27` |
+| Docker network | `sandcastle-egress-<project>` | `sandcastle-egress-<project>-r27` |
+| proxy container | `sandcastle-egress-proxy-<project>` | `sandcastle-egress-proxy-<project>-r27` |
+
+The logs of a numbered run are outside its directory, so they stay when the
+directory is removed after the run. The log pruning at every start covers
+them: finished runs are compressed, and a numbered run's log directory is
+removed whole once nothing in it changed for 12 months.
+
+`stop`, `watch` and `status` take the same `--run-id`. A project whose name
+ends in `-r<number>` cannot have numbered runs (the names would collide with
+another project's runs), and two projects named `shop` and `shop-r1` must not
+share a machine.
+
+A run is going on from the moment its start holds the update lock (the
+start marker, written under the lock and removed once the tmux session is
+up) until its session ends. While any run of the repo is going on:
+
+- the harness install is not replaced. A start still pulls and reads the
+  pulled config, and prints `Harness update pending: ...` when a newer
+  harness waits; it is installed by the first start after every run of the
+  repo has ended.
+- a second start of the same run id is refused. So is a start of a numbered
+  run whose last supervisor is still finishing after a `stop` (its
+  `hostPostStop` is running).
+- in a repo with `hostPreStart`/`hostPostStop` and without `perRunDatabase`,
+  a start is refused while another run is going on, numbered or not: the
+  runs would share one stack.
+
+A start that cannot go on now but can simply be repeated exits with **75**:
+the update lock did not come free in time (`SANDCASTLE_LOCK_WAIT_SECONDS`,
+default 900), the same run is already starting or still stopping, one of the
+refusals above, no free ports left in `runPorts`, or a config the installed
+harness cannot read while a run is going on. Exit 1 is an error that a retry
+does not fix.
+
+Whoever starts runs (the Dispatcher, a script) starts them through
+`./.sandcastle/bootstrap.sh`, not through
+`.sandcastle/node_modules/.bin/sandcastle-loop`: only `bootstrap.sh` holds the
+update lock while the launcher's files are read, so a start called directly
+can load half of an install another start is replacing.
+
+A repo whose loop needs a database gives each run its own. The launcher
+reserves a database port and the ten ports after it from `runPorts`, never
+the same ones for two runs on the machine, and passes four variables to
+`hostPreStart`, `hostPostStop` and the sandbox. The ports are also written to
+the run's `ports.json` before `hostPreStart` runs
+(`{ runId, dbName, dbPort, portBase, reservedAt }`); a restart of the same run
+gets the same ports again, and `stop` reads them there:
+
+| Variable | Value |
+|---|---|
+| `SANDCASTLE_RUN_ID` | `r27` |
+| `SANDCASTLE_DB_NAME` | `<project>-r27` |
+| `SANDCASTLE_DB_PORT` | a free port from `runPorts` |
+| `SANDCASTLE_PORT_BASE` | the first of ten free ports after it (a local supabase stack) |
+
+```json
+"perRunDatabase": true,
+"hostPreStart": ["docker run -d --name \"$SANDCASTLE_DB_NAME\" -p \"$SANDCASTLE_DB_PORT\":5432 postgres:17"],
+"hostPostStop": ["docker rm -f \"$SANDCASTLE_DB_NAME\""],
+"sandboxEnv": { "DATABASE_URL": "postgresql://postgres@egress-proxy:$SANDCASTLE_DB_PORT/postgres" },
+"egress": { "hostPorts": ["$SANDCASTLE_DB_PORT"] }
+```
+
+`sandboxEnv` values get the four variables filled in (`$NAME` or `${NAME}`).
+`egress.hostPorts` takes `$SANDCASTLE_DB_PORT`, `$SANDCASTLE_PORT_BASE` and
+`$SANDCASTLE_PORT_BASE+1` to `+9` next to plain numbers. With
+`perRunDatabase` a start without `--run-id` gets the variables too
+(`SANDCASTLE_RUN_ID=r0`); without it such a start reserves nothing and
+passes none. In a repo without `perRunDatabase` every run shares the one
+stack of `hostPreStart`, and the `hostPostStop` of any of them takes it down:
+a start is refused there while another run is going on.
+
+### Cleanup
+
+Nothing removes what a numbered run left on the machine while it ran; a
+cleanup does, once the run is over:
+
+```bash
+./.sandcastle/node_modules/.bin/sandcastle-loop cleanup --run r27 [--json]
+./.sandcastle/node_modules/.bin/sandcastle-loop cleanup --orphans [--json]
+```
+
+`--run` cleans one run. `--orphans` cleans every numbered run of this clone
+that has a folder, a network or ports in the registry and nothing alive: after a crash, a
+`kill -9`, a reboot. Run `r0` is cleaned only by `--run r0`, never as an
+orphan, and its directory (`.sandcastle/`) is never removed.
+
+A run that is going on is refused (exit 75, nothing removed). It is going
+on while a launcher is starting it, while its tmux session exists, or while
+the supervisor in its `resources.json` is alive. A start is known by two
+notes in `.sandcastle/logs/starts/`: `<run>.pending.json`, which
+`bootstrap.sh` (for a `start`, or a `run` with its `--run-id`) and the launcher write before they wait for the update lock
+(a second start of the same run leaves the first one's note alone), and the
+start marker
+`<run>.json` it writes under that lock (it may be in `hostPreStart`, with
+ports reserved and no session yet). For every process the pid and its start
+time must match, so another process that got the pid later does not count.
+The notes of a launcher that died go with the run. A start of the same run
+that begins while a cleanup works stops the cleanup before `hostPostStop`
+and before the folder; what it left is in `left`.
+
+When tmux cannot be asked (not installed, not runnable), whether the run is
+going on is not known: the run is refused the same way, `r0` included, and
+`--orphans` passes it over and reports it.
+
+One cleanup of a run works at a time (lock
+`.sandcastle/logs/cleanup-lock/<run>`); a second one is refused like a run
+that is going on, so `hostPostStop` never runs twice side by side.
+
+What a cleanup removes, and how it knows the thing is the run's:
+
+| Thing | It is the run's when |
+|---|---|
+| network, proxy container | it has the run's name and the labels `sandcastle.project`, `sandcastle.run` and `sandcastle.repo` (the clone's path) the harness put on it |
+| other containers (the agent's) | attached to that network, their full id is in the run's `resources.json`, or they mount the run's clone (`.sandcastle/runs/r27/agent-repo`) |
+| the stack of `hostPreStart` | `hostPostStop` runs with the run's four variables, taken from the run's `ports.json`, then `resources.json`, then the port registry; when the conditions below hold |
+| reserved ports | the registry's entry of this clone and run id |
+| gh config of a GitHub App loop | `~/.cache/sandcastle/github-app/<project>-r27` holding the file `sandcastle-run.json` the run wrote into it (project, run id, clone); without it the directory may be run `r0`'s of a project named `<project>-r27` and is `skipped` |
+| `.sandcastle/runs/r27/` | last, and only when nothing above is left |
+
+Names are compared whole and never alone: a network or proxy with the run's
+name but other labels (another clone, a project named `shop-r1` next to run
+`r1` of `shop`, a loop started by a harness older than the labels) is
+reported as `skipped` and not touched. A numbered run does not start on such
+a network either: when a network of its name exists without its three
+labels, the run ends before its first agent run and says whose the network
+is.
+
+`hostPostStop` acts on what the variables name, so it runs only when all of
+this holds:
+
+- The ports on record are what a start of this run writes: the database name
+  is exactly `<project>-<run id>`, the ports lie inside the repo's
+  `runPorts`, the block follows the database port. Otherwise it is not run
+  and the record is in `left`.
+- No other run that is going on holds those ports in the registry (the
+  registry gives a dead run's ports to the next start). Otherwise it is not
+  run and the holder is in `left`.
+- With `perRunDatabase: false` the repo has one stack for all its runs: it
+  runs only when no other run of the repo, `r0` included, is running,
+  starting or stopping. Otherwise it is `skipped` with the runs named, and
+  the run's own containers, network, proxy, ports and folder still go.
+
+A `hostPostStop` that failed or timed out, in the cleanup or at the run's
+own end, leaves `failed` in the run's claim file. The next cleanup runs the
+commands again, and the ports and the folder stay until they succeed; the
+registry keeps the ports of such a run, and of one whose `hostPostStop` was
+cut off, away from other starts. When the run's folder is gone while its
+ports are still on record, the cleanup puts the folder back with the ports
+in it (`ports.json`) and the claim, so the commands run before the ports are
+let go and the next call finds the stack again. A claim that did not end
+well in a run with no ports on record is reported in `left`: the stack
+cannot be named, take it down by hand and remove the claim file.
+
+While the commands run the claim holds `running <pid> <start time of the
+process>`; the same pid started at another time (after a reboot) has
+abandoned it. A claim without the start time counts on its live pid for an
+hour.
+
+A container of the Sandcastle library that is neither on the run's network,
+nor on its record, nor mounting its clone is not the run's. With
+`egress.enabled: false` the agent's container is on Docker's default
+network; the run then records the containers that mount its clone
+(`.sandcastle/runs/r27/agent-repo`), three seconds after an agent starts and
+every ten seconds after, and the cleanup also asks docker which containers
+mount the clone before it removes the folder. Containers are removed with
+their anonymous volumes (`docker rm -f -v`).
+
+The result names what was `removed`, what is `left` with the reason (docker
+not reachable, a failed `hostPostStop`; the folder then stays and the next
+call tries again) and what was `skipped`. A second call on a clean run
+removes nothing and succeeds.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | nothing of the run or runs is left and nothing was refused |
+| 3 | something is left (see `left`), or docker could not say which runs exist |
+| 75 | refused, nothing removed: the run is going on, its liveness is unknown, or another cleanup works on it; call again later |
+| 1 | the command failed: bad arguments, an error outside a run's cleanup |
+
+With several runs, 3 comes before 75. With `--json` stdout is one object,
+whatever happened short of bad arguments; everything else goes to stderr:
+
+```jsonc
+// cleanup --run r27 --json
+{ "schema": 1, "runId": "r27", "removed": [], "left": [], "skipped": [],
+  "refused": "why, when refused", "error": "what failed, with exit 1" }
+// cleanup --orphans --json
+{ "schema": 1,
+  "runs": [ { "runId": "r27", "removed": [], "left": [], "skipped": [], "refused": "..." } ],
+  "dockerUnavailable": false,
+  "error": "what stopped the pass; runs holds what was done until then" }
+```
+
+`refused` and `error` are present only when they apply. `dockerUnavailable:
+true` means docker could not list the networks of runs, so a run with a
+network and no folder may have been missed: `runs: []` is then not a clean
+answer, and the exit code is 3.
+
+The logs (`.sandcastle/logs/runs/r27/`), the image, the harness install and
+the branch on GitHub stay. In host mode the worktree stays as after `stop`.
+
+A numbered run writes `.sandcastle/runs/r27/resources.json` at its start:
+`runId`, `pid` and `pidStartedAt` of the supervisor, `startedAt`,
+`containers` (full ids seen on its network or mounting its clone),
+`network`, `proxy` and `db` (`name`, `port`).
+
+### Dispatcher commands
+
+Four commands are made for a program, the Dispatcher, that starts runs and
+follows them. Call them through `bootstrap.sh`, like every other command:
+
+```bash
+./.sandcastle/bootstrap.sh themes --json
+./.sandcastle/bootstrap.sh run --theme backlog/issue-14 --run-id r27 [--account tempo]
+./.sandcastle/bootstrap.sh status --run r27 --json
+./.sandcastle/bootstrap.sh stop --run r27 --json
+```
+
+Each prints exactly one JSON object with `"schema": 1` on stdout, in one
+line, and nothing else there, also when flags come before the command
+(`--json status --run r27`); every other line of the launcher and of the
+tools it runs goes to stderr. `bootstrap.sh` keeps to this too: when it
+refuses or fails before the launcher answers, it prints the error object
+itself (reasons `update-in-progress`, `update-lock-failed`, `node-missing`,
+`install-failed`, `harness-too-old`, `launcher-crashed`, `bootstrap-failed`).
+`themes`, `status`, `stop` and `cleanup` with an installed harness never
+wait for the update lock, so a `stop` never waits for another start's
+`npm ci`: while another start holds the lock they answer
+`update-in-progress` at once, otherwise they run on the installed harness.
+When its launcher ends without printing anything (node fell over a
+half-written install), the answer is `launcher-crashed`, exit 75; a launcher
+that answered is passed on as it is, exit code included. `run`, and any
+command that has to install the harness first, waits for the lock up to
+`SANDCASTLE_LOCK_WAIT_SECONDS` (900). A copy of `bootstrap.sh` from before
+these commands prints npm's output on stdout when it installs the harness
+and has none of this: copy the template again. `fixtures/contract/` holds one example of every reply;
+the tests compare the commands with them.
+
+An error is a reply too:
+
+```json
+{ "schema": 1, "error": { "reason": "run-starting", "message": "Run r27 is already being started by process 48100; wait for that start to end.", "retryable": true } }
+```
+
+| Exit code | Meaning | `reason` |
+|---|---|---|
+| 0 | The reply is the command's answer. | |
+| 3 | `stop` only. The reply is the command's answer and the run is stopped, but something of it is still on the machine: `cleanup.left` says what. Call `cleanup --run <id>` until it exits 0. | |
+| 75 | Nothing is wrong and nothing was changed that the same call would not change again: repeat the call later. `retryable` is true. | see below |
+| 2 | The call itself is wrong. | `usage`, `invalid-theme`, `unknown-account` |
+| 1 | Any other error. | `config`, `start-failed`, `run-exists`, `stop-failed`, `harness-too-old`, `handover-failed`, `internal`; from `bootstrap.sh`: `node-missing`, `install-failed`, `update-lock-failed`, `harness-too-old`, `bootstrap-failed` |
+
+The reasons of exit 75:
+
+| `reason` | What is in the way | From |
+|---|---|---|
+| `update-in-progress` | another start holds the update lock: `run` (and a command that must install the harness) did not get it in time; `themes`, `status`, `stop`, `cleanup` do not wait for it | `bootstrap.sh` |
+| `launcher-crashed` | the launcher of `themes`, `status`, `stop` or `cleanup` ended without an answer | `bootstrap.sh` |
+| `lock-timeout`, `lock-lost` | another start holds the update lock, or the lock was taken over | `run` |
+| `run-starting` | a launcher is starting this run id (it has begun, or holds the start marker) | `run`, `stop` |
+| `run-ending` | the supervisor of this run id's last loop is still finishing after a `stop` | `run` |
+| `theme-active` | another run (running, starting or still finishing) works this theme | `run` |
+| `loop-active` | a loop without a run id (r0) is alive in the clone; it takes any theme it finds | `run` |
+| `shared-stack` | another run is going on and the repo's runs share one stack | `run` |
+| `install-changed` | the harness install changed during the start | `run` |
+| `config-unreadable` | the installed harness cannot read the config and runs are going on | `run` |
+| `ports` | no ports are free for the run | `run` |
+| `github-unreadable` | GitHub did not answer | `themes` |
+| `stop-timeout` | the run's supervisor has not ended in time; nothing was cleaned | `stop` |
+| `liveness-unknown` | whether the run is going on cannot be told (tmux could not be asked); nothing was signalled or cleaned | `stop` |
+| `run-alive` | the run came alive again before the cleanup | `stop` |
+| `cleanup-busy` | another cleanup of the run is at work | `stop` |
+
+**`themes --json`** lists what the repo has for a run to work on: the themes
+a start would find (see Themes), each with its ready issues, the branches of
+other themes it waits for (`dependsOn`), its open PR and whether a run can
+work on it now (`workable`; `wait` says what it waits for), and the run that
+works it now (`activeRun`: its run id, `"r0"` for every theme while a loop
+without a run id is alive in the clone, otherwise `null`). A predecessor
+whose state GitHub did not give is never read as done: its theme is not
+workable, `wait` says `predecessor state unknown`, and the reply has
+`incomplete: true`, so a short or empty list can be told from a whole one.
+`incomplete` is true as well when the trusted authors fell back to the repo
+owner (the repo's visibility or access list could not be read): the issues
+of everyone else are then missing from the list. A predecessor that GitHub
+says does not exist (`Depends on: #<number>` naming nothing) is no
+dependency: the theme does not wait for it and lists it in
+`missingPredecessors`.
+It reads GitHub, the runs' records and whether their tmux sessions are
+there, and nothing else: it starts nothing, takes no lock, writes no file
+and asks no model, and the order is the rules' alone (a theme with an open PR first,
+then by lowest issue number). It makes four `gh` calls (the caller's own
+login, the ready issues, the tracking issues, the open PRs), a fifth for the
+states of all predecessors outside the ready list when there are any, and
+two more in a repo that does not set `trustedAuthors`. The title of an issue
+whose author is not trusted is `null`: text by others is never passed on.
+`harness` is the installed version, `minHarness` the first version that has
+these commands, `perRunDatabase` the repo's setting. Without `--json` it
+prints one line a theme.
+
+Before the first `run` on a clone, the caller checks that `themes --json`
+answers with `"schema": 1` and a `harness` not lower than `minHarness`
+(0.34.0). A harness from before these commands takes `run` for its own
+supervisor command: it would start a supervisor in the caller's foreground
+and ignore the arguments. When `run` would hand over to such a harness (a
+self-update installs an older pin), it refuses instead: `harness-too-old`,
+exit 1, nothing started. A launcher handed over to that is killed before it
+answers yields `handover-failed`.
+
+**`run --theme <branch> --run-id r<number> [--account <name>]`** starts one
+run on one theme and returns once its tmux session is up; the run goes on
+there, whatever becomes of the caller. It is a `start` with the same checks,
+update, ports and `hostPreStart`, and it always prints JSON. The supervisor
+is pinned to the theme's branch: it works on that theme and ends.
+`--account` is a key of `keychain.claudeTokens`; the run then works on that
+account and no other. The reply names the `runId`, the `branch`, the
+`account`, the `tmux` socket, the `pid` of the session's process, the run's
+log directory (`logs`, absolute), the `harness` version and
+`harnessUpdatePending`. A run id whose session exists is refused
+(`run-exists`); the records of an earlier run of the same id are replaced.
+A theme that another run works, and any theme while a loop without a run id
+is alive in the clone, is refused with exit 75 (`theme-active`,
+`loop-active`); the check runs under the update lock, so two starts cannot
+both pass it. A run's theme is its own from the moment its start marker is
+written under that lock, before its launch record exists; the launch record
+of an earlier run of the same id stops counting at that moment.
+
+Every numbered run (`--run-id`, also with `start`) leaves the theme order to
+its caller and reports to its caller alone: it runs no `plan` phase and
+sends no webhook report. The repo's `notify` command still hears of it.
+
+**`status --run r<number> --json`** says where the run stands. It reads the
+run's records and looks at what is alive; it never starts, changes or
+cleans anything.
+
+| `state` | Meaning |
+|---|---|
+| `preparing` | The launcher is starting the run, or the supervisor is setting up (`phase: "prepare"`). |
+| `working` | An agent call is going on: `phase` is `implement`, `review` or `fix`. |
+| `handing-over` | The run is ending: summary, `hostPostStop` (`phase: "hand-over"`). |
+| `done` | The run ended by itself: `outcome` is `pr` or `no-change`. |
+| `stopped` | The run was stopped (`outcome: "stopped"`). |
+| `failed` | The run ended on an error, or its supervisor is gone without a result (`outcome: "failed"`, `reason` says which). |
+| `unknown` | Nothing on this machine is on record for the run, or it cannot be told whether the run goes on (tmux could not be asked; `reason` says which). Not an error. |
+
+`outcome` is `null` while the run goes on. `pr` is `{ number, url }` of the
+run's PR. `no-change` comes with the `reason` (it starts with `Empty batch:`
+or `No new commit:`, as in the batch summary), with `blocked`, the issues the
+run labelled as blocked, and `blockFailed`, the ones it could not label.
+`changedFiles` lists the files the branch changes against the main branch
+(GitHub's compare, at the end of the run; `null` when not read);
+`changedFilesTruncated` is true when the list has 300 files, the most
+GitHub lists, so it may not be all of them. `costUsd`
+and `usage` are the run's totals so far. `account` is the Claude account the
+run is on: `{ name, fiveHour, sevenDay, at }`, percent of the 5-hour and of
+the fullest 7-day window as Claude Code's own stream last said, and when
+that was (`at`). A number the stream has not given is `null`; nothing is
+estimated. While an agent call runs the record follows the stream by at most
+a minute. `harnessUpdatePending` is true when the last `start`, `check` or
+`run` of the repo found a newer harness waiting for the repo's runs to end;
+it is read at the time of the call, also for a run that has ended.
+`wip` is set by a `stop` (below).
+
+`cause` says in one word why a run is `failed` or `unknown`, and is `null`
+in every other state:
+
+| `cause` | State | Meaning |
+|---|---|---|
+| `error` | `failed` | The run's result says it failed. |
+| `supervisor-gone` | `failed` | The supervisor died without a result. |
+| `pid-stale` | `failed` | The supervisor is on record by its pid alone, its state is older than 15 minutes and the run is not seen alive. |
+| `launcher-gone` | `failed` | The run was started, is not going on and left nothing but its launch. |
+| `no-record` | `unknown` | Nothing on this machine is on record for the run. |
+| `liveness-unknown` | `unknown` | There are records, but whether the run goes on cannot be told (tmux could not be asked). |
+
+`machineRestarted` says whether the machine went down under a `failed` or
+`unknown` run: true when the run's last sign of life is before the
+machine's last boot. The last sign is the last `state.json` its supervisor
+wrote (`updatedAt`), or its launch (`launchedAt`) when no supervisor is on
+record; on Linux the supervisor's recorded start names the boot it lived
+in, which settles it. The boot time comes from `sysctl kern.boottime` on
+macOS and `/proc/stat` on Linux. It is `null` in every other state, for a
+run whose result says it failed, and when it cannot be told.
+
+The supervisor writes `state.json` while the run goes on and `result.json`
+at its end, both in the run's log directory
+(`.sandcastle/logs/runs/r27/`), which a cleanup leaves. `result.json` has
+the shape of the `status` reply and is written last, after `hostPostStop`.
+A `state.json` whose supervisor (pid and start time) is no longer alive is a
+failed run, also while its tmux session still stands. A supervisor on record
+by its pid alone (no start time) counts as alive only while its
+`state.json` is less than 15 minutes old or the run is seen alive. While a
+launcher starts a run id again, what the earlier run of that id left is not
+read: the run is `preparing`. Run `r0` writes neither.
+
+**`stop --run r<number> --json`** ends the run and leaves nothing of it on
+the machine. It asks the supervisor for the unfinished work, ends the tmux
+session, waits until nothing of the run is alive and then runs the cleanup
+(see Cleanup). The supervisor pushes what the agent had not pushed (one
+commit, `<commitPrefix>: work in progress, run r27 stopped`, never forced);
+`wip` says whether that worked (`pushed`, the `commit` made, the `ref` it
+went to, the `reason` when not or what was left out). When the supervisor
+did not push it (it died, or the push failed), `stop` tries the same push
+itself once nothing of the run is alive. When the work did not get to
+origin for any reason other than there being nothing to push, or something
+of it was left out of the push (`wip.leftOut: true`), the run's folder,
+which holds it, is not removed: it is named in `cleanup.left` with the
+reason and the exit code is 3 (`fixtures/contract/stop-kept.json`). In host
+mode the work is in the shared clone's own worktree
+(`.sandcastle/worktrees/<branch>`), which no cleanup removes: a push that
+failed keeps nothing else, `cleanup.left` does not name it and the exit
+code is 0; `wip.reason` says why the work is not on origin. A
+later `stop` tries the push again; `cleanup --run <id>` by an operator
+removes the folder whatever is in it. The reply is the `status` reply (`state: "stopped"`,
+`outcome: "stopped"`, the `branch`) plus `cleanup` with what was `removed`,
+`left` and `skipped`, and `dockerUnavailable`: true when docker could not be
+asked what the run has, so its containers and network may still be there.
+When `cleanup.left` is not empty the run is stopped all the same and the
+exit code is 3, as for `cleanup` (`fixtures/contract/stop-left.json`);
+`cleanup --run <id>` is then called until it exits 0. Calling `stop` twice,
+or on a run that already ended, is safe: nothing is signalled, the cleanup
+finds nothing and the reply is the run's status. A run that is still being
+started is refused with exit 75 (`run-starting`), and so are a supervisor
+that has not ended in time (`stop-timeout`) and a run of which it cannot be
+told whether it goes on (`liveness-unknown`); nothing was cleaned and the
+call is repeated.
+
+The work in progress is pushed like this. In docker mode the agent's
+container could write the run's clone, its git config included, so:
+
+- the containers of the run are stopped first: those that mount the clone,
+  those in the run's record and those on the run's network. Nothing of the
+  clone is read before. Each of them, the recorded agent container
+  included, must be seen stopped or gone by its id; with no record, no
+  container found and no network of the run's own (egress off), nothing is
+  confirmed, so with egress off and no container ids on record the work can
+  never be pushed and the folder stays until an operator's
+  `cleanup --run <id>` removes it. When it
+  cannot be confirmed (docker does not answer, a container does not stop)
+  nothing is pushed and `wip.reason` says so;
+- git never runs with the clone's git dir. The commit is built in an empty
+  git dir of the host's own, with the worktree's files as the work tree, the
+  host repo's objects as read-only alternates and no system or user git
+  config: hooks, `core.fsmonitor`, filters named in `.gitattributes`, a
+  changed `origin`, `url.*.insteadOf` and `include.path` of the clone are
+  never read;
+- git never enters a git dir nested in the worktree: a worktree that holds
+  a `.git` file or directory anywhere below its root (a repo the agent made,
+  a submodule checkout, a `.git` file pointing elsewhere) is not pushed at
+  all and `wip.reason` names it. A gitlink the branch already has stays as
+  it is and nothing under its path is added; `wip.reason` says what was
+  left out and `wip.leftOut` is true;
+- every git call gets an environment built from a short list (`PATH`,
+  `TMPDIR`, `LANG`, the variables of the push's own git dir); the
+  credential and the network variables only go to the calls that talk to
+  origin, never to the calls that read the worktree;
+- the commit's parent is the commit the worktree was checked out at, read
+  from the clone as plain files (a 40-hex sha that the host's objects
+  have). When origin's branch still points there, the commit goes to the
+  branch. Otherwise (origin's branch moved during the run, origin no longer
+  has the branch, for instance once its PR was merged and the branch
+  deleted, the sha is not known, or in host mode origin is not an ancestor)
+  it goes to a branch of its own, `sandcastle-wip/<run id>/<slot>/<branch>`,
+  and `wip.ref` names it: nothing anybody else pushed is undone and no
+  deleted branch is made again. The slot is the first of 1 to 10 that origin
+  has nothing at (or already has this commit at); it is pushed only while
+  origin still has nothing there, so nothing earlier is ever replaced, and
+  when all ten are taken nothing is pushed. Commits the agent made and did not
+  push are not read as commits: their files are in the worktree and go in
+  the one commit. It goes to the URL of the host repo's `origin`;
+- a link is committed as a link; more than 5,000 changed files, a file over
+  50 MiB or more than 200 MiB in all is not pushed at all, and `wip.reason`
+  says which limit;
+- a run whose worktree is gone (the agent's call had ended and the worktree
+  was clean) has nothing uncommitted: nothing is pushed when the clone's
+  branch is what origin has; when the clone has commits origin lacks they
+  are not read, nothing is pushed and the folder is kept;
+- no branch is made on origin when there is nothing to push.
+
+In host mode there is no container: the local branch stays the parent, so
+the agent's own commits go as they are, also with nothing uncommitted when
+origin does not have them. When the push went through but the local branch
+could not be moved to the pushed commit, `wip.pushed` stays true and
+`wip.reason` says so.
+`stop` without `--json` behaves as before: it ends the session, pushes
+nothing and cleans nothing.
+
 ### Claude accounts and limits
 
 The loop never runs on extra usage. Claude Code reports, at every API call,
@@ -1275,9 +1792,13 @@ session.
   oldest run first, and ends when the loop is stopped; the next start goes
   on. A `.gz.partial` file a cut-short pass left is removed once it is 10
   minutes old. The start logs one line with the counts; a failure is logged
-  and the loop goes on.
+  and the loop goes on. The same pass goes through the logs of numbered runs
+  (`.sandcastle/logs/runs/<run id>/`, see Runs), and removes such a directory
+  whole (its `runs.jsonl`, `prompts/`, `loop.log` and `egress.log` included)
+  once no file in it changed for 12 months. Only one pass runs at a time in a
+  repo; a start that finds one going on skips its own.
 
-  Retention does not cover `runs.jsonl`, `prompts/`, `loop.log` and
+  In `.sandcastle/logs/` itself retention does not cover `runs.jsonl`, `prompts/`, `loop.log` and
   `egress.log` (they grow until someone trims them), nor any file without a
   loop id before the agent's name: logs from before loop ids
   (`<branch>-worker-<run>.log`) and a repo's own files stay as they are.
@@ -1310,7 +1831,11 @@ version. A repo that still carries a version tag and a lockfile from before
 0.17 treats the tag as the floor a fresh `npm ci` installs; replace the tag
 with `#semver:*` and delete `.sandcastle/package-lock.json`. A running
 loop keeps its version until its next `start`: `check` and `start` neither
-reinstall nor update the harness while the loop's session is alive. A config with a field the
+reinstall nor update the harness while any run of the repo is running or
+starting (see Runs). A repo started before numbered runs has a
+`bootstrap.sh` that installs outside the update lock: copy
+`templates/bootstrap.sh` over it once. The old copy keeps working for a
+single loop. A config with a field the
 running version does not know makes `start` and `check` update first and read
 it again on the newer version; when no release knows the field, the config
 error stands. Only a release whose tag is on the harness repo's default

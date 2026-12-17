@@ -608,3 +608,36 @@ for (const [name, fields, error] of GITHUB_APP_ERROR_ROWS) {
     assert.throws(() => normalizeConfig({ project: "portuni", ...(fields as object) }), error);
   });
 }
+
+test("perRunDatabase is off and runPorts is 21000-21999 unless the config says otherwise", () => {
+  const c = normalizeConfig(minimal);
+  assert.equal(c.perRunDatabase, false);
+  assert.deepEqual(c.runPorts, { from: 21000, to: 21999 });
+  const own = normalizeConfig({
+    ...minimal,
+    perRunDatabase: true,
+    runPorts: { from: 40000, to: 40109 },
+  });
+  assert.equal(own.perRunDatabase, true);
+  assert.deepEqual(own.runPorts, { from: 40000, to: 40109 });
+});
+
+test("runPorts is a range of unprivileged ports that fits at least one run", () => {
+  for (const bad of [
+    "21000-21999",
+    { from: 21000 },
+    { from: 80, to: 2000 },
+    { from: 21000, to: 70000 },
+    { from: 21000, to: 21009 },
+    { from: 21100, to: 21000 },
+    { from: 21000.5, to: 21999 },
+    { from: 21000, to: 21999, step: 2 },
+  ]) {
+    assert.throws(
+      () => normalizeConfig({ ...minimal, runPorts: bad }),
+      (e: unknown) => e instanceof ConfigError && /runPorts/.test((e as Error).message),
+      JSON.stringify(bad),
+    );
+  }
+  assert.throws(() => normalizeConfig({ ...minimal, perRunDatabase: "yes" }), /perRunDatabase/);
+});

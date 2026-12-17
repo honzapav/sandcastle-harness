@@ -13,6 +13,10 @@ import { createGzip } from "node:zlib";
 // prompts/ (the record, which names the logs), loop.log and egress.log (one
 // file every loop appends to), and any file without a loop id in its name.
 //
+// A numbered run (run-dir.mts) has a directory of its own, `runs/<run id>/`,
+// laid out the same way; a prune goes through those too, and removes such a
+// directory whole once nothing in it changed for `maxAgeMonths`.
+//
 // A pass runs at loop start, so it must not hold the start up: files are
 // read and written as streams (the supervisor's signal handlers keep
 // running), and a pass ends after `budgetMs` or when the caller says stop.
@@ -28,6 +32,9 @@ const SHARED_LOGS = new Set(["loop.log", "egress.log"]);
 // named after a date must not pass for the run's start, so the last id wins.
 const AGENT_LOG = /^.*-(\d{8}T\d{6}Z)-[^/]+?\.log(?:\.gz)?$/;
 const PARTIAL = ".gz.partial";
+/** Logs of the numbered runs (run-dir.mts): `runs/<run id>/`, each laid out like the directory itself. */
+export const RUN_LOGS = "runs";
+const RUN_ID = /^r[1-9][0-9]*$/;
 const HOUR_MS = 60 * 60 * 1000;
 /** A partial copy this old belongs to no pass that is still going on. */
 const PARTIAL_ORPHAN_MS = 10 * 60 * 1000;
@@ -186,17 +193,14 @@ interface Pass {
   attempt(path: string, done: string[], act: () => Promise<void>): Promise<void>;
 }
 
-function startPass(dir: string, options: PruneOptions): Pass {
-  const result: PruneResult = { compressed: [], removed: [], failed: [], unfinished: false };
-  const clock = options.clock ?? Date.now;
-  const startedAt = clock();
-  const budgetMs = options.budgetMs ?? 30_000;
-  // Asked once before every file, so a pass never starts a file it has no time for.
-  const over = (): boolean => {
-    if (result.unfinished) return true;
-    result.unfinished = Boolean(options.stop?.()) || clock() - startedAt >= budgetMs;
-    return result.unfinished;
-  };
+/**
+ * The pass over `dir`, one of the directories of a prune (the shared one,
+ * then each numbered run's). `result` is the whole prune's and `prefix` is
+ * where `dir` sits in it, so every path is reported relative to the shared
+ * directory and the budget is one for all of them.
+ */
+function passOver(dir: string, prefix: string, result: PruneResult, over: () => boolean): Pass {
+  const at = (path: string): string => (prefix ? join(prefix, path) : path);
   return {
     dir,
     result,
@@ -204,9 +208,9 @@ function startPass(dir: string, options: PruneOptions): Pass {
       if (over()) return;
       try {
         await act();
-        done.push(path);
+        done.push(at(path));
       } catch (e) {
-        result.failed.push(`${path}: ${(e as Error).message}`);
+        result.failed.push(`${at(path)}: ${(e as Error).message}`);
       }
     },
   };
@@ -242,21 +246,16 @@ async function compressRun(
   }
 }
 
-/**
- * Compresses the logs of runs that are over and removes those of runs that
- * started more than `maxAgeMonths` ago, oldest run first. A path that fails
- * is reported and the rest goes on; only an unreadable directory throws.
- */
-export async function pruneLogs(dir: string, options: PruneOptions = {}): Promise<PruneResult> {
-  const pass = startPass(dir, options);
-  const { result } = pass;
-  if (!existsSync(dir)) return result;
-  const now = options.now ?? new Date();
-  const cutoff = new Date(now);
-  cutoff.setUTCMonth(cutoff.getUTCMonth() - (options.maxAgeMonths ?? 12));
+/** One directory of logs: orphan partials, then its runs, oldest first. */
+async function pruneDirectory(
+  pass: Pass,
+  now: Date,
+  cutoff: Date,
+  options: PruneOptions,
+): Promise<void> {
+  const { dir, result } = pass;
   const idleSince = now.getTime() - (options.idleHours ?? 24) * HOUR_MS;
   const running = new Set(options.running ?? []);
-
   for (const partial of await orphanPartials(dir, now.getTime() - PARTIAL_ORPHAN_MS))
     await pass.attempt(partial, result.removed, () => rm(join(dir, partial)));
   const ended = await endedLoops(dir);
@@ -265,6 +264,71 @@ export async function pruneLogs(dir: string, options: PruneOptions = {}): Promis
     if (result.unfinished) break;
     if (run.startedAt < cutoff) await removeRun(pass, run);
     else await compressRun(pass, run, ended.has(run.loop), idleSince);
+  }
+}
+
+/** The log directories of numbered runs under `dir`: `runs/r<number>`. */
+async function numberedRunDirs(dir: string): Promise<string[]> {
+  if (!existsSync(join(dir, RUN_LOGS))) return [];
+  const entries = await readdir(join(dir, RUN_LOGS), { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isDirectory() && RUN_ID.test(entry.name))
+    .map((entry) => join(RUN_LOGS, entry.name))
+    .sort();
+}
+
+/**
+ * A numbered run writes its own loop.log, egress.log, runs.jsonl and
+ * prompts/, and nothing appends to them once it is over: when no file of the
+ * directory changed since `cutoff`, the whole directory goes.
+ */
+async function removeIfOld(pass: Pass, path: string, cutoff: Date): Promise<void> {
+  const { dir, result } = pass;
+  try {
+    const files = await filesUnder(dir, path);
+    // The directory's own time moves when a file in it is removed (by this
+    // pass, say), so it counts only for a directory with no file yet.
+    const times = await Promise.all(
+      (files.length > 0 ? files : [path]).map(
+        async (file) => (await stat(join(dir, file))).mtimeMs,
+      ),
+    );
+    if (Math.max(...times) >= cutoff.getTime()) return;
+  } catch (e) {
+    result.failed.push(`${path}: ${(e as Error).message}`);
+    return;
+  }
+  await pass.attempt(path, result.removed, () => rm(join(dir, path), { recursive: true }));
+}
+
+/**
+ * Compresses the logs of runs that are over and removes those of runs that
+ * started more than `maxAgeMonths` ago, oldest run first: in `dir` and in the
+ * directory of every numbered run under `dir/runs/`. A path that fails is
+ * reported and the rest goes on; only an unreadable directory throws.
+ */
+export async function pruneLogs(dir: string, options: PruneOptions = {}): Promise<PruneResult> {
+  const result: PruneResult = { compressed: [], removed: [], failed: [], unfinished: false };
+  if (!existsSync(dir)) return result;
+  const clock = options.clock ?? Date.now;
+  const startedAt = clock();
+  const budgetMs = options.budgetMs ?? 30_000;
+  // Asked once before every file, so a pass never starts a file it has no time for.
+  const over = (): boolean => {
+    if (result.unfinished) return true;
+    result.unfinished = Boolean(options.stop?.()) || clock() - startedAt >= budgetMs;
+    return result.unfinished;
+  };
+  const now = options.now ?? new Date();
+  const cutoff = new Date(now);
+  cutoff.setUTCMonth(cutoff.getUTCMonth() - (options.maxAgeMonths ?? 12));
+
+  const shared = passOver(dir, "", result, over);
+  await pruneDirectory(shared, now, cutoff, options);
+  for (const path of await numberedRunDirs(dir)) {
+    if (result.unfinished) break;
+    await pruneDirectory(passOver(join(dir, path), path, result, over), now, cutoff, options);
+    if (!result.unfinished) await removeIfOld(shared, path, cutoff);
   }
   result.compressed.sort();
   result.removed.sort();

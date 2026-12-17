@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,6 +35,7 @@ import {
   tailLines,
   waitForHostPostStop,
 } from "./host.mts";
+import { processStartedAt } from "./update-lock.mts";
 
 test("docker build args carry the tag, the uid/gid build args, the dockerfile and the context", () => {
   assert.deepEqual(
@@ -524,4 +526,157 @@ test("waiting for hostPostStop gives up at its time limit and reports it still r
   // This process owns the claim, so it stays running for the whole wait.
   assert.equal(claimHostPostStop(root), true);
   assert.equal(await waitForHostPostStop({ repoRoot: root, timeoutMs: 60, pollMs: 20 }), "running");
+});
+
+test("a numbered run's claim does not bring back a run directory that was removed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-claim-"));
+  const claimPath = ".sandcastle/runs/r7/host-post-stop.claim";
+  // The directory is gone (the run was cleaned up): nobody gets the claim.
+  assert.equal(claimHostPostStop(root, claimPath), false);
+  assert.equal(existsSync(join(root, ".sandcastle/runs/r7")), false);
+  const gone = await runHostPostStop(["true"], {
+    repoRoot: root,
+    claimPath,
+    timeoutSeconds: 10,
+    log: () => {},
+  });
+  assert.deepEqual(gone, { ran: false, failure: null });
+  assert.equal(existsSync(join(root, ".sandcastle/runs")), false);
+
+  // Removed while the commands ran: marking it done does not recreate it.
+  mkdirSync(join(root, ".sandcastle/runs/r7"), { recursive: true });
+  const during = await runHostPostStop([`rm -rf '${join(root, ".sandcastle/runs/r7")}'`], {
+    repoRoot: root,
+    claimPath,
+    timeoutSeconds: 10,
+    log: () => {},
+  });
+  assert.equal(during.ran, true);
+  assert.equal(existsSync(join(root, ".sandcastle/runs/r7")), false);
+
+  // Run r0's claim lives in the logs directory, which a first start creates.
+  assert.equal(claimHostPostStop(root), true);
+});
+
+test("a failed hostPostStop leaves a claim that says so, and a caller that asks for it runs the commands again", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-failed-"));
+  const mark = join(root, "ran");
+  const options = { repoRoot: root, timeoutSeconds: 5, log: () => {} };
+  const first = await runHostPostStop([`echo try >> ${mark}; exit 1`], options);
+  assert.match(first.failure ?? "", /exit 1/);
+  assert.match(readFileSync(join(root, HOST_POST_STOP_CLAIM_PATH), "utf8"), /^failed\n/);
+  assert.equal(hostPostStopState(root), "failed");
+
+  // The other party of the same loop end (stop after the supervisor) does not run them twice.
+  assert.deepEqual(await runHostPostStop([`echo other >> ${mark}`], options), {
+    ran: false,
+    failure: null,
+  });
+  // A cleanup does: the stack may still be up. It fails again and stays to be retried.
+  const again = await runHostPostStop([`echo try >> ${mark}; exit 1`], {
+    ...options,
+    retryFailed: true,
+  });
+  assert.equal(again.ran, true);
+  assert.match(again.failure ?? "", /exit 1/);
+  assert.equal(hostPostStopState(root), "failed");
+  // Once it succeeds the claim is done, and nothing runs it again.
+  assert.deepEqual(
+    await runHostPostStop([`echo down >> ${mark}`], { ...options, retryFailed: true }),
+    { ran: true, failure: null },
+  );
+  assert.equal(hostPostStopState(root), "done");
+  assert.deepEqual(
+    await runHostPostStop([`echo never >> ${mark}`], { ...options, retryFailed: true }),
+    { ran: false, failure: null },
+  );
+  assert.equal(readFileSync(mark, "utf8"), "try\ntry\ndown\n");
+});
+
+test("a hostPostStop that timed out is a failed one", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-timeout-"));
+  const result = await runHostPostStop(["sleep 5"], {
+    repoRoot: root,
+    timeoutSeconds: 0.2,
+    killGraceMs: 50,
+    log: () => {},
+  });
+  assert.match(result.failure ?? "", /timed out|did not finish|killed/i);
+  assert.equal(hostPostStopState(root), "failed");
+});
+
+test("the claim names its owner by pid and start time: the same pid started at another time has abandoned it", () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-claim-start-"));
+  const claim = join(root, HOST_POST_STOP_CLAIM_PATH);
+  assert.equal(claimHostPostStop(root), true);
+  // What this process is, as every other record of a process has it.
+  assert.equal(
+    readFileSync(claim, "utf8"),
+    `running ${process.pid} ${processStartedAt(process.pid)}\n`,
+  );
+  assert.equal(hostPostStopState(root), "running");
+  // After a reboot the pid is another process's: alive, started at another time.
+  writeFileSync(claim, `running ${process.pid} Mon Jan 5 08:00:00 1970\n`);
+  assert.equal(hostPostStopState(root), "abandoned");
+  // The system cannot say when the process started: the pid decides.
+  assert.equal(
+    hostPostStopState(root, HOST_POST_STOP_CLAIM_PATH, { startedAt: () => undefined }),
+    "running",
+  );
+});
+
+test("a claim without a start time is its live pid's only for a bounded time", () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-claim-old-"));
+  const claim = join(root, HOST_POST_STOP_CLAIM_PATH);
+  mkdirSync(dirname(claim), { recursive: true });
+  // As a harness before the start time wrote it.
+  writeFileSync(claim, `running ${process.pid}\n`);
+  assert.equal(hostPostStopState(root), "running");
+  const longAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  utimesSync(claim, longAgo, longAgo);
+  assert.equal(hostPostStopState(root), "abandoned");
+});
+
+test("two callers that both find a failed claim do not both run the commands: the one that lost the claim waits for the other", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-race-"));
+  const mark = join(root, "ran");
+  const options = {
+    repoRoot: root,
+    timeoutSeconds: 5,
+    log: () => {},
+    pollMs: 20,
+    retryFailed: true,
+  };
+  await runHostPostStop(["exit 1"], options);
+  assert.equal(hostPostStopState(root), "failed");
+  const commands = [`echo down >> ${mark}; sleep 0.2`];
+  const results = await Promise.all([
+    runHostPostStop(commands, options),
+    runHostPostStop(commands, options),
+  ]);
+  assert.equal(readFileSync(mark, "utf8"), "down\n");
+  assert.deepEqual(results.map((r) => r.ran).sort(), [false, true]);
+  assert.deepEqual(
+    results.map((r) => r.failure),
+    [null, null],
+  );
+  assert.equal(hostPostStopState(root), "done");
+});
+
+test("a caller that lost the claim to a run that failed reports the failure, not a finished cleanup", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sandcastle-poststop-lost-"));
+  const mark = join(root, "ran");
+  const options = { repoRoot: root, timeoutSeconds: 5, log: () => {}, pollMs: 20 };
+  const claim = join(root, HOST_POST_STOP_CLAIM_PATH);
+  mkdirSync(dirname(claim), { recursive: true });
+  writeFileSync(claim, "running 2147483646\n");
+  // Both find the claim abandoned; one takes it over and its commands fail.
+  const commands = [`echo try >> ${mark}; sleep 0.2; exit 1`];
+  const results = await Promise.all([
+    runHostPostStop(commands, options),
+    runHostPostStop(commands, options),
+  ]);
+  assert.equal(readFileSync(mark, "utf8"), "try\n");
+  const lost = results.find((r) => !r.ran);
+  assert.match(lost?.failure ?? "", /failed/);
 });

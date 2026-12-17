@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DB_PORT_ENV, PORT_BASE_ENV, RUN_PORT_BLOCK } from "./run-ports.mts";
 
 // Docker mode: the agent container has no route out except an allowlist
 // proxy. It holds the Claude and GitHub tokens, and so does every dependency
@@ -24,8 +25,62 @@ export interface EgressConfig {
   /**
    * Host TCP ports the proxy forwards raw, each to the same port on the
    * Docker host; the agent reaches them as `egress-proxy:<port>`. Default none.
+   * A port of the run (run-ports.mts) is named instead of numbered:
+   * `$SANDCASTLE_DB_PORT`, `$SANDCASTLE_PORT_BASE`, `$SANDCASTLE_PORT_BASE+3`.
    */
-  hostPorts: number[];
+  hostPorts: HostPort[];
+}
+
+/** A TCP port, or the name of one the run gets at start. */
+export type HostPort = number | string;
+
+const HOST_PORT_NAME_RE = new RegExp(
+  `^\\$(?:(${DB_PORT_ENV})|(${PORT_BASE_ENV})(?:\\+([0-9]+))?)$`,
+);
+
+/**
+ * The one spelling of a named port: `$SANDCASTLE_DB_PORT`,
+ * `$SANDCASTLE_PORT_BASE` or `$SANDCASTLE_PORT_BASE+<1-9>`. Undefined for
+ * anything else.
+ */
+export function hostPortName(value: string): string | undefined {
+  const m = HOST_PORT_NAME_RE.exec(value);
+  if (!m) return undefined;
+  if (m[1]) return `$${DB_PORT_ENV}`;
+  const offset = Number(m[3] ?? 0);
+  if (offset >= RUN_PORT_BLOCK) return undefined;
+  return offset === 0 ? `$${PORT_BASE_ENV}` : `$${PORT_BASE_ENV}+${offset}`;
+}
+
+/** The variable a named port stands for and the offset after it; no variable for any other text. */
+function namedPortParts(port: string): { name: string | undefined; offset: number } {
+  const m = HOST_PORT_NAME_RE.exec(port) ?? [];
+  return { name: m[1] ?? m[2], offset: Number(m[3] ?? 0) };
+}
+
+function namedPort(port: string, env: Record<string, string>): number {
+  const { name, offset } = namedPortParts(port);
+  const base = Number(env[name ?? ""]);
+  if (Number.isInteger(base) && base >= 1) return base + offset;
+  throw new Error(
+    `egress.hostPorts names ${port}, but this start has no ${name ?? "such port"}: the run's ports are reserved only with perRunDatabase or --run-id`,
+  );
+}
+
+/**
+ * egress.hostPorts with the run's ports filled in from its variables. Throws
+ * when a named port has no value (the start reserved none), or when two
+ * entries come out as the same port or as the proxy's own.
+ */
+export function resolveHostPorts(ports: HostPort[], env: Record<string, string>): number[] {
+  const resolved = ports.map((port) => (typeof port === "number" ? port : namedPort(port, env)));
+  if (new Set(resolved).size !== resolved.length)
+    throw new Error(
+      `egress.hostPorts lists a port twice once the run's ports are filled in: ${resolved.join(", ")}`,
+    );
+  if (resolved.includes(EGRESS_PORT))
+    throw new Error(`egress.hostPorts cannot forward ${EGRESS_PORT}, the proxy's own port`);
+  return resolved;
 }
 
 /** What every loop needs: GitHub (git, gh, PRs), Claude Code, npm and crates.io. */
@@ -109,12 +164,17 @@ function dockerName(project: string): string {
   return project.replace(/[^a-zA-Z0-9_.-]/g, "-");
 }
 
-function egressNetworkName(project: string): string {
-  return `sandcastle-egress-${dockerName(project)}`;
+// A numbered run (run-id.mts) has a network and a proxy of its own, named
+// after it, so two runs of one project never share either and a cleanup can
+// tell whose a container is. Run r0 passes no id and keeps the plain names.
+const runSuffix = (runId?: string): string => (runId ? `-${dockerName(runId)}` : "");
+
+export function egressNetworkName(project: string, runId?: string): string {
+  return `sandcastle-egress-${dockerName(project)}${runSuffix(runId)}`;
 }
 
-function egressContainerName(project: string): string {
-  return `sandcastle-egress-proxy-${dockerName(project)}`;
+export function egressContainerName(project: string, runId?: string): string {
+  return `sandcastle-egress-proxy-${dockerName(project)}${runSuffix(runId)}`;
 }
 
 const PROXY_SCRIPT_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "egress-proxy.mjs");
@@ -147,7 +207,25 @@ export interface EgressOptions {
   image: string;
   repoRoot: string;
   allow: string[];
-  /** egress.hostPorts; empty or unset: no forwarding, no host-gateway entry. */
+  /** Network of the run; default the project's (run r0). */
+  network?: string;
+  /** Proxy container of the run; default the project's (run r0). */
+  container?: string;
+  /**
+   * Docker labels of the network and the proxy: whose they are (cleanup.mts).
+   * A network that already exists keeps the labels it was created with.
+   */
+  labels?: Record<string, string>;
+  /**
+   * A numbered run: a network of this name that exists must carry exactly
+   * these labels, or the start fails. Two runs on one internal network
+   * could reach each other's proxy, and a cleanup would not know whose it
+   * is. Run r0 goes on using the network its project always had.
+   */
+  requireLabels?: boolean;
+  /** Refusal log, relative to repoRoot; default EGRESS_LOG_PATH (run r0). */
+  logPath?: string;
+  /** egress.hostPorts, resolved (resolveHostPorts); empty or unset: no forwarding, no host-gateway entry. */
   hostPorts?: number[];
   /** egressTunnelPorts(); unset: 443 only. */
   tunnelPorts?: number[];
@@ -162,9 +240,9 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
   const docker = options.docker ?? defaultDocker;
   const pause = options.pause ?? pauseSync;
   const hostPorts = options.hostPorts ?? [];
-  const network = egressNetworkName(options.project);
-  const container = egressContainerName(options.project);
-  const logPath = resolve(options.repoRoot, EGRESS_LOG_PATH);
+  const network = options.network ?? egressNetworkName(options.project);
+  const container = options.container ?? egressContainerName(options.project);
+  const logPath = resolve(options.repoRoot, options.logPath ?? EGRESS_LOG_PATH);
   const attempt = (args: string[]): string | undefined => {
     try {
       return docker(args);
@@ -173,12 +251,39 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
     }
   };
 
+  const labelFlags = Object.entries(options.labels ?? {}).flatMap(([name, value]) => [
+    "--label",
+    `${name}=${value}`,
+  ]);
+  // Before the proxy of this name is replaced: it would be the other run's too.
+  const assertOwnNetwork = (inspected: string): void => {
+    let found: Record<string, unknown> = {};
+    let name: unknown;
+    try {
+      const parsed = JSON.parse(inspected) as { Name?: unknown; Labels?: unknown }[];
+      name = parsed[0]?.Name;
+      const labels = parsed[0]?.Labels;
+      if (labels && typeof labels === "object") found = labels as Record<string, unknown>;
+    } catch {
+      // Not an answer to judge by: not known to be this run's.
+    }
+    const wanted = Object.entries(options.labels ?? {});
+    if (name === network && wanted.length > 0 && wanted.every(([k, v]) => found[k] === v)) return;
+    const describe = (labels: [string, unknown][]): string =>
+      labels.map(([k, v]) => `${k}=${String(v)}`).join(", ") || "none";
+    throw new Error(
+      `Docker network ${network} exists and is not run ${options.labels?.["sandcastle.run"] ?? "?"}'s of this clone: its labels are ${describe(Object.entries(found).filter(([k]) => k.startsWith("sandcastle.")))}, this run's are ${describe(wanted)}. Another project or clone uses the name, or the network was made by an older harness. The run does not start on it; when nothing uses the network, remove it: docker network rm ${network}`,
+    );
+  };
+
   let started = false;
   return {
     network,
     ensure() {
-      if (attempt(["network", "inspect", network]) === undefined)
-        docker(["network", "create", "--internal", network]);
+      const existing = attempt(["network", "inspect", network]);
+      if (existing === undefined)
+        docker(["network", "create", "--internal", ...labelFlags, network]);
+      else if (options.requireLabels) assertOwnNetwork(existing);
       if (started && attempt(["inspect", "--format", "{{.State.Running}}", container]) === "true")
         return;
       attempt(["rm", "-f", container]);
@@ -204,6 +309,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
         container,
         "--network",
         "bridge",
+        ...labelFlags,
         "-v",
         `${PROXY_SCRIPT_PATH}:/egress/egress-proxy.mjs:ro`,
         "-v",

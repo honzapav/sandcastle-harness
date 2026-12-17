@@ -1,6 +1,7 @@
 .sandcastle/logs/
 .sandcastle/worktrees/
 .sandcastle/agent-repo/
+.sandcastle/runs/
 .sandcastle/node_modules/
 .sandcastle/prompt.generated.md
 .sandcastle/prompt.*.generated.md

@@ -83,6 +83,20 @@ export function latestReleaseVersion(lsRemoteOutput: string): string | null {
   return versions.sort(compareVersions).at(-1) ?? null;
 }
 
+/**
+ * What the launcher's own package is on disk right now: the text of its
+ * package.json, or null while it cannot be read. A launcher remembers it when
+ * it loads; a different answer later means another start replaced the install
+ * and this process is the old code over the new files.
+ */
+export function launcherIdentity(packageJsonPath: string = OWN_PACKAGE_JSON): string | null {
+  try {
+    return readFileSync(packageJsonPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
 export function installedHarnessVersion(packageJsonPath: string = OWN_PACKAGE_JSON): string {
   return String(JSON.parse(readFileSync(packageJsonPath, "utf8")).version);
 }

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "runId": "r27",
+  "branch": "backlog/issue-14",
+  "account": "tempo",
+  "tmux": "sandcastle-shop-r27",
+  "pid": 48211,
+  "logs": "/Users/agent/Agents/sandcastle/shop/.sandcastle/logs/runs/r27",
+  "harness": "0.34.0",
+  "harnessUpdatePending": false
+}

@@ -14,8 +14,11 @@ import {
   EGRESS_HOST_TARGET,
   EGRESS_LOG_PATH,
   effectiveAllowlist,
+  egressContainerName,
+  egressNetworkName,
   egressProxyEnv,
   egressTunnelPorts,
+  resolveHostPorts,
   summarizeRefusals,
 } from "./egress.mts";
 import {
@@ -395,4 +398,207 @@ test("tunnels reach 443, and the port of an HTTPS telemetry endpoint", () => {
   assert.deepEqual(egressTunnelPorts("https://otlp.example.com/v1"), [443]);
   assert.deepEqual(egressTunnelPorts("https://otlp.example.com:4318/v1"), [443, 4318]);
   assert.deepEqual(egressTunnelPorts("http://otlp.example.com:4318"), [443]);
+});
+
+test("egress.hostPorts takes the run's ports by name, in a repo that declares perRunDatabase", () => {
+  const base = { project: "p", keychain: { githubToken: "t" }, perRunDatabase: true };
+  const ports = ["$SANDCASTLE_DB_PORT", "$SANDCASTLE_PORT_BASE", "$SANDCASTLE_PORT_BASE+3", 8080];
+  assert.deepEqual(
+    normalizeConfig({ ...base, egress: { hostPorts: ports } }).egress.hostPorts,
+    ports,
+  );
+  for (const bad of [
+    ["$SANDCASTLE_RUN_ID"],
+    ["$HOME"],
+    ["$SANDCASTLE_PORT_BASE+10"],
+    ["$SANDCASTLE_DB_PORT+1"],
+    [`$${"{"}SANDCASTLE_DB_PORT}`],
+    ["$SANDCASTLE_DB_PORT", "$SANDCASTLE_DB_PORT"],
+    ["$SANDCASTLE_PORT_BASE", "$SANDCASTLE_PORT_BASE+0"],
+  ]) {
+    assert.throws(
+      () => normalizeConfig({ ...base, egress: { hostPorts: bad } }),
+      (e: unknown) => e instanceof ConfigError && /egress\.hostPorts/.test((e as Error).message),
+      JSON.stringify(bad),
+    );
+  }
+  // Without perRunDatabase a start without --run-id reserves no ports: the name would stay unresolved.
+  assert.throws(
+    () =>
+      normalizeConfig({
+        project: "p",
+        keychain: { githubToken: "t" },
+        egress: { hostPorts: ["$SANDCASTLE_DB_PORT"] },
+      }),
+    /perRunDatabase/,
+  );
+});
+
+test("resolveHostPorts turns the names into the run's ports", () => {
+  const env = { SANDCASTLE_DB_PORT: "21022", SANDCASTLE_PORT_BASE: "21023" };
+  assert.deepEqual(
+    resolveHostPorts(
+      ["$SANDCASTLE_DB_PORT", 8080, "$SANDCASTLE_PORT_BASE", "$SANDCASTLE_PORT_BASE+3"],
+      env,
+    ),
+    [21022, 8080, 21023, 21026],
+  );
+  assert.deepEqual(resolveHostPorts([54322], {}), [54322]);
+  assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT"], {}), /SANDCASTLE_DB_PORT/);
+  assert.throws(() => resolveHostPorts(["$SANDCASTLE_DB_PORT", 21022], env), /twice/);
+  assert.throws(
+    () => resolveHostPorts(["$SANDCASTLE_DB_PORT"], { SANDCASTLE_DB_PORT: "3128" }),
+    /3128/,
+  );
+});
+
+test("a numbered run's proxy and network carry its id; its refusals go to its own log", () => {
+  const root = mkdtempSync(join(tmpdir(), "egress-run-"));
+  const calls: string[][] = [];
+  let running = false;
+  const answers: Record<string, () => string> = {
+    "network inspect": () => {
+      throw new Error("no such network");
+    },
+    inspect: () => String(running),
+    run: () => {
+      running = true;
+      return "";
+    },
+    logs: () => "egress proxy on :3128",
+  };
+  const docker = (args: string[]): string => {
+    calls.push(args);
+    const answer = answers[`${args[0]} ${args[1]}`] ?? answers[String(args[0])];
+    return answer ? answer() : "";
+  };
+  const runtime = createEgressRuntime({
+    project: "shop",
+    image: "sandcastle:shop",
+    repoRoot: root,
+    allow: ["github.com"],
+    network: egressNetworkName("shop", "r7"),
+    container: egressContainerName("shop", "r7"),
+    logPath: ".sandcastle/logs/runs/r7/egress.log",
+    docker,
+    pause: () => {},
+  });
+  assert.equal(runtime.network, "sandcastle-egress-shop-r7");
+  runtime.ensure();
+  assert.deepEqual(calls[1], ["network", "create", "--internal", "sandcastle-egress-shop-r7"]);
+  const run = calls.find((args) => args[0] === "run") as string[];
+  assert.equal(run[run.indexOf("--name") + 1], "sandcastle-egress-proxy-shop-r7");
+  assert.ok(run.includes(`${join(root, ".sandcastle/logs/runs/r7")}:/egress/logs`));
+  assert.deepEqual(
+    calls.find((args) => args[0] === "network" && args[1] === "connect"),
+    [
+      "network",
+      "connect",
+      "--alias",
+      "egress-proxy",
+      "sandcastle-egress-shop-r7",
+      "sandcastle-egress-proxy-shop-r7",
+    ],
+  );
+  runtime.stop();
+  assert.deepEqual(calls.at(-1), ["rm", "-f", "sandcastle-egress-proxy-shop-r7"]);
+  // The names of run r0 are the ones the harness always used.
+  assert.equal(egressNetworkName("shop"), "sandcastle-egress-shop");
+  assert.equal(egressContainerName("shop"), "sandcastle-egress-proxy-shop");
+});
+
+test("the network and the proxy are labelled as the run's, so a cleanup can tell whose they are", () => {
+  const calls: string[][] = [];
+  const labels = {
+    "sandcastle.project": "shop",
+    "sandcastle.run": "r7",
+    "sandcastle.repo": "/repos/shop",
+  };
+  const runtime = createEgressRuntime({
+    project: "shop",
+    image: "sandcastle:shop",
+    repoRoot: mkdtempSync(join(tmpdir(), "egress-label-")),
+    allow: ["github.com"],
+    network: egressNetworkName("shop", "r7"),
+    container: egressContainerName("shop", "r7"),
+    labels,
+    docker: (args) => {
+      calls.push(args);
+      if (args[0] === "network" && args[1] === "inspect") throw new Error("no such network");
+      if (args[0] === "logs") return "egress proxy on :3128";
+      return "";
+    },
+    pause: () => {},
+  });
+  runtime.ensure();
+  const flags = [
+    "--label",
+    "sandcastle.project=shop",
+    "--label",
+    "sandcastle.run=r7",
+    "--label",
+    "sandcastle.repo=/repos/shop",
+  ];
+  assert.deepEqual(calls[1], [
+    "network",
+    "create",
+    "--internal",
+    ...flags,
+    "sandcastle-egress-shop-r7",
+  ]);
+  const run = calls.find((args) => args[0] === "run") as string[];
+  const at = run.indexOf("--label");
+  assert.deepEqual(run.slice(at, at + flags.length), flags);
+  // Before the image: after it they would be arguments of the proxy.
+  assert.ok(at < run.indexOf("sandcastle:shop"));
+});
+
+test("a numbered run does not start on a network that is not its own", () => {
+  const labels = {
+    "sandcastle.project": "shop",
+    "sandcastle.run": "r1",
+    "sandcastle.repo": "/repos/shop",
+  };
+  const start = (existing: unknown): { calls: string[][]; run: () => void } => {
+    const calls: string[][] = [];
+    const runtime = createEgressRuntime({
+      project: "shop",
+      image: "sandcastle:shop",
+      repoRoot: mkdtempSync(join(tmpdir(), "egress-own-")),
+      allow: [],
+      network: egressNetworkName("shop", "r1"),
+      container: egressContainerName("shop", "r1"),
+      labels,
+      requireLabels: true,
+      docker: (args) => {
+        calls.push(args);
+        if (args[0] === "network" && args[1] === "inspect") return JSON.stringify(existing);
+        if (args[0] === "logs") return "egress proxy on :3128";
+        return "";
+      },
+      pause: () => {},
+    });
+    return { calls, run: () => runtime.ensure() };
+  };
+  // Run r0 of project shop-r1 in another clone made a network of the same name.
+  const foreign = start([
+    {
+      Name: "sandcastle-egress-shop-r1",
+      Labels: { ...labels, "sandcastle.project": "shop-r1", "sandcastle.run": "r0" },
+    },
+  ]);
+  assert.throws(foreign.run, /sandcastle-egress-shop-r1 exists and is not run r1's.*shop-r1/s);
+  // Nothing was created, connected or removed on the way.
+  assert.deepEqual(
+    foreign.calls.map((args) => args.slice(0, 2).join(" ")),
+    ["network inspect"],
+  );
+  // A network made before networks were labelled is nobody's on record.
+  assert.throws(start([{ Name: "sandcastle-egress-shop-r1", Labels: {} }]).run, /is not run r1's/);
+  assert.throws(start("garbage").run, /is not run r1's/);
+  // The run's own network, left from an earlier start of the same run, is used.
+  const own = start([{ Name: "sandcastle-egress-shop-r1", Labels: { ...labels, extra: "x" } }]);
+  own.run();
+  assert.ok(own.calls.some((args) => args[0] === "run"));
+  assert.ok(!own.calls.some((args) => args[0] === "network" && args[1] === "create"));
 });

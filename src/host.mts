@@ -9,11 +9,13 @@ import {
   readFileSync,
   readSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { processAlive, processStartedAt, sameProcessAlive } from "./update-lock.mts";
 
 // Helpers for the host-side steps of `start`, `stop` and the loop end:
 // building the sandbox image, running the hostPreStart and hostPostStop
@@ -438,74 +440,115 @@ export function hostCommandEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
  * Claim of the one hostPostStop run a loop gets. Two parties can reach the
  * end of a loop at the same time: the supervisor (its own end, or the signal
  * `stop` sends) and the `stop` command after it killed the session. The
- * first to create the file runs the commands; the file holds `running <pid>`
- * while they run and `done` after. Whoever finds it running waits for it, so
+ * first to create the file runs the commands; the file holds `running <pid>
+ * <start time of that process>` while they run, then `done`, or `failed` when a command did not succeed
+ * (the stack may still be up: a cleanup runs the commands again, the other
+ * party of the same loop end does not). Whoever finds it running waits for it, so
  * neither `stop` nor the next `start` returns while a cleanup is still taking
  * the stack down. `start` and the supervisor forget a finished claim.
  */
-export const HOST_POST_STOP_CLAIM_PATH = ".sandcastle/logs/host-post-stop.claim";
+export const HOST_POST_STOP_CLAIM_FILE = "host-post-stop.claim";
+/**
+ * The claim of run r0. A numbered run has its own in its run directory
+ * (run-dir.mts) and passes its path; that directory is removed after the run,
+ * and a claim never brings it back: with the directory gone nobody gets the
+ * claim and nothing is marked.
+ */
+export const HOST_POST_STOP_CLAIM_PATH = `.sandcastle/logs/${HOST_POST_STOP_CLAIM_FILE}`;
 
-export function resetHostPostStopClaim(repoRoot: string = process.cwd()): void {
-  rmSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), { force: true });
+export function resetHostPostStopClaim(
+  repoRoot: string = process.cwd(),
+  claimPath: string = HOST_POST_STOP_CLAIM_PATH,
+): void {
+  rmSync(join(repoRoot, claimPath), { force: true });
 }
 
 /** True for the first caller since the claim was reset; it then owns the run. */
-export function claimHostPostStop(repoRoot: string = process.cwd()): boolean {
-  const file = join(repoRoot, HOST_POST_STOP_CLAIM_PATH);
-  mkdirSync(dirname(file), { recursive: true });
+export function claimHostPostStop(
+  repoRoot: string = process.cwd(),
+  claimPath: string = HOST_POST_STOP_CLAIM_PATH,
+): boolean {
+  const file = join(repoRoot, claimPath);
+  // The logs directory of r0 may not exist before the first loop; a numbered
+  // run's directory exists from its start until it is removed.
+  if (claimPath === HOST_POST_STOP_CLAIM_PATH) mkdirSync(dirname(file), { recursive: true });
   try {
     // O_EXCL: the create and the check are one step, so two parties cannot both win.
     const fd = openSync(file, "wx");
     try {
-      writeFileSync(fd, `running ${process.pid}\n`);
+      // With the start time: after a reboot the pid alone may be another process.
+      const started = processStartedAt(process.pid);
+      writeFileSync(fd, `running ${process.pid}${started ? ` ${started}` : ""}\n`);
     } finally {
       closeSync(fd);
     }
     return true;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || code === "ENOENT") return false;
     throw e;
   }
 }
 
-function markHostPostStopDone(repoRoot: string): void {
-  writeFileSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), "done\n");
-}
-
-/**
- * Where the claim stands: `none` (no claim), `done`, `running` (its owner is
- * alive) or `abandoned` (its owner died before it finished, or the claim was
- * caught between its create and its write).
- */
-export type HostPostStopState = "none" | "running" | "done" | "abandoned";
-
-function processAlive(pid: number): boolean {
+function markHostPostStopEnd(repoRoot: string, claimPath: string, ok: boolean): void {
   try {
-    process.kill(pid, 0);
-    return true;
+    writeFileSync(join(repoRoot, claimPath), ok ? "done\n" : "failed\n");
   } catch (e) {
-    // EPERM: the process exists, it is just not ours to signal.
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    // The run's directory was removed meanwhile: there is nothing to mark.
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
 }
 
-export function hostPostStopState(repoRoot: string = process.cwd()): HostPostStopState {
+/**
+ * Where the claim stands: `none` (no claim), `done`, `failed` (the commands
+ * ran and one did not succeed), `running` (its owner is alive) or `abandoned`
+ * (its owner died before it finished, or the claim was caught between its
+ * create and its write).
+ */
+export type HostPostStopState = "none" | "running" | "done" | "failed" | "abandoned";
+
+/**
+ * How long a claim without a start time (written by a harness before the
+ * start time was recorded) is believed on its live pid alone. Past it the
+ * pid is taken for another process's: no hostPostStop runs that long.
+ */
+const CLAIM_WITHOUT_START_MAX_AGE_MS = 60 * 60 * 1000;
+
+export function hostPostStopState(
+  repoRoot: string = process.cwd(),
+  claimPath: string = HOST_POST_STOP_CLAIM_PATH,
+  probe: { alive?: (pid: number) => boolean; startedAt?: (pid: number) => string | undefined } = {},
+): HostPostStopState {
+  const file = join(repoRoot, claimPath);
   let content: string;
+  let writtenAt: number;
   try {
-    content = readFileSync(join(repoRoot, HOST_POST_STOP_CLAIM_PATH), "utf8").trim();
+    content = readFileSync(file, "utf8").trim();
+    writtenAt = statSync(file).mtimeMs;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return "none";
     throw e;
   }
   if (content === "done") return "done";
-  const pid = Number(/^running (\d+)$/.exec(content)?.[1]);
+  if (content === "failed") return "failed";
   // An empty file is a claim between its create and its write: running.
   if (content === "") return "running";
-  return pid > 0 && processAlive(pid) ? "running" : "abandoned";
+  const owner = /^running (\d+)(?: (.+))?$/.exec(content);
+  const pid = Number(owner?.[1]);
+  if (!(pid > 0)) return "abandoned";
+  const started = owner?.[2];
+  if (!sameProcessAlive({ pid, started }, probe.alive ?? processAlive, probe.startedAt))
+    return "abandoned";
+  // No start time on record: the pid decides, for a while.
+  if (started === undefined && Date.now() - writtenAt > CLAIM_WITHOUT_START_MAX_AGE_MS)
+    return "abandoned";
+  return "running";
 }
 
 export interface WaitForHostPostStopOptions {
   repoRoot?: string;
+  /** The run's claim, relative to repoRoot; default run r0's. */
+  claimPath?: string;
   timeoutMs: number;
   pollMs?: number;
 }
@@ -513,14 +556,15 @@ export interface WaitForHostPostStopOptions {
 /** Waits while a hostPostStop run is under way; returns the state it ended in. */
 export async function waitForHostPostStop({
   repoRoot = process.cwd(),
+  claimPath = HOST_POST_STOP_CLAIM_PATH,
   timeoutMs,
   pollMs = 500,
 }: WaitForHostPostStopOptions): Promise<HostPostStopState> {
   const deadline = Date.now() + timeoutMs;
-  let state = hostPostStopState(repoRoot);
+  let state = hostPostStopState(repoRoot, claimPath);
   while (state === "running" && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, pollMs));
-    state = hostPostStopState(repoRoot);
+    state = hostPostStopState(repoRoot, claimPath);
   }
   return state;
 }
@@ -532,16 +576,103 @@ export function hostPostStopBudgetMs(commandCount: number, timeoutSeconds: numbe
 
 export interface HostPostStopOptions extends HostCommandOptions {
   repoRoot?: string;
+  /** The run's claim, relative to repoRoot; default run r0's. */
+  claimPath?: string;
   /** Gets the failure message; the loop's result does not depend on it. */
   notify?: (event: "host-post-stop-failed", message: string) => Promise<void>;
   /** How often a caller that finds the run under way checks whether it ended. */
   pollMs?: number;
+  /**
+   * Run the commands again when the loop's own run of them failed. A cleanup
+   * sets it: the stack is still up. The parties of one loop end do not, or
+   * `stop` would repeat what the supervisor just tried.
+   */
+  retryFailed?: boolean;
 }
 
 export interface HostPostStopResult {
   /** False when there was nothing to run or another party ran it (this caller waited for it). */
   ran: boolean;
   failure: string | null;
+}
+
+interface ClaimWait {
+  log: (line: string) => void;
+  notify: HostPostStopOptions["notify"];
+  pollMs: number | undefined;
+  retryFailed: boolean;
+  timeoutSeconds: number;
+}
+
+/**
+ * Gets the claim for this caller, or waits for the caller that has it.
+ * Undefined: the claim is this caller's and the commands are its to run.
+ * Otherwise what the caller reports without having run them.
+ */
+async function claimOrWait(
+  commandCount: number,
+  root: string,
+  claim: string,
+  wait: ClaimWait,
+): Promise<HostPostStopResult | undefined> {
+  // Set once this caller meant to run the commands itself and another got the claim first.
+  let lost = false;
+  for (let tries = 0; !claimHostPostStop(root, claim); tries++) {
+    if (tries === 0)
+      wait.log("hostPostStop: already started for this loop, waiting for it to finish.");
+    const state = await waitForHostPostStop({
+      repoRoot: root,
+      claimPath: claim,
+      timeoutMs: hostPostStopBudgetMs(commandCount, wait.timeoutSeconds),
+      pollMs: wait.pollMs,
+    });
+    // Its owner died mid-cleanup, or its commands failed and this caller runs them again.
+    const takeOver = state === "abandoned" || (state === "failed" && wait.retryFailed);
+    if (!takeOver || tries >= 3) return endedWithoutClaim(state, lost, wait);
+    lost = true;
+    takeOverClaim(root, claim, state, wait.log);
+  }
+  return undefined;
+}
+
+/** What a caller reports that waited for the claim's owner and did not run the commands itself. */
+async function endedWithoutClaim(
+  state: HostPostStopState,
+  lost: boolean,
+  wait: ClaimWait,
+): Promise<HostPostStopResult> {
+  if (state === "running") {
+    const failure =
+      "hostPostStop of this loop is still running after its time limit; not waiting longer.";
+    wait.log(failure);
+    await wait.notify?.("host-post-stop-failed", failure);
+    return { ran: false, failure };
+  }
+  // The caller that got the claim ahead of this one ran the commands and
+  // they failed: that is not a finished cleanup.
+  if (state === "failed" && lost) {
+    const failure =
+      "hostPostStop was run by another caller meanwhile and failed; the stack may still be up.";
+    wait.log(failure);
+    return { ran: false, failure };
+  }
+  return { ran: false, failure: null };
+}
+
+/** Frees a claim found in `state` for the next try, unless another caller took it over since. */
+function takeOverClaim(
+  root: string,
+  claim: string,
+  state: HostPostStopState,
+  log: (line: string) => void,
+): void {
+  if (hostPostStopState(root, claim) !== state) return;
+  log(
+    state === "failed"
+      ? "hostPostStop: the previous run failed, running it again."
+      : "hostPostStop: the previous run was cut off, running it again.",
+  );
+  resetHostPostStopClaim(root, claim);
 }
 
 /**
@@ -551,36 +682,26 @@ export interface HostPostStopResult {
  */
 export async function runHostPostStop(
   commands: string[],
-  { repoRoot, notify, pollMs, ...options }: HostPostStopOptions,
+  { repoRoot, claimPath, notify, pollMs, retryFailed, ...options }: HostPostStopOptions,
 ): Promise<HostPostStopResult> {
   const log = options.log ?? console.log;
   if (commands.length === 0) return { ran: false, failure: null };
   const root = repoRoot ?? process.cwd();
-  if (!claimHostPostStop(root)) {
-    log("hostPostStop: already started for this loop, waiting for it to finish.");
-    const state = await waitForHostPostStop({
-      repoRoot: root,
-      timeoutMs: hostPostStopBudgetMs(commands.length, options.timeoutSeconds),
-      pollMs: pollMs,
-    });
-    if (state === "running") {
-      const failure =
-        "hostPostStop of this loop is still running after its time limit; not waiting longer.";
-      log(failure);
-      await notify?.("host-post-stop-failed", failure);
-      return { ran: false, failure };
-    }
-    if (state !== "abandoned") return { ran: false, failure: null };
-    // Its owner died mid-cleanup: finish the job in its place.
-    log("hostPostStop: the previous run was cut off, running it again.");
-    resetHostPostStopClaim(root);
-    if (!claimHostPostStop(root)) return { ran: false, failure: null };
-  }
-  let failure: string | null;
+  const claim = claimPath ?? HOST_POST_STOP_CLAIM_PATH;
+  const taken = await claimOrWait(commands.length, root, claim, {
+    log,
+    notify,
+    pollMs,
+    retryFailed: retryFailed === true,
+    timeoutSeconds: options.timeoutSeconds,
+  });
+  if (taken) return taken;
+  // Anything but a clean end leaves the claim failed, a thrown error included.
+  let failure: string | null = "hostPostStop did not finish";
   try {
     failure = await runHostCommands("hostPostStop", commands, { ...options, log });
   } finally {
-    markHostPostStopDone(root);
+    markHostPostStopEnd(root, claim, failure === null);
   }
   if (failure) {
     log(failure);

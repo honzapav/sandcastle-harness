@@ -15,6 +15,7 @@ import { join, resolve } from "node:path";
 // inherited by sandcastle's own git calls through process.env), and the
 // clone's config, hooks and attributes are rewritten before every run.
 
+/** The clone of run r0; a numbered run has its own under its directory (run-dir.mts) and passes its path. */
 export const AGENT_REPO_PATH = ".sandcastle/agent-repo";
 
 /** Config every host git call of the harness runs with; later entries win over the repo's. */
@@ -166,8 +167,12 @@ const WORKTREES_PATH = ".sandcastle/worktrees";
  * The clone never checks out files in its own working tree; sandcastle
  * checks the batch branch out in a worktree of the clone. Returns its path.
  */
-export function prepareAgentRepo(repoRoot: string, mainBranch: string): string {
-  const dir = resolve(repoRoot, AGENT_REPO_PATH);
+export function prepareAgentRepo(
+  repoRoot: string,
+  mainBranch: string,
+  agentRepoPath: string = AGENT_REPO_PATH,
+): string {
+  const dir = resolve(repoRoot, agentRepoPath);
   const originUrl = hostGit(["remote", "get-url", "origin"], repoRoot);
   const objectFormat = hostGit(["rev-parse", "--show-object-format"], repoRoot);
   const gitDir = join(dir, ".git");
@@ -196,8 +201,8 @@ export function prepareAgentRepo(repoRoot: string, mainBranch: string): string {
  * own git calls in the clone once a container has had it. No clone: nothing.
  * Throws when the clone's `.git` is no longer a git dir of its own, or holds a link.
  */
-export function scrubAgentRepo(repoRoot: string): void {
-  const dir = resolve(repoRoot, AGENT_REPO_PATH);
+export function scrubAgentRepo(repoRoot: string, agentRepoPath: string = AGENT_REPO_PATH): void {
+  const dir = resolve(repoRoot, agentRepoPath);
   const gitDir = join(dir, ".git");
   if (!existsSync(dir)) return;
   // A git dir that is a link or a file names another git dir, one without

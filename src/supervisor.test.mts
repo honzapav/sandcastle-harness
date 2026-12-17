@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -28,6 +28,7 @@ import {
   type SupervisorDeps,
   surviveClosedOutput,
 } from "./supervisor.mts";
+import { acquireDirLock } from "./update-lock.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
@@ -124,6 +125,8 @@ const baseDeps = {
     mark: () => 0,
     refusalsSince: () => undefined,
   },
+  // Never the real docker: a numbered run asks which containers are its own.
+  runContainers: async () => [] as string[],
 };
 
 process.env.CLAUDE_CODE_OAUTH_TOKEN ??= "test-claude-token";
@@ -133,6 +136,14 @@ process.env.GH_TOKEN ??= "test-gh-token";
 // its own loop, that branch is today's batch branch and every test here would
 // fail on it, so pin a branch no worktree holds.
 process.env.SANDCASTLE_BRANCH = "test/supervisor-batch";
+// The tests are run r0 unless one says otherwise (asRun), wherever they run.
+for (const name of [
+  "SANDCASTLE_RUN_ID",
+  "SANDCASTLE_DB_NAME",
+  "SANDCASTLE_DB_PORT",
+  "SANDCASTLE_PORT_BASE",
+])
+  delete process.env[name];
 
 test("notifies run-started, run-finished and complete before exiting 0", async () => {
   const root = makeRepoRoot();
@@ -3793,6 +3804,52 @@ test("the start prunes the logs of earlier runs and names its own run as running
   ]);
 });
 
+test("a numbered run's start prunes the shared logs directory, the other runs' logs included", async () => {
+  const root = makeRepoRoot();
+  const seen: string[] = [];
+  process.env.SANDCASTLE_RUN_ID = "r7";
+  try {
+    await assert.rejects(
+      runSupervisor(makeConfig(root, 1).config, root, {
+        ...baseDeps,
+        pruneLogs: async (dir) => {
+          seen.push(dir);
+          return { compressed: [], removed: [], failed: [], unfinished: false };
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    delete process.env.SANDCASTLE_RUN_ID;
+  }
+  assert.deepEqual(seen, [join(root, ".sandcastle/logs")]);
+});
+
+test("a start leaves the log pruning to a run that is at it already", async () => {
+  const root = makeRepoRoot();
+  let calls = 0;
+  const logs = join(root, ".sandcastle/logs");
+  // Held by a live process (this one), as another run's pass would hold it.
+  const release = acquireDirLock(join(logs, "prune-lock"));
+  try {
+    await assert.rejects(
+      runSupervisor(makeConfig(root, 1).config, root, {
+        ...baseDeps,
+        pruneLogs: async () => {
+          calls++;
+          return { compressed: [], removed: [], failed: [], unfinished: false };
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  } finally {
+    release();
+  }
+  assert.equal(calls, 0);
+});
+
 test("a log pruning that throws does not stop the loop", async () => {
   const root = makeRepoRoot();
   let ran = 0;
@@ -5730,3 +5787,806 @@ for (const row of [
     assert.doesNotMatch(text, /backlog empty/);
   });
 }
+
+// Run isolation (run-dir.mts, ADR-0003): the launcher passes the run's id and
+// variables through the environment of the tmux session.
+const RUN_VARS = {
+  SANDCASTLE_RUN_ID: "r7",
+  SANDCASTLE_DB_NAME: "testproj-r7",
+  SANDCASTLE_DB_PORT: "21022",
+  SANDCASTLE_PORT_BASE: "21023",
+};
+
+async function asRun<T>(vars: Record<string, string>, body: () => Promise<T>): Promise<T> {
+  Object.assign(process.env, vars);
+  try {
+    return await body();
+  } finally {
+    for (const name of Object.keys(RUN_VARS)) delete process.env[name];
+  }
+}
+
+const runConfig = (root: string, extra: Record<string, unknown> = {}) =>
+  normalizeConfig({
+    review: false,
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 1,
+    sandboxEnv: {
+      DATABASE_URL: `postgres://app@egress-proxy:$SANDCASTLE_DB_PORT/$${"{"}SANDCASTLE_DB_NAME}`,
+    },
+    hostPostStop: [
+      `echo "$SANDCASTLE_RUN_ID $SANDCASTLE_DB_NAME $SANDCASTLE_DB_PORT $SANDCASTLE_PORT_BASE" >> ${join(root, "post-stop.txt")}`,
+    ],
+    ...extra,
+  });
+
+/** What a fake was called with; the test has asserted the call by then. */
+const must = <T,>(value: T | undefined): T => value as T;
+
+type EgressOptionsSeen = Parameters<NonNullable<SupervisorDeps["createEgress"]>>[0];
+
+test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to itself", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, {
+    perRunDatabase: true,
+    egress: { hostPorts: ["$SANDCASTLE_DB_PORT", "$SANDCASTLE_PORT_BASE+1"] },
+  });
+  const prepared: string[] = [];
+  let egressOptions: EgressOptionsSeen | undefined;
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...deps,
+        prepareAgentRepo: (repoRoot, mainBranch, agentRepoPath) => {
+          prepared.push(`${mainBranch} ${agentRepoPath}`);
+          return join(repoRoot, agentRepoPath);
+        },
+        createEgress: (options) => {
+          egressOptions = options;
+          return { ...fakeEgress, network: options.network as string };
+        },
+        runAgent: async (options) => {
+          seen = options;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  const run = join(root, ".sandcastle", "runs", "r7");
+  assert.deepEqual(prepared, ["main .sandcastle/runs/r7/agent-repo"]);
+  assert.equal(must(seen).cwd, join(run, "agent-repo"));
+  assert.equal(must(seen).promptFile, join(run, "prompts", "prompt.generated.md"));
+  // The logs are outside the run's directory: they stay when it is removed.
+  const logs = join(root, ".sandcastle", "logs", "runs", "r7");
+  const logging = must(seen).logging as { path: string };
+  assert.ok(logging.path.startsWith(logs + sep), logging.path);
+  assert.equal(existsSync(join(logs, "runs.jsonl")), true);
+  assert.equal(readFileSync(join(run, "host-post-stop.claim"), "utf8"), "done\n");
+  // Nothing of the run lands where run r0 keeps its own.
+  assert.equal(existsSync(join(root, ".sandcastle", "logs", "runs.jsonl")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "logs", "host-post-stop.claim")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "prompt.generated.md")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "agent-repo")), false);
+
+  assert.equal(must(egressOptions).network, "sandcastle-egress-testproj-r7");
+  assert.equal(must(egressOptions).container, "sandcastle-egress-proxy-testproj-r7");
+  assert.equal(must(egressOptions).logPath, ".sandcastle/logs/runs/r7/egress.log");
+  assert.deepEqual(must(egressOptions).hostPorts, [21022, 21024]);
+
+  const sandbox = must(seen).sandbox as unknown as { env: Record<string, string> };
+  for (const [name, value] of Object.entries(RUN_VARS))
+    assert.equal(sandbox.env[name], value, name);
+  assert.equal(sandbox.env.DATABASE_URL, "postgres://app@egress-proxy:21022/testproj-r7");
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "r7 testproj-r7 21022 21023\n");
+});
+
+test("two runs of one repo at once write to different places", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root);
+  const cwds: string[] = [];
+  const prompts: string[] = [];
+  for (const id of ["r7", "r8"]) {
+    await asRun({ ...RUN_VARS, SANDCASTLE_RUN_ID: id, SANDCASTLE_DB_NAME: `testproj-${id}` }, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          prepareAgentRepo: (repoRoot, _main, agentRepoPath) => join(repoRoot, agentRepoPath),
+          runAgent: async (options) => {
+            cwds.push(options.cwd as string);
+            prompts.push(options.promptFile as string);
+            return okResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    );
+  }
+  assert.notEqual(cwds[0], cwds[1]);
+  assert.notEqual(prompts[0], prompts[1]);
+  for (const id of ["r7", "r8"])
+    assert.equal(existsSync(join(root, ".sandcastle", "logs", "runs", id, "runs.jsonl")), true);
+});
+
+test("a start without a run id is run r0: today's paths and names, no run variables", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root);
+  const prepared: string[] = [];
+  let egressOptions: EgressOptionsSeen | undefined;
+  let seen: Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0] | undefined;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...deps,
+      prepareAgentRepo: (repoRoot, _main, agentRepoPath) => {
+        prepared.push(agentRepoPath);
+        return repoRoot;
+      },
+      createEgress: (options) => {
+        egressOptions = options;
+        return { ...fakeEgress, network: options.network as string };
+      },
+      runAgent: async (options) => {
+        seen = options;
+        return okResult();
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(prepared, [".sandcastle/agent-repo"]);
+  assert.equal(must(seen).promptFile, join(root, ".sandcastle", "prompt.generated.md"));
+  assert.equal(existsSync(join(root, RUNS_LOG_PATH)), true);
+  assert.equal(
+    readFileSync(join(root, ".sandcastle", "logs", "host-post-stop.claim"), "utf8"),
+    "done\n",
+  );
+  assert.equal(existsSync(join(root, ".sandcastle", "runs")), false);
+  assert.equal(must(egressOptions).network, "sandcastle-egress-testproj");
+  assert.equal(must(egressOptions).container, "sandcastle-egress-proxy-testproj");
+  assert.equal(must(egressOptions).logPath, ".sandcastle/logs/egress.log");
+  const sandbox = must(seen).sandbox as unknown as { env: Record<string, string> };
+  for (const name of Object.keys(RUN_VARS)) assert.equal(name in sandbox.env, false, name);
+  // sandboxEnv goes in as written.
+  assert.equal(
+    sandbox.env.DATABASE_URL,
+    `postgres://app@egress-proxy:$SANDCASTLE_DB_PORT/$${"{"}SANDCASTLE_DB_NAME}`,
+  );
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8"), "   \n");
+});
+
+test("a numbered run puts itself on record: resources.json with its pid, database and containers, labels on its network", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true });
+  let egressOptions: EgressOptionsSeen | undefined;
+  const proxy = "1".repeat(64);
+  const agent = "2".repeat(64);
+  let agentUp = false;
+  let askedNetwork: string | undefined;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...deps,
+        createEgress: (options) => {
+          egressOptions = options;
+          return { ...fakeEgress, network: options.network as string };
+        },
+        runContainers: async (where) => {
+          askedNetwork = where.network;
+          return agentUp ? [proxy, agent] : [proxy];
+        },
+        runAgent: async () => {
+          agentUp = true;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.deepEqual(egressOptions?.labels, {
+    "sandcastle.project": "testproj",
+    "sandcastle.run": "r7",
+    "sandcastle.repo": root,
+  });
+  const resources = JSON.parse(
+    readFileSync(join(root, ".sandcastle", "runs", "r7", "resources.json"), "utf8"),
+  );
+  assert.equal(resources.runId, "r7");
+  assert.equal(resources.pid, process.pid);
+  assert.equal(typeof resources.pidStartedAt, "string");
+  assert.ok(!Number.isNaN(Date.parse(resources.startedAt)));
+  assert.equal(resources.network, "sandcastle-egress-testproj-r7");
+  assert.equal(resources.proxy, "sandcastle-egress-proxy-testproj-r7");
+  assert.deepEqual(resources.db, {
+    name: RUN_VARS.SANDCASTLE_DB_NAME,
+    port: Number(RUN_VARS.SANDCASTLE_DB_PORT),
+  });
+  assert.deepEqual(resources.containers, [proxy, agent]);
+  assert.equal(askedNetwork, "sandcastle-egress-testproj-r7");
+  // A numbered run refuses a network that is not its own (egress.mts).
+  assert.equal(egressOptions?.requireLabels, true);
+});
+
+test("run r0 writes no resources.json, and its network is labelled as r0's", async () => {
+  const root = makeRepoRoot();
+  let egressOptions: EgressOptionsSeen | undefined;
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  await assert.rejects(
+    runSupervisor(runConfig(root), root, {
+      ...deps,
+      createEgress: (options) => {
+        egressOptions = options;
+        return { ...fakeEgress, network: options.network as string };
+      },
+      runContainers: async () => ["1".repeat(64)],
+      runAgent: async () => okResult(),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.equal(egressOptions?.labels?.["sandcastle.run"], "r0");
+  // Run r0 goes on using the network its project always had, labelled or not.
+  assert.equal(egressOptions?.requireLabels, false);
+  assert.equal(existsSync(join(root, ".sandcastle", "resources.json")), false);
+  assert.equal(existsSync(join(root, ".sandcastle", "runs")), false);
+});
+
+test("a numbered run with egress off records the containers that mount its clone", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true, egress: { enabled: false } });
+  const agent = "2".repeat(64);
+  let askedFor: string[] = [];
+  let agentUp = false;
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        prepareAgentRepo: (repoRoot, _main, agentRepoPath) => join(repoRoot, agentRepoPath),
+        runContainers: async (where) => {
+          assert.equal(where.network, undefined);
+          askedFor = where.dirs;
+          return agentUp ? [agent] : [];
+        },
+        runAgent: async () => {
+          agentUp = true;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  assert.ok(
+    askedFor.includes(join(root, ".sandcastle", "runs", "r7", "agent-repo")),
+    String(askedFor),
+  );
+  const resources = JSON.parse(
+    readFileSync(join(root, ".sandcastle", "runs", "r7", "resources.json"), "utf8"),
+  );
+  assert.deepEqual(resources.containers, [agent]);
+});
+
+test("a numbered run whose network is another run's ends before any agent run, and takes its stack down", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true });
+  const { egress: fakeEgress, ...deps } = baseDeps;
+  const logged: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: unknown) => void logged.push(String(line));
+  try {
+    await asRun(RUN_VARS, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...deps,
+          createEgress: (options) => ({
+            ...fakeEgress,
+            network: options.network as string,
+            ensure: () => {
+              throw new Error(
+                "Docker network sandcastle-egress-testproj-r7 exists and is not run r7's",
+              );
+            },
+          }),
+          runAgent: async () => assert.fail("no agent run on a network that is not the run's"),
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 1,
+      ),
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  assert.match(logged.join("\n"), /exists and is not run r7's/);
+  assert.equal(readFileSync(join(root, "post-stop.txt"), "utf8").trim().split(" ")[0], "r7");
+});
+
+test("a docker that does not answer does not hold the loop: recording the run's containers is given up on", async () => {
+  const root = makeRepoRoot();
+  const config = runConfig(root, { perRunDatabase: true });
+  let asked = 0;
+  const began = Date.now();
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        runContainers: () => {
+          asked += 1;
+          return new Promise<string[]>(() => {});
+        },
+        runContainersWaitMs: 20,
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  // Asked, never answered: nothing is on record and the run went on.
+  assert.equal(asked, 1);
+  assert.ok(Date.now() - began < 4_000);
+  const resources = JSON.parse(
+    readFileSync(join(root, ".sandcastle", "runs", "r7", "resources.json"), "utf8"),
+  );
+  assert.deepEqual(resources.containers, []);
+});
+
+test("a docker that fails does not end the run", async () => {
+  const root = makeRepoRoot();
+  await asRun(RUN_VARS, () =>
+    assert.rejects(
+      runSupervisor(runConfig(root, { perRunDatabase: true }), root, {
+        ...baseDeps,
+        runContainers: async () => {
+          throw new Error("Cannot connect to the Docker daemon");
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+});
+
+/** Runs a loop with an App under a throwaway home; returns the gh config directory the loop was given. */
+async function appRunGhDir(home: string, root: string, numbered: boolean): Promise<string> {
+  let dir = join(home, "gh-r0");
+  const body = () =>
+    assert.rejects(
+      runSupervisor(normalizeConfig(APP_CONFIG), root, {
+        ...baseDeps,
+        startGithubAuth: async (_config, options) => {
+          dir = options.dir ?? dir;
+          mkdirSync(dir, { recursive: true });
+          return { agentEnv: {}, mounts: [], stop: () => {} };
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  const realHome = process.env.HOME as string;
+  process.env.HOME = home;
+  try {
+    await (numbered ? asRun(RUN_VARS, body) : body());
+  } finally {
+    process.env.HOME = realHome;
+  }
+  return dir;
+}
+
+test("a numbered run with an App marks its gh config directory as its own", async () => {
+  const home = mkdtempSync(join(tmpdir(), "supervisor-home-"));
+  const root = makeRepoRoot();
+  const dir = await appRunGhDir(home, root, true);
+  assert.equal(dir, join(home, ".cache", "sandcastle", "github-app", "appproj-r7"));
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "sandcastle-run.json"), "utf8")), {
+    project: "appproj",
+    runId: "r7",
+    repoRoot: root,
+  });
+});
+
+test("run r0 with an App leaves its gh config directory unmarked", async () => {
+  const home = mkdtempSync(join(tmpdir(), "supervisor-home-"));
+  const dir = await appRunGhDir(home, makeRepoRoot(), false);
+  assert.equal(existsSync(join(dir, "sandcastle-run.json")), false);
+});
+
+// The Dispatcher's runs (src/commands/, ADR-0004): a numbered run reports to
+// nobody but its own state.json and result.json, which `status` reads.
+async function withEnv<T>(
+  vars: Record<string, string | undefined>,
+  body: () => Promise<T>,
+): Promise<T> {
+  const before = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+  const set = (values: Record<string, string | undefined>): void => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  set(vars);
+  try {
+    return await body();
+  } finally {
+    set(before);
+  }
+}
+
+const dispatchConfig = (root: string, extra: Record<string, unknown> = {}) =>
+  normalizeConfig({
+    review: false,
+    plan: { model: "claude-sonnet-4-5" },
+    project: "testproj",
+    keychain: { githubToken: "test.github" },
+    maxRuns: 3,
+    webhook: { url: HOOK_URL, secretKeychainService: "test.hook" },
+    notify: `printf '%s\\n' "$SANDCASTLE_EVENT" >> ${join(root, "events.txt")}`,
+    notifyEvents: EVERY_LOOP_EVENT,
+    ...extra,
+  });
+
+const runRecord = (root: string, runId: string, file: string): Record<string, unknown> =>
+  JSON.parse(readFileSync(join(root, ".sandcastle", "logs", "runs", runId, file), "utf8"));
+const hasRunRecord = (root: string, runId: string, file: string): boolean =>
+  existsSync(join(root, ".sandcastle", "logs", "runs", runId, file));
+
+const THEME_3_PIN = { SANDCASTLE_RUN_ID: "r7", SANDCASTLE_BRANCH: THEME_3 };
+const COMPARE_FILES_3 = `${COMPARE_ISSUE_3} --jq [.files[].filename]`;
+
+for (const row of [
+  { name: "a start without a run id", env: {}, planned: true },
+  { name: "a numbered run", env: { SANDCASTLE_RUN_ID: "r7" }, planned: false },
+]) {
+  test(`the plan phase and the webhook report: ${row.name} ${row.planned ? "has both" : "has neither"}`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root);
+    const open = new Set([3, 4]);
+    const branches: string[] = [];
+    const posted: Posted[] = [];
+    await withHookSecret(() =>
+      withEnv({ SANDCASTLE_BRANCH: undefined, SANDCASTLE_RUN_ID: undefined, ...row.env }, () =>
+        assert.rejects(
+          runSupervisor(config, root, {
+            ...baseDeps,
+            ...hookDeps,
+            fetch: captureFetch(posted),
+            ghOutput: ghWithPrs([]),
+            backlog: () => ({ ready: [...open].map((number) => ({ number })), tracking: [] }),
+            runAgent: async (options) => {
+              const branch = (options.branchStrategy as { branch: string }).branch;
+              branches.push(branch);
+              if (branch === PLAN_BRANCH) return planResult("4 3");
+              open.delete(issueOf(branch));
+              return issueDoneResult();
+            },
+          }),
+          (e: unknown) => e instanceof ExitError && e.code === 0,
+        ),
+      ),
+    );
+    assert.equal(branches.includes(PLAN_BRANCH), row.planned, branches.join(" "));
+    assert.equal(posted.length > 0, row.planned, `${posted.length} webhook posts`);
+    // The notify command is the repo's own and hears of both.
+    assert.ok(eventLines(join(root, "events.txt")).includes("batch-summary"));
+    assert.deepEqual([...branches].filter((b) => b !== PLAN_BRANCH).sort(), [THEME_3, THEME_4]);
+    // Run r0 keeps no record of itself.
+    assert.equal(hasRunRecord(root, "r7", "result.json"), !row.planned);
+    assert.ok(!existsSync(join(root, ".sandcastle", "logs", "state.json")));
+    assert.ok(!existsSync(join(root, ".sandcastle", "logs", "result.json")));
+  });
+}
+
+test("a run on one theme writes where it stands while it works and its result at the end: a PR", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  let clock = Date.parse("2026-12-16T10:00:20Z");
+  const reset = clock / 1000 + 3600;
+  const seen: Record<string, unknown>[] = [];
+  const branches: string[] = [];
+  const restore = withAccounts({ tempo: "tok-tempo" });
+  try {
+    await withEnv(THEME_3_PIN, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          now: () => clock,
+          ghOutput: batchGhWith(
+            [],
+            [
+              ["pr list --state open", "[]"],
+              [COMPARE_FILES_3, '["src/a.ts","src/a.test.ts"]'],
+              [COMPARE_ISSUE_3, "2"],
+            ],
+          ),
+          backlog: () => ({ ready: [{ number: 3 }, { number: 4 }], tracking: [] }),
+          commitMessage: () => "RALPH: x\n\nCloses #3",
+          runAgent: async (options) => {
+            branches.push((options.branchStrategy as { branch: string }).branch);
+            if (branches.length > 1) return okResult();
+            seen.push(runRecord(root, "r7", "state.json"));
+            // A minute into the call the stream says how full the account is.
+            clock += 61_000;
+            rateLimit(options, {
+              status: "allowed",
+              resetsAt: reset,
+              rateLimitType: "five_hour",
+              unifiedWindows: {
+                five_hour: { utilization: 0.4212, resetsAt: reset },
+                seven_day: { utilization: 0.61, resetsAt: reset + 86_400 },
+              },
+            });
+            seen.push(runRecord(root, "r7", "state.json"));
+            return { ...issueDoneResult(), commits: [{ sha: "a1" }] };
+          },
+        }),
+        (e: unknown) => e instanceof ExitError && e.code === 0,
+      ),
+    );
+  } finally {
+    restore();
+  }
+  // One theme, then the end: the other ready issue is another run's.
+  assert.deepEqual([...new Set(branches)], [THEME_3]);
+  const pr = { number: 9, url: "https://github.com/honzapav/portuni/pull/9" };
+  assert.equal(seen[0].phase, "implement");
+  assert.equal(seen[0].branch, THEME_3);
+  assert.deepEqual(seen[0].pr, pr);
+  assert.equal(seen[0].pid, process.pid);
+  // The account is known, how full it is only once the stream has said.
+  assert.deepEqual(seen[0].account, { name: "tempo", fiveHour: null, sevenDay: null, at: null });
+  assert.deepEqual(seen[1].account, {
+    name: "tempo",
+    fiveHour: 42.12,
+    sevenDay: 61,
+    at: "2026-12-16T10:01:21.000Z",
+  });
+  const result = runRecord(root, "r7", "result.json");
+  assert.deepEqual(
+    {
+      schema: result.schema,
+      runId: result.runId,
+      state: result.state,
+      phase: result.phase,
+      branch: result.branch,
+      pr: result.pr,
+      changedFiles: result.changedFiles,
+      outcome: result.outcome,
+      reason: result.reason,
+      blocked: result.blocked,
+      blockFailed: result.blockFailed,
+      harnessUpdatePending: result.harnessUpdatePending,
+      wip: result.wip,
+    },
+    {
+      schema: 1,
+      runId: "r7",
+      state: "done",
+      phase: null,
+      branch: THEME_3,
+      pr,
+      changedFiles: ["src/a.ts", "src/a.test.ts"],
+      outcome: "pr",
+      reason: null,
+      blocked: [],
+      blockFailed: [],
+      harnessUpdatePending: false,
+      wip: null,
+    },
+  );
+  assert.equal(result.startedAt, "2026-12-16T10:00:20.000Z");
+  assert.equal((result.account as { name: string }).name, "tempo");
+  // result.json is the `status` reply of the contract, key for key.
+  const contract = JSON.parse(
+    readFileSync(new URL("../fixtures/contract/status-pr.json", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(Object.keys(result), Object.keys(contract));
+});
+
+test("a run that ends its theme without a change says so: no-change, with the issues it blocked and could not block", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  const base = batchGhWith(
+    [],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_FILES_3, "[]"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+  );
+  await withEnv({ ...THEME_3_PIN, SANDCASTLE_BRANCH: "backlog/tracking-10" }, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: (args) => {
+          if (args.slice(0, 3).join(" ") === "issue edit 12") throw new Error("HTTP 502");
+          return base(args.map((arg) => arg.replace("backlog/tracking-10", THEME_3)));
+        },
+        backlog: () => ({
+          ready: [{ number: 11 }, { number: 12 }],
+          tracking: [{ number: 10, body: "- #11\n- #12" }],
+        }),
+        commitMessage: () => "",
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    ),
+  );
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.state, "done");
+  assert.equal(result.outcome, "no-change");
+  assert.match(
+    String(result.reason),
+    /^Empty batch: backlog\/tracking-10 has no change against main\./,
+  );
+  assert.deepEqual(result.blocked, [11]);
+  assert.deepEqual(result.blockFailed, [12]);
+  // The draft was closed as empty: the run has no PR.
+  assert.equal(result.pr, null);
+  assert.deepEqual(result.changedFiles, []);
+});
+
+for (const row of [
+  { name: "asked by `stop --json`", requested: true, files: ["src/a.ts"] },
+  { name: "ended any other way", requested: false, files: ["src/a.ts"] },
+  // GitHub lists at most 300 files of a comparison.
+  {
+    name: "with more changed files than GitHub lists",
+    requested: false,
+    files: Array.from({ length: 300 }, (_, i) => `src/${i}.ts`),
+  },
+]) {
+  test(`a run stopped by a signal, ${row.name}: stopped, the unfinished work ${row.requested ? "pushed" : "left alone"}`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root, { sandbox: "host" });
+    const probe: SignalProbe = {};
+    const pushes: Record<string, unknown>[] = [];
+    const logs = join(root, ".sandcastle", "logs", "runs", "r7");
+    await withEnv(THEME_3_PIN, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          onStopSignal: (handler) => {
+            probe.handler = handler;
+          },
+          ghOutput: batchGhWith(
+            [],
+            [
+              ["pr list --state open", "[]"],
+              [COMPARE_FILES_3, JSON.stringify(row.files)],
+              [COMPARE_ISSUE_3, "1"],
+            ],
+          ),
+          backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+          pushWip: (options) => {
+            pushes.push({ ...options });
+            return { pushed: true, commit: "3f9c2b7", ref: THEME_3, reason: null, leftOut: false };
+          },
+          runAgent: async () => {
+            if (row.requested) {
+              mkdirSync(logs, { recursive: true });
+              writeFileSync(join(logs, "stop-request.json"), '{"schema":1,"runId":"r7"}\n');
+            }
+            await sendSigterm(probe);
+            return incompleteResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError,
+      ),
+    );
+    assert.equal(probe.exit, 143);
+    const result = runRecord(root, "r7", "result.json");
+    assert.equal(result.state, "stopped");
+    assert.equal(result.outcome, "stopped");
+    assert.equal(result.reason, "stopped by SIGTERM");
+    assert.equal(result.branch, THEME_3);
+    assert.deepEqual(result.changedFiles, row.files);
+    assert.equal(result.changedFilesTruncated, row.files.length >= 300);
+    if (row.requested) {
+      assert.deepEqual(pushes, [
+        {
+          repo: root,
+          hostRepo: root,
+          branch: THEME_3,
+          baseBranch: "main",
+          runId: "r7",
+          message: "RALPH: work in progress, run r7 stopped",
+          trustedWorktree: true,
+          // No container in host mode.
+          agentStopped: undefined,
+        },
+      ]);
+      assert.deepEqual(result.wip, {
+        pushed: true,
+        commit: "3f9c2b7",
+        ref: THEME_3,
+        reason: null,
+        leftOut: false,
+      });
+    } else {
+      assert.deepEqual(pushes, []);
+      assert.equal(result.wip, null);
+    }
+  });
+}
+
+test("docker mode: the stopped run's clone is read only after the containers that mount it are stopped", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, { sandbox: "docker" });
+  const probe: SignalProbe = {};
+  const clone = join(root, ".sandcastle", "runs", "r7", "agent-repo");
+  const logs = join(root, ".sandcastle", "logs", "runs", "r7");
+  const asked: { dirs: string[]; recorded: string[]; network?: string }[] = [];
+  const pushes: Record<string, unknown>[] = [];
+  await withEnv(THEME_3_PIN, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: (handler) => {
+          probe.handler = handler;
+        },
+        ghOutput: batchGhWith([], [["pr list --state open", "[]"]]),
+        backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+        // Nothing of the clone is read on the way to the push: no scrub, no look at its git dir.
+        scrubAgentRepo: () => {
+          throw new Error("the clone was read before its containers were stopped");
+        },
+        confirmAgentStopped: async (containers) => {
+          asked.push(containers);
+          return "container 3f9c2b7d1e4a is still running";
+        },
+        pushWip: async (options) => {
+          pushes.push({ ...options });
+          const reason = (await options.agentStopped?.()) ?? null;
+          return { pushed: reason === null, commit: null, ref: null, reason, leftOut: false };
+        },
+        runAgent: async () => {
+          mkdirSync(logs, { recursive: true });
+          writeFileSync(join(logs, "stop-request.json"), '{"schema":1,"runId":"r7"}\n');
+          await sendSigterm(probe);
+          return incompleteResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    ),
+  );
+  assert.equal(pushes.length, 1);
+  const [push] = pushes as [Record<string, unknown>];
+  assert.equal(push.repo, clone);
+  assert.equal(push.hostRepo, root);
+  assert.equal(push.trustedWorktree, false);
+  assert.equal(push.runId, "r7");
+  const [seen] = asked as [(typeof asked)[number]];
+  assert.ok(seen.dirs.includes(clone), JSON.stringify(asked));
+  assert.deepEqual(seen.recorded, []);
+  assert.equal(seen.network, "sandcastle-egress-testproj-r7");
+  assert.deepEqual(runRecord(root, "r7", "result.json").wip, {
+    pushed: false,
+    commit: null,
+    ref: null,
+    reason: "container 3f9c2b7d1e4a is still running",
+    leftOut: false,
+  });
+});
+
+test("a run whose supervisor crashes leaves a failed result with the reason", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  await withEnv(THEME_3_PIN, () =>
+    assert.rejects(
+      runSupervisorReportingCrash(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+        runAgent: async () => {
+          throw new Error("boom");
+        },
+        sleep: async () => {
+          throw new Error("timer broke");
+        },
+      }),
+      /timer broke/,
+    ),
+  );
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.state, "failed");
+  assert.equal(result.outcome, "failed");
+  assert.match(String(result.reason), /crashed: timer broke/);
+  assert.equal(result.branch, THEME_3);
+});

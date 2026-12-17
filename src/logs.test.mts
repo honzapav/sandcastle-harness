@@ -240,3 +240,76 @@ test("pruneLogs compresses a large log without changing a byte, and reads a long
   assert.ok(packed.length < big.length / 10);
   assert.ok(gunzipSync(packed).equals(big));
 });
+
+// Numbered runs (run-dir.mts) keep their logs in runs/<run id>/ under the
+// shared logs directory, each with a runs.jsonl of its own.
+
+test("pruneLogs covers the logs of numbered runs under runs/<run id>/", async () => {
+  const dir = makeLogs();
+  const ended = [record(FINISHED, "loop-start"), record(FINISHED, "loop-end")].join("\n");
+  put(dir, "runs/r7/runs.jsonl", ended, 6 * DAY_MS);
+  put(dir, "runs/r7/loop.log", "supervisor output", 6 * DAY_MS);
+  put(dir, `runs/r7/backlog-issue-3-${FINISHED}-worker-1-1.log`, "agent output", 6 * DAY_MS);
+  put(dir, `runs/r7/sessions/${FINISHED}/worker-1-1/abc.jsonl`, "{}", 6 * DAY_MS);
+  // A run that is going on: no loop-end, logs written a moment ago.
+  put(dir, "runs/r8/runs.jsonl", record(FRESH_CRASH, "loop-start"));
+  put(dir, `runs/r8/backlog-issue-4-${FRESH_CRASH}-worker-1-1.log`, "still writing");
+  // An orphan partial copy in a run's directory goes like one at the top.
+  put(dir, `runs/r7/backlog-issue-3-${FINISHED}-review-1.log.gz.partial`, "half", 6 * DAY_MS);
+  // Not a run's directory: left alone.
+  put(dir, `runs/notes/backlog-issue-9-${FINISHED}-worker-1-1.log`, "x", 6 * DAY_MS);
+
+  const result = await pruneLogs(dir, { now: NOW });
+
+  assert.deepEqual(result.compressed, [
+    `runs/r7/backlog-issue-3-${FINISHED}-worker-1-1.log`,
+    `runs/r7/sessions/${FINISHED}/worker-1-1/abc.jsonl`,
+  ]);
+  assert.deepEqual(result.removed, [`runs/r7/backlog-issue-3-${FINISHED}-review-1.log.gz.partial`]);
+  assert.deepEqual(tree(dir), [
+    `runs/notes/backlog-issue-9-${FINISHED}-worker-1-1.log`,
+    `runs/r7/backlog-issue-3-${FINISHED}-worker-1-1.log.gz`,
+    "runs/r7/loop.log",
+    "runs/r7/runs.jsonl",
+    `runs/r7/sessions/${FINISHED}/worker-1-1/abc.jsonl.gz`,
+    `runs/r8/backlog-issue-4-${FRESH_CRASH}-worker-1-1.log`,
+    "runs/r8/runs.jsonl",
+  ]);
+});
+
+test("pruneLogs removes a numbered run's whole log directory once nothing in it is younger than 12 months", async () => {
+  const dir = makeLogs();
+  const old = 400 * DAY_MS;
+  put(dir, "runs/r3/runs.jsonl", record(OLD, "loop-end"), old);
+  put(dir, "runs/r3/loop.log", "supervisor output", old);
+  put(dir, "runs/r3/egress.log", "", old);
+  put(dir, "runs/r3/prompts/abc.md", "prompt", old);
+  put(dir, `runs/r3/backlog-issue-1-${OLD}-worker-1-1.log.gz`, "x", old);
+  // Old logs, but the run wrote its record a week ago: the directory stays.
+  put(dir, "runs/r4/runs.jsonl", record(OLD, "loop-end"), 7 * DAY_MS);
+  put(dir, `runs/r4/backlog-issue-2-${OLD}-worker-1-1.log`, "x", old);
+  // The shared directory's own files are never removed by age.
+  put(dir, "loop.log", "every r0 loop appends here", old);
+  put(dir, "runs.jsonl", "", old);
+
+  const result = await pruneLogs(dir, { now: NOW });
+
+  assert.deepEqual(result.removed, [
+    "runs/r3",
+    `runs/r3/backlog-issue-1-${OLD}-worker-1-1.log.gz`,
+    `runs/r4/backlog-issue-2-${OLD}-worker-1-1.log`,
+  ]);
+  assert.deepEqual(tree(dir), ["loop.log", "runs.jsonl", "runs/r4/runs.jsonl"]);
+});
+
+test("the budget of a prune is one for the shared directory and the numbered runs together", async () => {
+  const dir = makeLogs();
+  put(dir, "runs.jsonl", record(FINISHED, "loop-end"));
+  put(dir, `backlog-issue-3-${FINISHED}-worker-1-1.log`, "a", 6 * DAY_MS);
+  put(dir, "runs/r7/runs.jsonl", record(FINISHED, "loop-end"));
+  put(dir, `runs/r7/backlog-issue-3-${FINISHED}-worker-1-1.log`, "b", 6 * DAY_MS);
+  let asked = 0;
+  const result = await pruneLogs(dir, { now: NOW, stop: () => ++asked > 1 });
+  assert.deepEqual(result.compressed, [`backlog-issue-3-${FINISHED}-worker-1-1.log`]);
+  assert.equal(result.unfinished, true);
+});

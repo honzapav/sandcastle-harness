@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "runId": "r28",
+  "state": "done",
+  "phase": null,
+  "startedAt": "2026-12-16T11:00:05.000Z",
+  "endedAt": "2026-12-16T11:09:30.000Z",
+  "branch": "backlog/tracking-10",
+  "pr": null,
+  "changedFiles": [],
+  "changedFilesTruncated": false,
+  "costUsd": 0.4102,
+  "usage": {
+    "inputTokens": 300,
+    "cacheCreationInputTokens": 22000,
+    "cacheReadInputTokens": 150000,
+    "outputTokens": 4100
+  },
+  "outcome": "no-change",
+  "reason": "Empty batch: backlog/tracking-10 has no change against main. The agent left the theme without a commit; its comments on the issues say why. Labelled `agent-blocked`: #11. Could not label #12 (HTTP 502): the theme is not blocked and a later start takes it again.",
+  "blocked": [11],
+  "blockFailed": [12],
+  "account": {
+    "name": "tempo",
+    "fiveHour": 49,
+    "sevenDay": 61.9,
+    "at": "2026-12-16T11:09:01.000Z"
+  },
+  "harnessUpdatePending": false,
+  "wip": null,
+  "cause": null,
+  "machineRestarted": null
+}
