@@ -512,7 +512,7 @@ export type HostPostStopState = "none" | "running" | "done" | "failed" | "abando
  * start time was recorded) is believed on its live pid alone. Past it the
  * pid is taken for another process's: no hostPostStop runs that long.
  */
-export const CLAIM_WITHOUT_START_MAX_AGE_MS = 60 * 60 * 1000;
+const CLAIM_WITHOUT_START_MAX_AGE_MS = 60 * 60 * 1000;
 
 export function hostPostStopState(
   repoRoot: string = process.cwd(),
@@ -596,6 +596,85 @@ export interface HostPostStopResult {
   failure: string | null;
 }
 
+interface ClaimWait {
+  log: (line: string) => void;
+  notify: HostPostStopOptions["notify"];
+  pollMs: number | undefined;
+  retryFailed: boolean;
+  timeoutSeconds: number;
+}
+
+/**
+ * Gets the claim for this caller, or waits for the caller that has it.
+ * Undefined: the claim is this caller's and the commands are its to run.
+ * Otherwise what the caller reports without having run them.
+ */
+async function claimOrWait(
+  commandCount: number,
+  root: string,
+  claim: string,
+  wait: ClaimWait,
+): Promise<HostPostStopResult | undefined> {
+  // Set once this caller meant to run the commands itself and another got the claim first.
+  let lost = false;
+  for (let tries = 0; !claimHostPostStop(root, claim); tries++) {
+    if (tries === 0)
+      wait.log("hostPostStop: already started for this loop, waiting for it to finish.");
+    const state = await waitForHostPostStop({
+      repoRoot: root,
+      claimPath: claim,
+      timeoutMs: hostPostStopBudgetMs(commandCount, wait.timeoutSeconds),
+      pollMs: wait.pollMs,
+    });
+    // Its owner died mid-cleanup, or its commands failed and this caller runs them again.
+    const takeOver = state === "abandoned" || (state === "failed" && wait.retryFailed);
+    if (!takeOver || tries >= 3) return endedWithoutClaim(state, lost, wait);
+    lost = true;
+    takeOverClaim(root, claim, state, wait.log);
+  }
+  return undefined;
+}
+
+/** What a caller reports that waited for the claim's owner and did not run the commands itself. */
+async function endedWithoutClaim(
+  state: HostPostStopState,
+  lost: boolean,
+  wait: ClaimWait,
+): Promise<HostPostStopResult> {
+  if (state === "running") {
+    const failure =
+      "hostPostStop of this loop is still running after its time limit; not waiting longer.";
+    wait.log(failure);
+    await wait.notify?.("host-post-stop-failed", failure);
+    return { ran: false, failure };
+  }
+  // The caller that got the claim ahead of this one ran the commands and
+  // they failed: that is not a finished cleanup.
+  if (state === "failed" && lost) {
+    const failure =
+      "hostPostStop was run by another caller meanwhile and failed; the stack may still be up.";
+    wait.log(failure);
+    return { ran: false, failure };
+  }
+  return { ran: false, failure: null };
+}
+
+/** Frees a claim found in `state` for the next try, unless another caller took it over since. */
+function takeOverClaim(
+  root: string,
+  claim: string,
+  state: HostPostStopState,
+  log: (line: string) => void,
+): void {
+  if (hostPostStopState(root, claim) !== state) return;
+  log(
+    state === "failed"
+      ? "hostPostStop: the previous run failed, running it again."
+      : "hostPostStop: the previous run was cut off, running it again.",
+  );
+  resetHostPostStopClaim(root, claim);
+}
+
 /**
  * The hostPostStop run of a loop end: the commands run once per loop (see
  * the claim), a failure is logged and notified and nothing else, since the
@@ -609,46 +688,14 @@ export async function runHostPostStop(
   if (commands.length === 0) return { ran: false, failure: null };
   const root = repoRoot ?? process.cwd();
   const claim = claimPath ?? HOST_POST_STOP_CLAIM_PATH;
-  // Set once this caller meant to run the commands itself and another got the claim first.
-  let lost = false;
-  for (let tries = 0; !claimHostPostStop(root, claim); tries++) {
-    if (tries === 0) log("hostPostStop: already started for this loop, waiting for it to finish.");
-    const state = await waitForHostPostStop({
-      repoRoot: root,
-      claimPath: claim,
-      timeoutMs: hostPostStopBudgetMs(commands.length, options.timeoutSeconds),
-      pollMs: pollMs,
-    });
-    if (state === "running") {
-      const failure =
-        "hostPostStop of this loop is still running after its time limit; not waiting longer.";
-      log(failure);
-      await notify?.("host-post-stop-failed", failure);
-      return { ran: false, failure };
-    }
-    const takeOver = state === "abandoned" || (state === "failed" && retryFailed === true);
-    if (!takeOver || tries >= 3) {
-      // The caller that got the claim ahead of this one ran the commands and
-      // they failed: that is not a finished cleanup.
-      if (state === "failed" && lost) {
-        const failure =
-          "hostPostStop was run by another caller meanwhile and failed; the stack may still be up.";
-        log(failure);
-        return { ran: false, failure };
-      }
-      return { ran: false, failure: null };
-    }
-    // Its owner died mid-cleanup, or its commands failed: finish the job in
-    // its place, unless another caller did just that since the wait ended.
-    lost = true;
-    if (hostPostStopState(root, claim) !== state) continue;
-    log(
-      state === "failed"
-        ? "hostPostStop: the previous run failed, running it again."
-        : "hostPostStop: the previous run was cut off, running it again.",
-    );
-    resetHostPostStopClaim(root, claim);
-  }
+  const taken = await claimOrWait(commands.length, root, claim, {
+    log,
+    notify,
+    pollMs,
+    retryFailed: retryFailed === true,
+    timeoutSeconds: options.timeoutSeconds,
+  });
+  if (taken) return taken;
   // Anything but a clean end leaves the claim failed, a thrown error included.
   let failure: string | null = "hostPostStop did not finish";
   try {

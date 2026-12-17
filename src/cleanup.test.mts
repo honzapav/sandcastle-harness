@@ -525,14 +525,17 @@ test("networkContainers lists the full ids of the containers attached to the net
   const foreign = "f".repeat(64);
   const calls: string[][] = [];
   let down = false;
+  const answers: Record<string, (target: string) => string> = {
+    "network inspect": () => net,
+    "ps -a": () => `${proxy}\n${agent}\n${foreign}`,
+    "container inspect": (target) =>
+      target === foreign ? "b".repeat(64) : `${"b".repeat(64)} ${net} `,
+  };
   const exec = async (args: string[]): Promise<string> => {
     calls.push(args);
     if (down) throw new Error("Cannot connect to the Docker daemon");
-    if (args[0] === "network" && args[1] === "inspect") return net;
-    if (args[0] === "ps") return `${proxy}\n${agent}\n${foreign}`;
-    if (args[0] === "container" && args[1] === "inspect")
-      return args.at(-1) === foreign ? "b".repeat(64) : `${"b".repeat(64)} ${net} `;
-    return "";
+    const answer = answers[`${args[0]} ${args[1]}`] as (target: string) => string;
+    return answer(args.at(-1) as string);
   };
   assert.deepEqual(await networkContainers("sandcastle-egress-shop-r7", exec), [proxy, agent]);
   assert.deepEqual(calls[1], [
@@ -770,17 +773,14 @@ test("createRunDocker reads docker's answers and tells a missing object from a d
   const missing = (what: string): never => {
     throw Object.assign(new Error("Command failed"), { stderr: `Error: No such ${what}: x\n` });
   };
-  const docker = createRunDocker((args) => {
-    calls.push(args);
-    const [a, b] = args;
-    const target = args[args.length - 1];
-    if (a === "network" && b === "inspect") {
+  const answers: Record<string, (target: string) => string> = {
+    "network inspect": (target) => {
       if (target === "gone") return missing("network");
       if (target === "down") throw new Error("Cannot connect to the Docker daemon");
       // docker resolves an id prefix too; the name it answers with is what counts.
       return JSON.stringify({ Id: hex("1"), Name: "net-full-name", Labels: { k: "v" } });
-    }
-    if (a === "container" && b === "inspect") {
+    },
+    "container inspect": (target) => {
       if (target === "gone") return missing("container");
       return JSON.stringify({
         Id: hex("2"),
@@ -788,10 +788,16 @@ test("createRunDocker reads docker's answers and tells a missing object from a d
         Config: { Labels: null },
         NetworkSettings: { Networks: { net: { NetworkID: hex("1") } } },
       });
-    }
-    if (a === "ps") return `${hex("2")}\n${hex("3")}\n`;
-    if (a === "network" && b === "ls") return "net-a\nnet-b\n";
-    return "";
+    },
+    "ps -a": () => `${hex("2")}\n${hex("3")}\n`,
+    "network ls": () => "net-a\nnet-b\n",
+    "rm -f": () => "",
+    "network rm": () => "",
+  };
+  const docker = createRunDocker((args) => {
+    calls.push(args);
+    const answer = answers[`${args[0]} ${args[1]}`] as (target: string) => string;
+    return answer(args[args.length - 1] as string);
   });
   assert.equal(docker.network("gone"), undefined);
   assert.throws(() => docker.network("down"), /Cannot connect/);

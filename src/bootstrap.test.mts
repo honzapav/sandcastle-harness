@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync,
@@ -8,7 +8,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -269,6 +268,13 @@ test("a lock file that cannot be created is an error after the wait, not an endl
 // A start says it has begun before it waits for the update lock (cleanup.mts
 // reads the note): bootstrap.sh writes it, and the launcher it becomes owns it.
 
+/** The JSON file once it is there, waited for while the process lives; throws when it never came. */
+async function noteWhile(child: ChildProcess, path: string): Promise<Record<string, unknown>> {
+  for (let i = 0; i < 100 && !existsSync(path) && child.exitCode === null; i++)
+    await new Promise((r) => setTimeout(r, 30));
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
 test("a start of a run leaves a pending note before the lock wait, as the launcher writes it, and takes it back when it gives up", async () => {
   const fixture = repo({ launcher: true });
   const note = join(dirname(fixture.lock), "starts", "r7.pending.json");
@@ -279,15 +285,11 @@ test("a start of a run leaves a pending note before the lock wait, as the launch
       stdio: "ignore",
     });
     const exited = once(child, "exit");
-    let seen: { runId: string; pid: number; started?: string; at: string } | undefined;
-    for (let i = 0; i < 100 && !seen && child.exitCode === null; i++) {
-      await new Promise((r) => setTimeout(r, 30));
-      if (existsSync(note)) seen = JSON.parse(readFileSync(note, "utf8"));
-    }
-    assert.equal(seen?.runId, "r7");
-    assert.equal(seen?.pid, child.pid);
-    assert.match(seen?.started ?? "", STARTED_RE);
-    assert.ok(!Number.isNaN(Date.parse(seen?.at ?? "")));
+    const seen = await noteWhile(child, note);
+    assert.equal(seen.runId, "r7");
+    assert.equal(seen.pid, child.pid);
+    assert.match(String(seen.started), STARTED_RE);
+    assert.ok(!Number.isNaN(Date.parse(String(seen.at))));
     const [code] = await exited;
     assert.equal(code, 75);
     assert.equal(existsSync(note), false);
@@ -296,32 +298,53 @@ test("a start of a run leaves a pending note before the lock wait, as the launch
   }
 });
 
-test("the pending note is handed to the launcher, is not written for other commands, and never replaces a live start's", () => {
+/** A repo whose launcher logs its own pid and the pending notes it finds. */
+function repoThatShowsNotes(): { fixture: Repo; starts: string } {
   const fixture = repo({ launcher: true });
   const starts = join(dirname(fixture.lock), "starts");
-  // The launcher says which note it found: bootstrap became it, so the pid is its own.
   const launcher = join(dirname(fixture.lock), "..", "node_modules", ".bin", "sandcastle-loop");
   executable(
     launcher,
     `#!/bin/sh\necho "launcher $$ $(cat ${JSON.stringify(starts)}/*.pending.json 2>/dev/null)" >> ${fixture.log}\n`,
   );
+  return { fixture, starts };
+}
+
+test("the pending note is handed to the launcher: bootstrap becomes it, so the note's pid is the launcher's own", () => {
+  const { fixture } = repoThatShowsNotes();
   assert.equal(run(fixture, ["--run-id=r7", "start"]).status, 0);
-  const said = /^launcher (\d+) (.*)$/.exec(logLines(fixture.log)[0] as string);
-  const note = JSON.parse(said?.[2] || "null");
-  assert.equal(note?.runId, "r7");
-  assert.equal(String(note?.pid), said?.[1]);
-  // A start without a run id is run r0.
-  rmSync(starts, { recursive: true, force: true });
+  const said = /^launcher (\d+) (.*)$/.exec(logLines(fixture.log)[0] as string) as RegExpExecArray;
+  const note = JSON.parse(said[2] as string);
+  assert.equal(note.runId, "r7");
+  assert.equal(String(note.pid), said[1]);
+});
+
+test("a start without a run id notes run r0", () => {
+  const { fixture } = repoThatShowsNotes();
   assert.equal(run(fixture, ["start"]).status, 0);
-  assert.match(logLines(fixture.log)[1] as string, /"runId":"r0"/);
-  // No note for a command that starts nothing.
-  rmSync(starts, { recursive: true, force: true });
+  assert.match(logLines(fixture.log)[0] as string, /"runId":"r0"/);
+});
+
+test("a command that starts nothing leaves no note", () => {
+  const { fixture, starts } = repoThatShowsNotes();
   assert.equal(run(fixture, ["status", "--run-id", "r7"]).status, 0);
   assert.equal(existsSync(join(starts, "r7.pending.json")), false);
-  // Another start of r7 is alive (this test process): its note stays as it is.
+  assert.match(logLines(fixture.log)[0] as string, /^launcher \d+\s*$/);
+});
+
+test("the pending note of another start of the same run that is alive is neither replaced nor removed", () => {
+  const { fixture, starts } = repoThatShowsNotes();
   mkdirSync(starts, { recursive: true });
+  // This test process stands for the other start.
   const theirs = JSON.stringify({ runId: "r7", pid: process.pid, at: "2026-12-17T08:00:00Z" });
   writeFileSync(join(starts, "r7.pending.json"), theirs);
   assert.equal(run(fixture, ["start", "--run-id", "r7"]).status, 0);
   assert.equal(readFileSync(join(starts, "r7.pending.json"), "utf8"), theirs);
+  // One whose process is gone is replaced.
+  writeFileSync(
+    join(starts, "r7.pending.json"),
+    JSON.stringify({ runId: "r7", pid: 2147483646, at: "2026-12-17T08:00:00Z" }),
+  );
+  assert.equal(run(fixture, ["start", "--run-id", "r7"]).status, 0);
+  assert.doesNotMatch(logLines(fixture.log)[1] as string, /2147483646/);
 });

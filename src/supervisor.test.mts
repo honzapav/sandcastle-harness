@@ -6144,43 +6144,46 @@ test("a docker that fails does not end the run", async () => {
   );
 });
 
-test("a numbered run with an App marks its gh config directory as its own; run r0 does not", async () => {
-  const home = mkdtempSync(join(tmpdir(), "supervisor-home-"));
-  const realHome = process.env.HOME;
+/** Runs a loop with an App under a throwaway home; returns the gh config directory the loop was given. */
+async function appRunGhDir(home: string, root: string, numbered: boolean): Promise<string> {
+  let dir = join(home, "gh-r0");
+  const body = () =>
+    assert.rejects(
+      runSupervisor(normalizeConfig(APP_CONFIG), root, {
+        ...baseDeps,
+        startGithubAuth: async (_config, options) => {
+          dir = options.dir ?? dir;
+          mkdirSync(dir, { recursive: true });
+          return { agentEnv: {}, mounts: [], stop: () => {} };
+        },
+        runAgent: async () => okResult(),
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 0,
+    );
+  const realHome = process.env.HOME as string;
   process.env.HOME = home;
   try {
-    for (const numbered of [true, false]) {
-      const root = makeRepoRoot();
-      let dir: string | undefined;
-      const run = () =>
-        assert.rejects(
-          runSupervisor(normalizeConfig(APP_CONFIG), root, {
-            ...baseDeps,
-            startGithubAuth: async (_config, options) => {
-              dir = options.dir ?? join(home, "gh-r0");
-              mkdirSync(dir, { recursive: true });
-              return { agentEnv: {}, mounts: [], stop: () => {} };
-            },
-            runAgent: async () => okResult(),
-          }),
-          (e: unknown) => e instanceof ExitError && e.code === 0,
-        );
-      if (numbered) await asRun(RUN_VARS, run);
-      else await run();
-      const marker = join(dir as string, "sandcastle-run.json");
-      if (!numbered) {
-        assert.equal(existsSync(marker), false);
-        continue;
-      }
-      assert.equal(dir, join(home, ".cache", "sandcastle", "github-app", "appproj-r7"));
-      assert.deepEqual(JSON.parse(readFileSync(marker, "utf8")), {
-        project: "appproj",
-        runId: "r7",
-        repoRoot: root,
-      });
-    }
+    await (numbered ? asRun(RUN_VARS, body) : body());
   } finally {
-    if (realHome === undefined) delete process.env.HOME;
-    else process.env.HOME = realHome;
+    process.env.HOME = realHome;
   }
+  return dir;
+}
+
+test("a numbered run with an App marks its gh config directory as its own", async () => {
+  const home = mkdtempSync(join(tmpdir(), "supervisor-home-"));
+  const root = makeRepoRoot();
+  const dir = await appRunGhDir(home, root, true);
+  assert.equal(dir, join(home, ".cache", "sandcastle", "github-app", "appproj-r7"));
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "sandcastle-run.json"), "utf8")), {
+    project: "appproj",
+    runId: "r7",
+    repoRoot: root,
+  });
+});
+
+test("run r0 with an App leaves its gh config directory unmarked", async () => {
+  const home = mkdtempSync(join(tmpdir(), "supervisor-home-"));
+  const dir = await appRunGhDir(home, makeRepoRoot(), false);
+  assert.equal(existsSync(join(dir, "sandcastle-run.json")), false);
 });

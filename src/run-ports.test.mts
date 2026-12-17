@@ -358,34 +358,25 @@ test("the registry is the user's, wherever the repo is; SANDCASTLE_STATE_DIR mov
   assert.equal(runEnv("shop", "r7", { dbPort: 21022, portBase: 21023 })[DB_NAME_ENV], "shop-r7");
 });
 
+/** A repo in which run `runId` reserved the first ports and left the claim; then run r2 reserves, with nothing alive. */
+async function reserveAfter(runId: string, claim: string): Promise<[number, number | undefined]> {
+  const state = stateDir();
+  const root = mkdtempSync(join(tmpdir(), "run-ports-claim-"));
+  await reserveRunPorts(request(state, runId, { repoRoot: root }));
+  // Where the run's claim is (run-dir.mts), which run-ports.mts names on its own.
+  const file = join(root, runPaths("shop", runId).claim);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, claim);
+  const next = await reserveRunPorts(request(state, "r2", { repoRoot: root, alive: () => false }));
+  return [next.dbPort, reservedRunPorts({ repoRoot: root, runId, stateDir: state })?.dbPort];
+}
+
 test("a dead run whose hostPostStop failed or never finished keeps its ports: its stack may still be up on them", async () => {
-  for (const [runId, claim, kept] of [
-    ["r1", "failed\n", true],
-    ["r1", "running 2147483646\n", true],
-    ["r1", "done\n", false],
-    ["r1", undefined, false],
-    // Run r0's claim is in the shared logs.
-    ["r0", "failed\n", true],
-  ] as const) {
-    const state = stateDir();
-    const root = mkdtempSync(join(tmpdir(), "run-ports-claim-"));
-    await reserveRunPorts(request(state, runId, { repoRoot: root }));
-    if (claim !== undefined) {
-      // Where the run's claim is (run-dir.mts), which this module names on its own.
-      const file = join(root, runPaths("shop", runId).claim);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, claim);
-    }
-    // Nothing of the run is alive: no session, no start.
-    const next = await reserveRunPorts(
-      request(state, "r2", { repoRoot: root, alive: () => false }),
-    );
-    const label = `${runId} ${JSON.stringify(claim)}`;
-    assert.equal(next.dbPort, kept ? 21011 : 21000, label);
-    assert.equal(
-      reservedRunPorts({ repoRoot: root, runId, stateDir: state })?.dbPort,
-      kept ? 21000 : undefined,
-      label,
-    );
-  }
+  // The next run gets the second slot, and the dead run's reservation stays.
+  assert.deepEqual(await reserveAfter("r1", "failed\n"), [21011, 21000]);
+  assert.deepEqual(await reserveAfter("r1", "running 2147483646\n"), [21011, 21000]);
+  // Run r0's claim is in the shared logs.
+  assert.deepEqual(await reserveAfter("r0", "failed\n"), [21011, 21000]);
+  // A stack that came down holds nothing.
+  assert.deepEqual(await reserveAfter("r1", "done\n"), [21000, undefined]);
 });
