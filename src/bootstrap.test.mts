@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   copyFileSync,
@@ -7,10 +8,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { acquireDirLock, adoptDirLock, processStartedAt } from "./update-lock.mts";
@@ -262,4 +264,64 @@ test("a lock file that cannot be created is an error after the wait, not an endl
   assert.match(result.stderr, /could not be created/);
   assert.match(result.stderr, /Operation not permitted/);
   assert.deepEqual(logLines(fixture.log), []);
+});
+
+// A start says it has begun before it waits for the update lock (cleanup.mts
+// reads the note): bootstrap.sh writes it, and the launcher it becomes owns it.
+
+test("a start of a run leaves a pending note before the lock wait, as the launcher writes it, and takes it back when it gives up", async () => {
+  const fixture = repo({ launcher: true });
+  const note = join(dirname(fixture.lock), "starts", "r7.pending.json");
+  const held = acquireDirLock(fixture.lock);
+  try {
+    const child = spawn("bash", [fixture.bootstrap, "start", "--run-id", "r7"], {
+      env: { ...fixture.env, SANDCASTLE_LOCK_WAIT_SECONDS: "2" },
+      stdio: "ignore",
+    });
+    const exited = once(child, "exit");
+    let seen: { runId: string; pid: number; started?: string; at: string } | undefined;
+    for (let i = 0; i < 100 && !seen && child.exitCode === null; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+      if (existsSync(note)) seen = JSON.parse(readFileSync(note, "utf8"));
+    }
+    assert.equal(seen?.runId, "r7");
+    assert.equal(seen?.pid, child.pid);
+    assert.match(seen?.started ?? "", STARTED_RE);
+    assert.ok(!Number.isNaN(Date.parse(seen?.at ?? "")));
+    const [code] = await exited;
+    assert.equal(code, 75);
+    assert.equal(existsSync(note), false);
+  } finally {
+    held();
+  }
+});
+
+test("the pending note is handed to the launcher, is not written for other commands, and never replaces a live start's", () => {
+  const fixture = repo({ launcher: true });
+  const starts = join(dirname(fixture.lock), "starts");
+  // The launcher says which note it found: bootstrap became it, so the pid is its own.
+  const launcher = join(dirname(fixture.lock), "..", "node_modules", ".bin", "sandcastle-loop");
+  executable(
+    launcher,
+    `#!/bin/sh\necho "launcher $$ $(cat ${JSON.stringify(starts)}/*.pending.json 2>/dev/null)" >> ${fixture.log}\n`,
+  );
+  assert.equal(run(fixture, ["--run-id=r7", "start"]).status, 0);
+  const said = /^launcher (\d+) (.*)$/.exec(logLines(fixture.log)[0] as string);
+  const note = JSON.parse(said?.[2] || "null");
+  assert.equal(note?.runId, "r7");
+  assert.equal(String(note?.pid), said?.[1]);
+  // A start without a run id is run r0.
+  rmSync(starts, { recursive: true, force: true });
+  assert.equal(run(fixture, ["start"]).status, 0);
+  assert.match(logLines(fixture.log)[1] as string, /"runId":"r0"/);
+  // No note for a command that starts nothing.
+  rmSync(starts, { recursive: true, force: true });
+  assert.equal(run(fixture, ["status", "--run-id", "r7"]).status, 0);
+  assert.equal(existsSync(join(starts, "r7.pending.json")), false);
+  // Another start of r7 is alive (this test process): its note stays as it is.
+  mkdirSync(starts, { recursive: true });
+  const theirs = JSON.stringify({ runId: "r7", pid: process.pid, at: "2026-12-17T08:00:00Z" });
+  writeFileSync(join(starts, "r7.pending.json"), theirs);
+  assert.equal(run(fixture, ["start", "--run-id", "r7"]).status, 0);
+  assert.equal(readFileSync(join(starts, "r7.pending.json"), "utf8"), theirs);
 });

@@ -12,7 +12,7 @@ import {
 import { dirname, join, resolve, sep } from "node:path";
 import { activeRuns } from "./active-runs.mts";
 import type { DockerExec } from "./egress.mts";
-import type { HostPostStopResult } from "./host.mts";
+import { type HostPostStopResult, hostPostStopState } from "./host.mts";
 import { LOGS_DIR } from "./logs.mts";
 import { listRunIds, RUNS_DIR, type RunPaths, runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId } from "./run-id.mts";
@@ -448,25 +448,44 @@ function readPendingStart(path: string): PendingStart | undefined {
   }
 }
 
-/** Marks the run as about to start, by this process; returns the removal, which leaves another launcher's marker. */
+/**
+ * Marks the run as about to start, by this process; returns the removal.
+ * The marker of another start of the same run that is still alive is neither
+ * replaced nor removed (templates/bootstrap.sh keeps to the same rule).
+ */
 export function writePendingStart(
   repoRoot: string,
   runId: string,
-  options: { pid?: number; startedAt?: (pid: number) => string | undefined } = {},
+  options: {
+    pid?: number;
+    alive?: (pid: number) => boolean;
+    startedAt?: (pid: number) => string | undefined;
+  } = {},
 ): () => void {
   const pid = options.pid ?? process.pid;
-  const started = (options.startedAt ?? processStartedAt)(pid);
+  const startedAt = options.startedAt ?? processStartedAt;
+  const started = startedAt(pid);
   const path = pendingStartPath(repoRoot, runId);
-  const marker: PendingStart = {
+  let marker: PendingStart = {
     runId: parseRunId(runId),
     pid,
     ...(started === undefined ? {} : { started }),
     at: new Date().toISOString(),
   };
-  mkdirSync(dirname(path), { recursive: true });
-  const aside = `${path}.${process.pid}.tmp`;
-  writeFileSync(aside, `${JSON.stringify(marker)}\n`);
-  renameSync(aside, path);
+  const before = readPendingStart(path);
+  if (before && before.pid === pid && (before.started ?? started) === started) {
+    // bootstrap.sh wrote it before its own wait for the lock and then became
+    // this process: the marker is this start's already.
+    marker = before;
+  } else if (before && sameProcessAlive(before, options.alive ?? processAlive, startedAt)) {
+    // Another start of the same run is on its way: its marker stays, and is not this one's to remove.
+    return () => {};
+  } else {
+    mkdirSync(dirname(path), { recursive: true });
+    const aside = `${path}.${process.pid}.tmp`;
+    writeFileSync(aside, `${JSON.stringify(marker)}\n`);
+    renameSync(aside, path);
+  }
   return () => {
     const now = readPendingStart(path);
     if (now && now.pid === marker.pid && now.at === marker.at) rmSync(path, { force: true });
@@ -628,7 +647,7 @@ function runStack(
   paths: RunPaths,
   resources: RunResources | undefined,
   deps: CleanupDeps,
-): { stack?: RunStack; invalid?: string } {
+): { stack?: RunStack; invalid?: string; recorded?: boolean } {
   const candidates: { from: string; stack: RunStack }[] = [];
   try {
     const parsed = JSON.parse(readFileSync(join(deps.repoRoot, paths.ports), "utf8")) as Record<
@@ -671,7 +690,7 @@ function runStack(
       stack.dbPort + RUN_PORT_SLOT - 1 <= to &&
       stack.portBase === stack.dbPort + 1,
   );
-  if (valid) return { stack: valid.stack };
+  if (valid) return { stack: valid.stack, recorded: valid.from === paths.ports };
   if (candidates.length === 0) return {};
   return {
     invalid: candidates
@@ -920,7 +939,7 @@ async function removeRun(
     // `<project>-<run id>`: only the one this run marked as its own goes.
     if (!ghDirIsRuns(paths.ghDir, project, id, deps.repoRoot))
       result.skipped.push(
-        `gh-config ${paths.ghDir}: not marked as run ${id} of this clone, left alone`,
+        `gh-config ${paths.ghDir}: not marked as run ${id} of this clone (no ${GH_DIR_MARKER} of it inside), and the same directory is run r0 of project ${project}-${id}'s; left alone. If no loop of a project ${project}-${id} uses it, remove it by hand: rm -r '${paths.ghDir}'`,
       );
     else {
       try {
@@ -941,6 +960,18 @@ async function removeRun(
       result.left.push(`dir ${paths.dir}: ${reason(e)}`);
     }
   }
+}
+
+/** The run's ports as a start records them (run-ports.mts), written aside and renamed in. */
+function writePortsRecord(repoRoot: string, paths: RunPaths, stack: RunStack): void {
+  const file = join(repoRoot, paths.ports);
+  mkdirSync(dirname(file), { recursive: true });
+  const aside = `${file}.${process.pid}.tmp`;
+  writeFileSync(
+    aside,
+    `${JSON.stringify({ runId: paths.runId, ...stack, reservedAt: new Date().toISOString() }, null, 2)}\n`,
+  );
+  renameSync(aside, file);
 }
 
 /** The hostPostStop step: the stack hostPreStart brought up for this run goes down, when it is this run's alone to take down. */
@@ -972,7 +1003,7 @@ async function takeStackDown(
   // (run-ports.mts) and gets none here.
   let vars: Record<string, string> = {};
   if (numbered || deps.perRunDatabase) {
-    const { stack, invalid } = runStack(project, paths, resources, deps);
+    const { stack, invalid, recorded } = runStack(project, paths, resources, deps);
     if (invalid !== undefined) {
       result.left.push(
         `hostPostStop: not run, the ports on record are not what a start of run ${id} writes (${invalid}; expected ${project}-${id} inside ${deps.runPorts.from}-${deps.runPorts.to}). Take the run's stack down by hand, then remove the record.`,
@@ -980,8 +1011,24 @@ async function takeStackDown(
       return;
     }
     if (!stack) {
-      // No record of ports: the start ended before it reserved any, so
-      // before hostPreStart, and there is no stack of this run.
+      // A claim that did not end well says a stack was there and may still
+      // be: without its ports nothing here can take it down, and nothing
+      // may call the run clean.
+      const claim = hostPostStopState(deps.repoRoot, paths.claim);
+      if (claim === "failed" || claim === "running" || claim === "abandoned") {
+        const said =
+          claim === "failed"
+            ? "its hostPostStop failed"
+            : claim === "running"
+              ? "its hostPostStop is still running"
+              : "its hostPostStop was cut off";
+        result.left.push(
+          `hostPostStop: not run, ${said} (${paths.claim}) and run ${id} has no ports on record, so its stack cannot be named. Take the stack down by hand, then remove ${paths.claim}.`,
+        );
+        return;
+      }
+      // No record of ports and no claim: the start ended before it reserved
+      // any, so before hostPreStart, and there is no stack of this run.
       log(`Run ${id}: no ports on record, hostPostStop has no stack to take down.`);
       return;
     }
@@ -1014,18 +1061,22 @@ async function takeStackDown(
     // let go. The cleanup holds the run's lock and found it dead, so the
     // folder is its to put back; it goes again once the stack is down.
     const dir = join(deps.repoRoot, paths.dir);
-    if (numbered && paths.dir === `${RUNS_DIR}/${id}` && !existsSync(dir)) {
-      try {
+    try {
+      if (numbered && paths.dir === `${RUNS_DIR}/${id}` && !existsSync(dir)) {
         mkdirSync(dir, { recursive: true });
         log(
           `Run ${id}: its folder was gone while ports from ${stack.dbPort} are on record; put back for the hostPostStop claim.`,
         );
-      } catch (e) {
-        result.left.push(
-          `hostPostStop: not run, the folder of run ${id} is gone and could not be put back for the claim (${reason(e)}); the stack on ports from ${stack.dbPort} may still be up. The ports stay reserved.`,
-        );
-        return;
       }
+      // The registry forgets a dead run at the next start of any run. Should
+      // hostPostStop fail now, the run's own record is what the next cleanup
+      // finds the stack by.
+      if (!recorded) writePortsRecord(deps.repoRoot, paths, stack);
+    } catch (e) {
+      result.left.push(
+        `hostPostStop: not run, the ports of run ${id} could not be put on record in its folder (${reason(e)}); the stack on ports from ${stack.dbPort} may still be up. The ports stay reserved.`,
+      );
+      return;
     }
   }
   try {
@@ -1059,6 +1110,11 @@ interface OrphanScan {
 
 function scanOrphans(project: string, deps: CleanupDeps): OrphanScan {
   const ids = new Set<string>(listRunIds(deps.repoRoot));
+  // A run with no folder and no network may still hold ports, with a stack on them.
+  for (const holder of portHolders(deps.stateDir ?? runPortsStateDir())) {
+    const id = numberedRunId(holder.runId);
+    if (id && holder.repoRoot === deps.repoRoot && holder.project === project) ids.add(id);
+  }
   let dockerError: string | undefined;
   if (deps.docker) {
     try {

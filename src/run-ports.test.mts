@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runPaths } from "./run-dir.mts";
 import {
   DB_NAME_ENV,
   DEFAULT_RUN_PORTS,
@@ -355,4 +356,36 @@ test("the registry is the user's, wherever the repo is; SANDCASTLE_STATE_DIR mov
   );
   // The database of a run is named after the project and the run.
   assert.equal(runEnv("shop", "r7", { dbPort: 21022, portBase: 21023 })[DB_NAME_ENV], "shop-r7");
+});
+
+test("a dead run whose hostPostStop failed or never finished keeps its ports: its stack may still be up on them", async () => {
+  for (const [runId, claim, kept] of [
+    ["r1", "failed\n", true],
+    ["r1", "running 2147483646\n", true],
+    ["r1", "done\n", false],
+    ["r1", undefined, false],
+    // Run r0's claim is in the shared logs.
+    ["r0", "failed\n", true],
+  ] as const) {
+    const state = stateDir();
+    const root = mkdtempSync(join(tmpdir(), "run-ports-claim-"));
+    await reserveRunPorts(request(state, runId, { repoRoot: root }));
+    if (claim !== undefined) {
+      // Where the run's claim is (run-dir.mts), which this module names on its own.
+      const file = join(root, runPaths("shop", runId).claim);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, claim);
+    }
+    // Nothing of the run is alive: no session, no start.
+    const next = await reserveRunPorts(
+      request(state, "r2", { repoRoot: root, alive: () => false }),
+    );
+    const label = `${runId} ${JSON.stringify(claim)}`;
+    assert.equal(next.dbPort, kept ? 21011 : 21000, label);
+    assert.equal(
+      reservedRunPorts({ repoRoot: root, runId, stateDir: state })?.dbPort,
+      kept ? 21000 : undefined,
+      label,
+    );
+  }
 });
