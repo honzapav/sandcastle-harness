@@ -29,6 +29,8 @@ function repo(runId: string, over: Partial<StatusDeps> = {}): StatusDeps {
     paths: runPaths("shop", runId),
     liveness: () => ({ state: "dead" }),
     processAlive: () => false,
+    // The machine booted before any run of these tests started.
+    boot: { bootedAt: () => Date.parse("2026-12-01T00:00:00.000Z"), bootId: () => undefined },
     ...over,
   };
 }
@@ -263,4 +265,66 @@ test("a supervisor known by its pid alone counts as working only while its state
   // With the start time on record the process is told apart, however old the state.
   writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), WORKING);
   assert.equal(runStatus(later).state, "working");
+});
+
+test("why a run is failed or unknown, as a cause a program can switch on", () => {
+  assert.equal(runStatus(repo("r99")).cause, "no-record");
+  const tmuxDown = repo("r27", { liveness: () => ({ state: "unknown", reason: "tmux down" }) });
+  writeJsonFile(runFile(tmuxDown.repoRoot, tmuxDown.paths, LAUNCH_FILE), {
+    schema: 1,
+    runId: "r27",
+    theme: "backlog/issue-14",
+    account: null,
+    launchedAt: "2026-12-16T10:00:00.000Z",
+  });
+  assert.equal(runStatus(tmuxDown).cause, "liveness-unknown");
+  assert.equal(
+    runStatus({ ...tmuxDown, liveness: () => ({ state: "dead" }) }).cause,
+    "launcher-gone",
+  );
+  const gone = repo("r27");
+  writeJsonFile(runFile(gone.repoRoot, gone.paths, STATE_FILE), WORKING);
+  assert.equal(runStatus(gone).cause, "supervisor-gone");
+  assert.equal(runStatus({ ...gone, processAlive: () => true }).cause, null);
+  const at = Date.parse(WORKING.updatedAt);
+  writeJsonFile(runFile(gone.repoRoot, gone.paths, STATE_FILE), { ...WORKING, pidStartedAt: null });
+  assert.equal(
+    runStatus({ ...gone, processAlive: () => true, now: () => at + 3_600_000 }).cause,
+    "pid-stale",
+  );
+  const failed = repo("r27");
+  writeJsonFile(runFile(failed.repoRoot, failed.paths, RESULT_FILE), {
+    ...fixture("status-pr"),
+    state: "failed",
+    outcome: "failed",
+    cause: null,
+  });
+  assert.equal(runStatus(failed).cause, "error");
+  const done = repo("r27");
+  writeJsonFile(runFile(done.repoRoot, done.paths, RESULT_FILE), fixture("status-pr"));
+  assert.equal(runStatus(done).cause, null);
+});
+
+test("whether the machine restarted since the run's supervisor or launcher started", () => {
+  const rebooted = (deps: StatusDeps): StatusDeps => ({
+    ...deps,
+    boot: { bootedAt: () => Date.parse("2026-12-17T00:00:00.000Z"), bootId: () => undefined },
+  });
+  const gone = repo("r27");
+  writeJsonFile(runFile(gone.repoRoot, gone.paths, STATE_FILE), {
+    ...WORKING,
+    pidStartedAt: new Date("2026-12-16T10:00:19.000Z").toString().slice(0, 24),
+  });
+  assert.equal(runStatus(gone).machineRestarted, false);
+  assert.equal(runStatus(rebooted(gone)).machineRestarted, true);
+  const launched = repo("r30");
+  writeJsonFile(runFile(launched.repoRoot, launched.paths, LAUNCH_FILE), {
+    schema: 1,
+    runId: "r30",
+    theme: "backlog/issue-14",
+    account: null,
+    launchedAt: "2026-12-16T10:00:00.000Z",
+  });
+  assert.equal(runStatus(rebooted(launched)).machineRestarted, true);
+  assert.equal(runStatus(repo("r99")).machineRestarted, null);
 });

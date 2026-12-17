@@ -44,6 +44,8 @@ export interface ThemeEntry {
   wait: string | null;
   /** The run that works the theme now: its id, `r0` when a loop without a run id is alive in the clone, or null. */
   activeRun: string | null;
+  /** Predecessors named by `Depends on:` that GitHub says do not exist: no dependency, the theme does not wait for them. */
+  missingPredecessors: number[];
 }
 
 export interface ThemesReply {
@@ -82,10 +84,34 @@ const unreadable = (what: string): CommandError =>
     retryable: true,
   });
 
-/** OPEN and CLOSED of the issues, from one GraphQL call; an issue gh says nothing of is left out. */
-function issueStates(gh: Gh, issues: number[]): Map<number, boolean> {
+interface IssueStates {
+  /** OPEN (true) and CLOSED (false); an issue gh says nothing of is left out. */
+  open: Map<number, boolean>;
+  /** Numbers GitHub says name nothing (NOT_FOUND). */
+  missing: Set<number>;
+}
+
+type GraphqlAnswer = {
+  data?: { repository?: Record<string, { state?: unknown } | null> };
+  errors?: { type?: unknown; path?: unknown }[];
+};
+
+/** The issues of a GraphQL answer GitHub says do not exist. */
+function notFound(answer: GraphqlAnswer): Set<number> {
+  const missing = new Set<number>();
+  for (const error of answer.errors ?? []) {
+    const key = Array.isArray(error.path) ? error.path.at(-1) : undefined;
+    const issue = typeof key === "string" ? /^i(\d+)$/.exec(key)?.[1] : undefined;
+    if (error.type === "NOT_FOUND" && issue !== undefined) missing.add(Number(issue));
+  }
+  return missing;
+}
+
+/** The states of the issues, from one GraphQL call. */
+function issueStates(gh: Gh, issues: number[]): IssueStates {
   const states = new Map<number, boolean>();
-  if (issues.length === 0) return states;
+  const none: IssueStates = { open: states, missing: new Set() };
+  if (issues.length === 0) return none;
   const fields = issues
     .map(
       (issue) =>
@@ -108,18 +134,20 @@ function issueStates(gh: Gh, issues: number[]): Map<number, boolean> {
     // gh fails the call when one number names nothing, and still prints the rest.
     out = String((e as { stdout?: unknown }).stdout ?? "");
   }
-  let found: Record<string, { state?: unknown } | null> = {};
+  let answer: GraphqlAnswer;
   try {
-    found = (JSON.parse(out) as { data?: { repository?: typeof found } }).data?.repository ?? {};
+    answer = JSON.parse(out) as GraphqlAnswer;
   } catch {
-    return states;
+    return none;
   }
+  const found = answer.data?.repository ?? {};
   for (const issue of issues) {
     const state = found[`i${issue}`]?.state;
     if (state === "OPEN") states.set(issue, true);
     else if (state === "CLOSED") states.set(issue, false);
   }
-  return states;
+  const missing = notFound(answer);
+  return { open: states, missing: new Set(issues.filter((issue) => missing.has(issue))) };
 }
 
 /** Throws CommandError `github-unreadable` (exit 75) when the issues or PRs cannot be read. */
@@ -136,7 +164,8 @@ export function readThemes(
       return undefined;
     }
   };
-  const trusted = resolveTrustedAuthors(config.trustedAuthors, ghAuthorLookup(lookup)).logins;
+  const authors = resolveTrustedAuthors(config.trustedAuthors, ghAuthorLookup(lookup));
+  const trusted = authors.logins;
   if (trusted.length === 0) throw unreadable("The trusted issue authors");
   const read = readBacklogDetails(gh, config.labels, trusted);
   if (!read) throw unreadable("The issues");
@@ -169,16 +198,17 @@ export function readThemes(
   const outside = [...new Set(inThemes.flatMap((issue) => predecessors.get(issue) ?? []))].filter(
     (issue) => !ready.has(issue),
   );
-  const states = issueStates(
+  const { open: states, missing } = issueStates(
     gh,
     outside.sort((a, b) => a - b),
   );
   const facts: PredecessorFacts = {
-    isOpen: (issue) => (ready.has(issue) ? true : states.get(issue)),
+    // An issue that does not exist is no dependency.
+    isOpen: (issue) => (ready.has(issue) ? true : missing.has(issue) ? false : states.get(issue)),
     openPrsClosing: (issue) => closing.filter((pr) => pr.closes.includes(issue)),
   };
   // A predecessor whose state GitHub did not give: unknown never reads as fine.
-  const unknown = new Set(outside.filter((issue) => !states.has(issue)));
+  const unknown = new Set(outside.filter((issue) => !states.has(issue) && !missing.has(issue)));
   const choice = workableThemes(themes, predecessors, facts);
   const waits = new Map(choice.skipped.map((skip) => [skip.theme.branch, skip.waits]));
   const branchOf = new Map(
@@ -191,9 +221,10 @@ export function readThemes(
     harness,
     minHarness: DISPATCHER_COMMANDS_SINCE,
     perRunDatabase: config.perRunDatabase,
-    incomplete: unknown.size > 0,
+    // Trusted authors that fell back to the owner leave out the issues of everyone else.
+    incomplete: unknown.size > 0 || authors.warning !== undefined,
     themes: themes.map((theme) =>
-      themeEntry(theme, { predecessors, unknown, waits, branchOf, detailOf, prs, active }),
+      themeEntry(theme, { predecessors, unknown, missing, waits, branchOf, detailOf, prs, active }),
     ),
   };
 }
@@ -202,6 +233,7 @@ export function readThemes(
 interface ThemeFacts {
   predecessors: Map<number, number[]>;
   unknown: Set<number>;
+  missing: Set<number>;
   waits: Map<string, Wait[]>;
   branchOf: Map<number, string>;
   detailOf: Map<number, ReadyIssueDetail>;
@@ -221,6 +253,7 @@ function themeEntry(theme: Theme, facts: ThemeFacts): ThemeEntry {
     workable: wait.length === 0,
     wait: wait.length === 0 ? null : wait.join("; "),
     activeRun: activeRunOf(theme.branch, facts.active),
+    missingPredecessors: missingOf(theme, facts),
   };
 }
 
@@ -240,6 +273,11 @@ function dependsOn(theme: Theme, facts: ThemeFacts): string[] {
     .map((issue) => facts.branchOf.get(issue))
     .filter((branch): branch is string => branch !== undefined && branch !== theme.branch);
   return [...new Set(branches)];
+}
+
+function missingOf(theme: Theme, facts: ThemeFacts): number[] {
+  const named = theme.issues.flatMap((issue) => facts.predecessors.get(issue) ?? []);
+  return [...new Set(named.filter((issue) => facts.missing.has(issue)))].sort((a, b) => a - b);
 }
 
 function activeRunOf(branch: string, active: ActiveThemes): string | null {

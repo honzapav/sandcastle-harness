@@ -100,6 +100,8 @@ test("what a hand-over comes to: refused before it for a launcher without the co
   assert.match(refusal?.message ?? "", /v0\.33\.3/);
   assert.equal(handOverExit(true, { status: 3, signal: null }), 3);
   assert.equal(handOverExit(false, { status: null, signal: "SIGKILL" }), 1);
+  // It answered before the signal: the answer stands, no second object.
+  assert.equal(handOverExit(true, { status: null, signal: "SIGKILL", replied: true }), 1);
   assert.throws(
     () => handOverExit(true, { status: null, signal: "SIGKILL" }),
     (e: unknown) => e instanceof CommandError && e.reason === "handover-failed",

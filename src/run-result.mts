@@ -33,6 +33,20 @@ export type RunState =
   | "unknown";
 export type RunPhase = "prepare" | "implement" | "review" | "fix" | "hand-over";
 export type RunOutcome = "pr" | "no-change" | "failed" | "stopped";
+/**
+ * Why a run is failed or unknown. `error`: the run's result says it failed;
+ * `supervisor-gone`: its supervisor died without a result; `pid-stale`: its
+ * supervisor is on record by its pid alone and too long silent; `launcher-gone`:
+ * it was started and left nothing; `no-record`: nothing on this machine is on
+ * record for it; `liveness-unknown`: whether it goes on cannot be told.
+ */
+export type RunCause =
+  | "error"
+  | "supervisor-gone"
+  | "pid-stale"
+  | "launcher-gone"
+  | "no-record"
+  | "liveness-unknown";
 
 /**
  * How full the Claude account's windows are, as Claude Code's stream last
@@ -58,8 +72,10 @@ export interface WipResult {
   commit: string | null;
   /** The branch on origin that took the work: the run's branch, or `sandcastle-wip/<run>/<branch>` when origin's branch had moved or the work's base is not known. */
   ref: string | null;
-  /** Why nothing was pushed. */
+  /** Why nothing was pushed; with `pushed`, what was left out or what went wrong after the push. */
   reason: string | null;
+  /** Something of the worktree is not in the push (a submodule path the agent filled): the run's folder is kept. */
+  leftOut: boolean;
 }
 
 /** The answer of `status --run <id> --json`, and the content of result.json. */
@@ -86,6 +102,10 @@ export interface RunStatus {
   account: AccountUse | null;
   harnessUpdatePending: boolean;
   wip: WipResult | null;
+  /** Why the run is failed or unknown; null in every other state. */
+  cause: RunCause | null;
+  /** Whether the machine booted after the run's supervisor or launcher started; null when not known. */
+  machineRestarted: boolean | null;
 }
 
 /** What the supervisor knows of its run while it goes on. */
@@ -321,6 +341,9 @@ export function createRunReport(
         account: facts.account,
         harnessUpdatePending: readUpdatePending(repoRoot),
         wip: end.wip,
+        cause: outcome === "failed" ? "error" : null,
+        // A fact of when status is asked: status reads it then.
+        machineRestarted: null,
       };
       guarded(RESULT_FILE, () => writeJsonFile(runFile(repoRoot, paths, RESULT_FILE), result));
     },

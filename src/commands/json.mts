@@ -156,9 +156,10 @@ export function handOverRefusal(json: boolean, path: string): CommandError | und
  */
 export function handOverExit(
   json: boolean,
-  ended: { status: number | null; signal: string | null },
+  ended: { status: number | null; signal: string | null; replied?: boolean },
 ): number {
   if (ended.status !== null) return ended.status;
-  if (json) throw handOverEnded(ended.signal);
+  // Its reply is out already: a second object would break the one-object contract.
+  if (json && ended.replied !== true) throw handOverEnded(ended.signal);
   return 1;
 }

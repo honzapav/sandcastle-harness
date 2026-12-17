@@ -159,6 +159,8 @@ test("a numbered run writes its state while it goes on and its result once", () 
     account: null,
     harnessUpdatePending: true,
     wip: null,
+    cause: null,
+    machineRestarted: null,
   });
   // The first result stands, and nothing is written after it.
   report.finish(facts, { ...END, end: "stopped by SIGHUP", ok: false });
@@ -180,6 +182,8 @@ test("a failed and a stopped end give the states of the same name", () => {
     assert.equal(result.state, state);
     assert.equal(result.outcome, state);
     assert.equal(result.harnessUpdatePending, false);
+    // A failed result says why in a word a program can switch on.
+    assert.equal(result.cause, state === "failed" ? "error" : null);
   }
 });
 

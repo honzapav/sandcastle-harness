@@ -186,12 +186,14 @@ const NOT_PUSHED: WipResult = {
   commit: null,
   ref: null,
   reason: "the worktree of backlog/issue-14 holds a git dir of its own (sub/.git)",
+  leftOut: false,
 };
 const PUSHED: WipResult = {
   pushed: true,
   commit: "3f9c2b7d1e4a5f60718293a4b5c6d7e8f9012345",
   ref: "sandcastle-wip/r27/backlog/issue-14",
   reason: null,
+  leftOut: false,
 };
 
 /** A run that is over, with `wip` on its record; `attempt` is what stop's own push gives. */
@@ -257,6 +259,19 @@ test("a run whose supervisor died gets the push from stop itself; work that is o
   assert.equal((await stopRun(unknown.deps)).wip, null);
   assert.deepEqual(unknown.calls, ["cleanup"]);
   assert.deepEqual(unknown.kept, [undefined]);
+});
+
+test("work pushed with something left out keeps the run's folder: what was left out is only there", async () => {
+  const partly: WipResult = {
+    ...PUSHED,
+    reason: "left out, as submodule paths of the branch: sub",
+    leftOut: true,
+  };
+  const run = overRun(partly, NOT_PUSHED);
+  const reply = await stopRun(run.deps);
+  assert.deepEqual(run.calls, ["cleanup"]);
+  assert.deepEqual(run.kept, [partly.reason]);
+  assert.equal(stopExitCode(reply), 3);
 });
 
 test("a push by stop that throws is a push that did not happen", async () => {

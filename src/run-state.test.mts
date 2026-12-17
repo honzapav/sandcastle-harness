@@ -8,6 +8,7 @@ import {
   liveStartMarker,
   STARTS_DIR,
   startingRunIds,
+  startingTheme,
   startMarkerPath,
   writeStartMarker,
 } from "./run-state.mts";
@@ -133,4 +134,17 @@ test("the tmux sessions of a clone are the sandcastle ones whose session started
   ].join("\n");
   assert.deepEqual(sessionsIn(listed, "/repos/shop"), ["sandcastle-shop", "sandcastle-shop-r2"]);
   assert.deepEqual(sessionsIn("", "/repos/shop"), []);
+});
+
+test("the start marker of a Dispatcher's run names its theme while the start lives", () => {
+  const root = repo();
+  const probe = { alive: () => true, startedAt: at(T1) };
+  writeStartMarker(root, "r4", { pid: 4242, startedAt: at(T1), theme: "backlog/issue-14" });
+  assert.deepEqual(startingTheme(root, "r4", probe), { live: true, theme: "backlog/issue-14" });
+  writeStartMarker(root, "r5", { pid: 4243, startedAt: at(T1) });
+  assert.deepEqual(startingTheme(root, "r5", probe), { live: true, theme: undefined });
+  assert.deepEqual(startingTheme(root, "r4", { alive: () => false }), {
+    live: false,
+    theme: undefined,
+  });
 });

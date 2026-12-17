@@ -1,11 +1,12 @@
 import { type StdioOptions, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { activeRuns } from "./active-runs.mts";
 import { hostGitEnv } from "./agentrepo.mts";
 import { openPullRequestHeads, resolveBatchBranch } from "./batch.mts";
+import { systemBoot } from "./boot.mts";
 import { checkLines } from "./check.mts";
 import {
   CleanupArgsError,
@@ -108,7 +109,7 @@ import {
   writeJsonFile,
   writeUpdatePending,
 } from "./run-result.mts";
-import { writeStartMarker } from "./run-state.mts";
+import { startingTheme, writeStartMarker } from "./run-state.mts";
 import {
   keepAwakePrefix,
   platformTools,
@@ -322,9 +323,15 @@ function launchedTheme(config: HarnessConfig, runId: string): string | undefined
   return typeof record?.theme === "string" ? record.theme : undefined;
 }
 
+/** The theme of a run: its start marker's while it is being started, else its launch record's. */
+function themeOfRun(config: HarnessConfig, runId: string): string | undefined {
+  const starting = startingTheme(process.cwd(), runId);
+  return starting.live ? starting.theme : launchedTheme(config, runId);
+}
+
 /** What the live runs of the clone work (commands/run.mts, activeThemes). */
 function liveThemes(config: HarnessConfig, runs = runsGoingOn(config.project)): ActiveThemes {
-  return activeThemes(runs, (runId) => launchedTheme(config, runId));
+  return activeThemes(runs, (runId) => themeOfRun(config, runId));
 }
 
 // What start and check do holding the update lock, with the real effects
@@ -342,7 +349,12 @@ function syncSharedClone(config: HarnessConfig, command: "start" | "check"): voi
     launcherReplaced,
     activeRuns: () => runsGoingOn(config.project),
     markStarting: () => {
-      removeStartMarker = writeStartMarker(process.cwd(), RUN_ID);
+      // The theme is the run's from now on: a second `run` of it, after this
+      // start lets go of the update lock and before its launch record is
+      // written, is refused. An earlier launch record of a reused id is not.
+      removeStartMarker = writeStartMarker(process.cwd(), RUN_ID, { theme: DISPATCHED_THEME });
+      if (RUN_ID !== DEFAULT_RUN_ID)
+        rmSync(runFile(process.cwd(), paths(config), LAUNCH_FILE), { force: true });
       mkdirSync(paths(config).dir, { recursive: true });
     },
     refuseActive:
@@ -450,11 +462,16 @@ function handOver(launcher: string, reason: string): never {
   if (refusal) throw refusal;
   console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
   const ended = handOverWithLock(heldLock, launcherAdoptsLock(launcher), (lockEnv) => {
+    // In JSON mode stdout is the reply's alone: it is passed on from here, so
+    // that it is known whether the launcher answered before it ended.
     const rerun = spawnSync(launcher, process.argv.slice(2), {
-      stdio: "inherit",
+      stdio: ["inherit", JSON_MODE ? "pipe" : "inherit", "inherit"],
       env: { ...process.env, [REEXEC_ENV]: "1", ...lockEnv },
+      maxBuffer: 64 * 1024 * 1024,
     });
-    return { status: rerun.status, signal: rerun.signal };
+    const reply = rerun.stdout ?? Buffer.alloc(0);
+    if (reply.length > 0) writeSync(1, reply);
+    return { status: rerun.status, signal: rerun.signal, replied: reply.length > 0 };
   });
   // Killed before it answered: the reply is this launcher's to give.
   process.exit(handOverExit(JSON_MODE, ended));
@@ -955,6 +972,7 @@ function statusDeps(config: HarnessConfig, deps: CleanupDeps): StatusDeps {
     paths: paths(config),
     liveness: () => runLiveness(config.project, RUN_ID, deps),
     processAlive: (record) => sameProcessAlive(record),
+    boot: systemBoot(),
   };
 }
 

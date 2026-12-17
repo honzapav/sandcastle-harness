@@ -543,7 +543,8 @@ interface Parent {
 
 /** Host mode: the local branch is the parent; the branch itself when origin's tip is in it. */
 function trustedParent(g: PushGit, base: string, tip: string | undefined): Parent {
-  if (tip === undefined) return { parent: base, onBranch: true };
+  // A branch origin does not have (any more: deleted once its PR was merged) is not made again.
+  if (tip === undefined) return { parent: base, onBranch: false };
   if (!have(g, tip)) return { parent: base, onBranch: false };
   try {
     g.git("merge-base", "--is-ancestor", tip, base);
@@ -568,7 +569,7 @@ function chooseParent(
     return { parent: tip, onBranch: true };
   }
   const known = base !== undefined && have(g, base);
-  if (known) return { parent: base, onBranch: tip === undefined };
+  if (known) return { parent: base, onBranch: false };
   if (tip !== undefined && have(g, tip)) return { parent: tip, onBranch: false };
   return { parent: hostCommit(g, `refs/remotes/origin/${o.baseBranch}`), onBranch: false };
 }
@@ -679,11 +680,58 @@ function addsNothing(
   tip: string | undefined,
   onBranch: boolean,
 ): boolean {
-  if (!onBranch || commit === tip) return true;
-  if (tip !== undefined) return false;
-  // No empty branch is made on origin.
-  if (o.trustedWorktree !== true) return true;
-  return commit === hostCommit(g, `refs/remotes/origin/${o.baseBranch}`);
+  if (commit === tip) return true;
+  // In docker mode the base is a commit the host's repo already had from origin.
+  if (o.trustedWorktree !== true) return !onBranch || tip === undefined;
+  // Host mode: the local branch's own commits go, unless origin has them.
+  return onOrigin(g, commit, [tip, hostCommit(g, `refs/remotes/origin/${o.baseBranch}`)]);
+}
+
+/** Whether `commit` is one of `tips` or in their history. No empty branch is made on origin. */
+function onOrigin(g: PushGit, commit: string, tips: (string | undefined)[]): boolean {
+  return tips.some((tip) => tip !== undefined && have(g, tip) && isAncestor(g, commit, tip));
+}
+
+function isAncestor(g: PushGit, commit: string, of: string): boolean {
+  try {
+    g.git("merge-base", "--is-ancestor", commit, of);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** How many separate branches one run may leave for one branch: `<ref>`, `<ref>-2`, … */
+const WIP_REF_SLOTS = 10;
+
+/**
+ * The run's separate branch for `commit`: the first of its names origin has
+ * nothing at, or already has this commit at. A push never replaces what an
+ * earlier push of the run left there.
+ */
+function freeWipRef(g: PushGit, o: WipOptions, commit: string): { ref: string; there: boolean } {
+  const base = wipRef(o.runId, o.branch);
+  const names = Array.from({ length: WIP_REF_SLOTS }, (_, i) =>
+    i === 0 ? base : `${base}-${i + 1}`,
+  );
+  let listed: string;
+  try {
+    listed = g.remote("ls-remote", g.url, ...names.map((name) => `refs/heads/${name}`));
+  } catch (e) {
+    throw new WipRefused(`origin could not be read: ${firstLine(e)}`);
+  }
+  const at = new Map<string, string>();
+  for (const line of listed.split("\n")) {
+    const [sha, ref] = line.split("\t");
+    if (sha && ref) at.set(ref, sha);
+  }
+  for (const name of names) {
+    const sha = at.get(`refs/heads/${name}`);
+    if (sha === undefined || sha === commit) return { ref: name, there: sha === commit };
+  }
+  throw new WipRefused(
+    `origin already holds ${WIP_REF_SLOTS} separate branches of run ${o.runId} for ${o.branch} (${base}, ${base}-2, ...); nothing was pushed`,
+  );
 }
 
 /**
@@ -692,7 +740,13 @@ function addsNothing(
  * `pushed: true` with no `ref` means there was nothing to push.
  */
 export async function pushWip(o: WipOptions): Promise<WipResult> {
-  const none = (reason: string): WipResult => ({ pushed: false, commit: null, ref: null, reason });
+  const none = (reason: string): WipResult => ({
+    pushed: false,
+    commit: null,
+    ref: null,
+    reason,
+    leftOut: false,
+  });
   const running = await agentNotStopped(o);
   if (running !== undefined)
     return none(
@@ -703,7 +757,13 @@ export async function pushWip(o: WipOptions): Promise<WipResult> {
     return pushFrom(o, temp);
   } catch (e) {
     if (e instanceof NothingToPush)
-      return { pushed: true, commit: null, ref: null, reason: e.leftOut };
+      return {
+        pushed: true,
+        commit: null,
+        ref: null,
+        reason: e.leftOut,
+        leftOut: e.leftOut !== null,
+      };
     if (e instanceof WipRefused) return none(e.message);
     return none(`could not commit the work of ${o.branch}: ${firstLine(e)}`);
   } finally {
@@ -729,7 +789,6 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   const g = pushGit(o, temp);
   const tip = originTip(g, `refs/heads/${o.branch}`);
   const { parent, onBranch } = chooseParent(g, o, workBase(g, o, worktree, tip), tip);
-  const target = onBranch ? o.branch : wipRef(o.runId, o.branch);
   const made: Made = worktree
     ? commitWorktree(g, o, worktree, parent)
     : { commit: parent, leftOut: null };
@@ -737,16 +796,28 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   if (commit === undefined) throw new NothingToPush();
   const dirty = commit !== parent;
   if (!dirty && addsNothing(g, o, commit, tip, onBranch)) throw new NothingToPush(leftOut);
+  const target = onBranch ? { ref: o.branch, there: false } : freeWipRef(g, o, commit);
+  const result: WipResult = {
+    pushed: true,
+    commit: dirty ? commit : null,
+    ref: target.ref,
+    reason: leftOut,
+    leftOut: leftOut !== null,
+  };
+  if (target.there) return result;
   o.beforePush?.();
   try {
-    g.remote("push", "--quiet", g.url, `${commit}:refs/heads/${target}`);
+    g.remote("push", "--quiet", g.url, `${commit}:refs/heads/${target.ref}`);
   } catch (e) {
-    throw new WipRefused(`git push of ${target} failed: ${firstLine(e)}`);
+    throw new WipRefused(`git push of ${target.ref} failed: ${firstLine(e)}`);
   }
-  if (dirty && worktree && o.trustedWorktree === true && onBranch)
-    followPushed(g, o, worktree, commit, parent as string);
-  return { pushed: true, commit: dirty ? commit : null, ref: target, reason: leftOut };
+  if (!(dirty && worktree && o.trustedWorktree === true && onBranch)) return result;
+  const behind = followPushed(g, o, worktree, commit, parent as string);
+  return behind === undefined ? result : { ...result, reason: joinReasons(leftOut, behind) };
 }
+
+const joinReasons = (...reasons: (string | null)[]): string =>
+  reasons.filter((reason) => reason !== null).join("; ");
 
 /** Host mode: the worktree's own git, its branch is the pushed commit, its files already are. */
 function followPushed(
@@ -755,11 +826,16 @@ function followPushed(
   worktree: string,
   commit: string,
   parent: string,
-): void {
+): string | undefined {
   const own = { ...g.hostEnv, ...IDENTITY };
-  g.exec(["fetch", "--quiet", "--no-tags", g.gitDir, commit], o.hostRepo, own);
-  g.exec(["update-ref", `refs/heads/${o.branch}`, commit, parent], o.hostRepo, own);
-  g.exec(["reset", "--quiet"], worktree, own);
+  try {
+    g.exec(["fetch", "--quiet", "--no-tags", g.gitDir, commit], o.hostRepo, own);
+    g.exec(["update-ref", `refs/heads/${o.branch}`, commit, parent], o.hostRepo, own);
+    g.exec(["reset", "--quiet"], worktree, own);
+    return undefined;
+  } catch (e) {
+    return `pushed, but the worktree's branch ${o.branch} was not moved to the pushed commit: ${firstLine(e)}`;
+  }
 }
 
 /** Why the changed files are more than the commit may hold, or nothing. */

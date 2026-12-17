@@ -17,5 +17,7 @@
   "blockFailed": [],
   "account": null,
   "harnessUpdatePending": false,
-  "wip": null
+  "wip": null,
+  "cause": null,
+  "machineRestarted": false
 }

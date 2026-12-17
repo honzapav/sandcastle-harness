@@ -34,8 +34,11 @@
     "pushed": false,
     "commit": null,
     "ref": null,
-    "reason": "the worktree of backlog/issue-14 holds a git dir of its own (sub/.git)"
+    "reason": "the worktree of backlog/issue-14 holds a git dir of its own (sub/.git)",
+    "leftOut": false
   },
+  "cause": null,
+  "machineRestarted": null,
   "cleanup": {
     "removed": [],
     "left": [

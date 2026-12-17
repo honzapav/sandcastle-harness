@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { type Boot, startedBeforeBoot } from "../boot.mts";
 import { type Liveness, RESOURCES_FILE } from "../cleanup.mts";
 import type { RunPaths } from "../run-dir.mts";
 import { DEFAULT_RUN_ID } from "../run-id.mts";
@@ -40,6 +41,8 @@ export interface StatusDeps {
   liveness: () => Liveness;
   /** Whether the recorded process is still that process (update-lock.mts, sameProcessAlive). */
   processAlive: (record: { pid: number; started?: string }) => boolean;
+  /** When the machine last booted (boot.mts). */
+  boot: Boot;
   now?: () => number;
 }
 
@@ -69,6 +72,9 @@ export function runStatus(deps: StatusDeps): RunStatus {
       ...result,
       changedFilesTruncated: result.changedFilesTruncated === true,
       harnessUpdatePending: readUpdatePending(repoRoot),
+      cause: result.state === "failed" ? "error" : null,
+      // The run ended by itself: a later restart says nothing of it.
+      machineRestarted: null,
     };
   const base = emptyStatus(paths.runId, readUpdatePending(repoRoot));
   const state = restarting ? undefined : readJsonFile<RunProgress>(file(STATE_FILE));
@@ -103,6 +109,8 @@ function emptyStatus(runId: string, harnessUpdatePending: boolean): RunStatus {
     account: null,
     harnessUpdatePending,
     wip: null,
+    cause: null,
+    machineRestarted: null,
   };
 }
 
@@ -121,6 +129,7 @@ function progressStatus(
     costUsd: state.costUsd ?? null,
     usage: state.usage ?? null,
     account: state.account ?? null,
+    machineRestarted: startedBeforeBoot(state.pidStartedAt, state.startedAt, deps.boot),
   };
   const pidAlive = deps.processAlive({ pid: state.pid, started: state.pidStartedAt ?? undefined });
   const stale = pidAlive && staleByPidAlone(deps, state, now);
@@ -129,6 +138,7 @@ function progressStatus(
     ...known,
     state: "failed",
     outcome: "failed",
+    cause: stale ? "pid-stale" : "supervisor-gone",
     reason: stale
       ? `The run's supervisor is on record by its pid alone (process ${state.pid}), its state is older than ${PID_ALONE_MAX_AGE_MS / 60_000} minutes and the run is not seen alive; it left no result.`
       : `The run's supervisor (process ${state.pid}) is gone and left no result.`,
@@ -159,6 +169,7 @@ function launchStatus(
     ...base,
     startedAt: launch?.launchedAt ?? null,
     branch: launch?.theme ?? null,
+    machineRestarted: startedBeforeBoot(null, launch?.launchedAt, deps.boot),
   };
   if (now.state === "alive")
     // Run r0 writes no state: its session is all there is to see.
@@ -167,15 +178,24 @@ function launchStatus(
       : { ...launched, state: "preparing", phase: "prepare" };
   // tmux could not be asked: the run may be going on, so it is not failed.
   if (now.state === "unknown")
-    return { ...launched, reason: `The state of run ${runId} is not known: ${now.reason}.` };
+    return {
+      ...launched,
+      cause: "liveness-unknown",
+      reason: `The state of run ${runId} is not known: ${now.reason}.`,
+    };
   if (launch !== undefined || leftResources(deps))
     return {
       ...launched,
       state: "failed",
       outcome: "failed",
+      cause: "launcher-gone",
       reason: `Run ${runId} was started, is not going on and left no result.`,
     };
-  return { ...base, reason: `Nothing on this machine is on record for run ${runId}.` };
+  return {
+    ...base,
+    cause: "no-record",
+    reason: `Nothing on this machine is on record for run ${runId}.`,
+  };
 }
 
 function leftResources(deps: StatusDeps): boolean {

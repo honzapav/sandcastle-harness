@@ -34,8 +34,11 @@
     "pushed": true,
     "commit": "3f9c2b7d1e4a5f60718293a4b5c6d7e8f9012345",
     "ref": "backlog/issue-14",
-    "reason": null
+    "reason": null,
+    "leftOut": false
   },
+  "cause": null,
+  "machineRestarted": null,
   "cleanup": {
     "removed": [
       "container sandcastle-shop-agent (9f2c1a7b3d4e)",

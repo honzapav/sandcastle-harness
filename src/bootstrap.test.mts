@@ -49,6 +49,29 @@ function harnessThatAdoptsLock(sandcastle: string): void {
   writeFileSync(join(src, "update-lock.mts"), "export function adoptDirLock() {}\n", "utf8");
 }
 
+/** The installed harness source by which bootstrap.sh tells that the launcher has the Dispatcher's commands. */
+function harnessWithCommands(sandcastle: string): void {
+  const src = join(
+    sandcastle,
+    "node_modules",
+    "@honzapav",
+    "sandcastle-harness",
+    "src",
+    "commands",
+  );
+  mkdirSync(src, { recursive: true });
+  writeFileSync(join(src, "run.mts"), "export {};\n", "utf8");
+}
+
+/** What the installed harness source tells bootstrap.sh about the launcher. */
+function harnessSource(
+  sandcastle: string,
+  options: { adoptsLock?: boolean; knowsCommands?: boolean },
+): void {
+  if (options.adoptsLock) harnessThatAdoptsLock(sandcastle);
+  if (options.knowsCommands) harnessWithCommands(sandcastle);
+}
+
 /** The stub npm: an install that succeeds leaves the launcher behind, one that fails leaves nothing. */
 function npmStub(root: string, log: string, installs: boolean | undefined): string {
   const said = `echo "npm $*$(ls "$3/logs/update-lock" | grep -v '^tmp-' | tr '\\n' ' ' | sed 's/^/ lock: /; s/ $//')" >> ${log}`;
@@ -63,6 +86,8 @@ function repo(options: {
   installs?: boolean;
   /** The installed harness takes an update lock handed to it (update-lock.mts has adoptDirLock). */
   adoptsLock?: boolean;
+  /** The installed harness has the Dispatcher's commands (src/commands/run.mts). */
+  knowsCommands?: boolean;
 }): Repo {
   const root = mkdtempSync(join(tmpdir(), "bootstrap-"));
   const sandcastle = join(root, ".sandcastle");
@@ -72,7 +97,7 @@ function repo(options: {
   const log = join(root, "log.txt");
   // The launcher also says which update lock it was handed, when it was.
   const launcherBody = `#!/bin/sh\necho "launcher $*\${SANDCASTLE_UPDATE_LOCK:+ lock=$SANDCASTLE_UPDATE_LOCK}" >> ${log}\n`;
-  if (options.adoptsLock) harnessThatAdoptsLock(sandcastle);
+  harnessSource(sandcastle, options);
 
   copyFileSync(TEMPLATE, join(sandcastle, "bootstrap.sh"));
   writeFileSync(join(sandcastle, "package.json"), "{}", "utf8");
@@ -300,7 +325,7 @@ test("a start of a run leaves a pending note before the lock wait, as the launch
 
 /** A repo whose launcher logs its own pid and the pending notes it finds. */
 function repoThatShowsNotes(): { fixture: Repo; starts: string } {
-  const fixture = repo({ launcher: true });
+  const fixture = repo({ launcher: true, knowsCommands: true });
   const starts = join(dirname(fixture.lock), "starts");
   const launcher = join(dirname(fixture.lock), "..", "node_modules", ".bin", "sandcastle-loop");
   executable(
@@ -366,4 +391,178 @@ test("the Dispatcher's run notes the run it names, wherever its flags are; a val
   // The value of --run is no command either.
   assert.equal(run(fixture, ["stop", "--run", "start"]).status, 0);
   assert.equal(existsSync(starts), false);
+});
+
+// The Dispatcher's commands: stdout is one JSON object, also when bootstrap.sh
+// itself refuses or fails, and reading commands never wait for an update.
+
+type BootError = { reason: string; message: string; retryable: boolean };
+
+/** The error of the one JSON object on stdout; throws when there is none. */
+function errorOut(stdout: string): BootError {
+  const reply = jsonOut(stdout);
+  assert.ok(reply.error, stdout);
+  return reply.error as BootError;
+}
+
+/** The one JSON object on stdout; throws when stdout is anything else. */
+function jsonOut(stdout: string): {
+  error?: { reason: string; message: string; retryable: boolean };
+} {
+  const lines = stdout.trim().split("\n");
+  assert.equal(lines.length, 1, stdout);
+  return JSON.parse(lines[0] as string);
+}
+
+const READING = [
+  ["themes", "--json"],
+  ["status", "--run", "r5", "--json"],
+  ["--json", "stop", "--run", "r5"],
+  ["cleanup", "--run", "r5", "--json"],
+];
+
+test("reading commands with a harness installed run on it at once, also while another start holds the update lock", () => {
+  const fixture = repo({ launcher: true, knowsCommands: true });
+  const held = acquireDirLock(fixture.lock);
+  try {
+    for (const args of READING) {
+      const started = Date.now();
+      const result = spawnSync("bash", [fixture.bootstrap, ...args], {
+        encoding: "utf8",
+        env: { ...fixture.env, SANDCASTLE_LOCK_WAIT_SECONDS: "30" },
+        timeout: 20_000,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(Date.now() - started < 10_000, args.join(" "));
+    }
+    assert.deepEqual(
+      logLines(fixture.log),
+      READING.map((args) => `launcher ${args.join(" ")}`),
+    );
+  } finally {
+    held();
+  }
+});
+
+test("a JSON command that cannot get the update lock: exit 75 and one JSON error update-in-progress on stdout", () => {
+  for (const [options, args] of [
+    // Nothing installed yet: the install needs the lock.
+    [{ installs: true }, ["status", "--run", "r5", "--json"]],
+    [
+      { launcher: true, knowsCommands: true },
+      ["run", "--theme", "backlog/issue-4", "--run-id", "r5"],
+    ],
+  ] as const) {
+    const fixture = repo(options);
+    const held = acquireDirLock(fixture.lock);
+    try {
+      const result = spawnSync("bash", [fixture.bootstrap, ...args], {
+        encoding: "utf8",
+        env: { ...fixture.env, SANDCASTLE_LOCK_WAIT_SECONDS: "1" },
+      });
+      assert.equal(result.status, 75, result.stderr);
+      const error = errorOut(result.stdout);
+      assert.equal(error.reason, "update-in-progress");
+      assert.equal(error.retryable, true);
+      assert.match(error.message, /did not come free/);
+      assert.deepEqual(logLines(fixture.log), []);
+    } finally {
+      held();
+    }
+  }
+  // Without --json the refusal is for a human: nothing on stdout.
+  const plain = repo({ launcher: true });
+  const held = acquireDirLock(plain.lock);
+  try {
+    const result = spawnSync("bash", [plain.bootstrap, "start"], {
+      encoding: "utf8",
+      env: { ...plain.env, SANDCASTLE_LOCK_WAIT_SECONDS: "1" },
+    });
+    assert.equal(result.status, 75);
+    assert.equal(result.stdout, "");
+  } finally {
+    held();
+  }
+});
+
+test("a failed install in a JSON command: exit 1 and one JSON error install-failed", () => {
+  // npm fails.
+  const failing = repo({ lockfile: true });
+  executable(join(failing.bootstrap, "..", "..", "bin", "npm"), "#!/bin/sh\nexit 7\n");
+  const failed = run(failing, ["status", "--run", "r5", "--json"]);
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(errorOut(failed.stdout).reason, "install-failed");
+  assert.match(errorOut(failed.stdout).message, /exit 7/);
+  // npm succeeds and leaves no launcher.
+  const empty = repo({ lockfile: true });
+  const result = run(empty, ["themes", "--json"]);
+  assert.equal(result.status, 1, result.stderr);
+  const error = errorOut(result.stdout);
+  assert.equal(error.reason, "install-failed");
+  assert.equal(error.retryable, false);
+});
+
+test("no node on the machine in a JSON command: exit 1 and one JSON error node-missing", (t) => {
+  // bootstrap.sh adds Homebrew's and /usr/local's bin to PATH: a node there is found.
+  if (["/opt/homebrew/bin/npm", "/usr/local/bin/npm"].some((path) => existsSync(path)))
+    return t.skip("this machine has npm where bootstrap.sh looks for it");
+  const fixture = repo({ launcher: true, knowsCommands: true });
+  const result = spawnSync("bash", [fixture.bootstrap, "themes", "--json"], {
+    encoding: "utf8",
+    env: { PATH: NODELESS_PATH, HOME: dirname(fixture.lock) },
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(errorOut(result.stdout).reason, "node-missing");
+});
+
+/** `boot_fail` of the template on its own, after `boot_args` of the arguments. */
+function bootFail(args: string[], message: string) {
+  const script = readFileSync(TEMPLATE, "utf8");
+  const fns = script.slice(script.indexOf('BOOT_COMMAND=""'), script.indexOf('boot_args "$@"'));
+  return spawnSync(
+    "bash",
+    [
+      "-c",
+      `set -euo pipefail\n${fns}\nboot_args "$@"\nboot_fail node-missing "$MESSAGE" false 1`,
+      "bash",
+      ...args,
+    ],
+    { encoding: "utf8", env: { MESSAGE: message, PATH: NODELESS_PATH } },
+  );
+}
+
+test("the error object of bootstrap.sh is valid JSON whatever the message holds, and only for JSON commands", () => {
+  const message = 'path "C:\\x"\tand\na line';
+  const json = bootFail(["--theme", "start", "run", "--run-id", "r5"], message);
+  assert.equal(json.status, 1);
+  assert.deepEqual(jsonOut(json.stdout), {
+    schema: 1,
+    error: { reason: "node-missing", message: 'path "C:\\x" and a line', retryable: false },
+  });
+  for (const args of [["start"], ["run"], ["status", "--run", "r5"], ["check", "--json"]])
+    assert.equal(bootFail(args, message).stdout, "", args.join(" "));
+});
+
+test("a JSON command is not handed to a harness from before the Dispatcher's commands: exit 1, harness-too-old, the launcher never runs", () => {
+  const fixture = repo({ launcher: true });
+  const pkg = join(dirname(fixture.lock), "..", "node_modules", "@honzapav", "sandcastle-harness");
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, "package.json"), '{\n  "name": "x",\n  "version": "0.33.3"\n}\n');
+  for (const args of [
+    ["run", "--theme", "backlog/issue-4", "--run-id", "r5"],
+    ["themes", "--json"],
+    ["status", "--run", "r5", "--json"],
+    ["stop", "--run", "r5", "--json"],
+  ]) {
+    const result = run(fixture, args);
+    assert.equal(result.status, 1, result.stderr);
+    const error = errorOut(result.stdout);
+    assert.equal(error.reason, "harness-too-old", args.join(" "));
+    assert.match(error.message, /v0\.33\.3/);
+  }
+  assert.deepEqual(logLines(fixture.log), []);
+  // What it always did still goes to it.
+  assert.equal(run(fixture, ["start"]).status, 0);
+  assert.equal(run(fixture, ["status"]).status, 0);
+  assert.deepEqual(logLines(fixture.log), ["launcher start", "launcher status"]);
 });

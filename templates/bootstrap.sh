@@ -7,9 +7,58 @@
 #
 # Exit 75: another start of this repo holds the update lock and did not let
 # go in time. Nothing was changed; run the same command again.
+#
+# The Dispatcher's commands (`run --theme`, and `themes`, `status`, `stop`,
+# `cleanup` with `--json`) print one JSON object on stdout and nothing else
+# there, also when this script refuses or fails before the launcher:
+# `{"schema":1,"error":{"reason":…,"message":…,"retryable":…}}` with reason
+# `update-in-progress` (exit 75), `update-lock-failed`, `node-missing`,
+# `install-failed` or `harness-too-old` (exit 1).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The command (the first argument that is no flag and no flag's value) and
+# whether stdout is one JSON object, as the launcher decides it
+# (commands/run.mts, invocation): `run` with arguments always, `themes`,
+# `status`, `stop` and `cleanup` with `--json`. A bare `run` is the session of
+# an older launcher's loop.
+BOOT_COMMAND=""
+BOOT_JSON=""
+boot_args() {
+  local arg value="" json="" count=0
+  for arg in "$@"; do
+    count=$((count + 1))
+    if [[ -n "$value" ]]; then
+      value=""
+    elif [[ "$arg" == --run-id || "$arg" == --run || "$arg" == --theme || "$arg" == --account ]]; then
+      value=1
+    elif [[ "$arg" == --json ]]; then
+      json=1
+    elif [[ "$arg" != --* && -z "$BOOT_COMMAND" ]]; then
+      BOOT_COMMAND="$arg"
+    fi
+  done
+  case "$BOOT_COMMAND" in
+    run) if ((count > 1)); then BOOT_JSON=1; fi ;;
+    themes | status | stop | cleanup) BOOT_JSON="$json" ;;
+  esac
+}
+
+# Ends the script: the message on stderr and, for a JSON command, the error
+# object on stdout. $1 reason, $2 message, $3 retryable (true/false), $4 exit code.
+boot_fail() {
+  local message
+  echo "$2" >&2
+  if [[ -n "$BOOT_JSON" ]]; then
+    message="$(printf '%s' "$2" | tr '\n\t\r' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf '{"schema":1,"error":{"reason":"%s","message":"%s","retryable":%s}}\n' \
+      "$1" "$message" "$3"
+  fi
+  exit "$4"
+}
+
+boot_args "$@"
 
 # nvm is not on PATH in non-interactive shells (ssh, tmux): pick the newest
 # installed node, otherwise npm is not found.
@@ -24,8 +73,7 @@ fi
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin"
 
 if ! command -v npm >/dev/null 2>&1; then
-  echo "No node/npm found (PATH and ~/.nvm/versions/node/*/bin); install node 22+ on this machine." >&2
-  exit 1
+  boot_fail node-missing "No node/npm found (PATH and ~/.nvm/versions/node/*/bin); install node 22+ on this machine." false 1
 fi
 
 # Several runs of one repo are started at once. The launcher replaces the
@@ -107,8 +155,7 @@ lock_acquire() {
         announced=1
       fi
       if (($(date +%s) >= deadline)); then
-        echo "$LOCK_DIR is held by process $holder and did not come free in $LOCK_WAIT_SECONDS s. Nothing was changed; start again later (exit 75)." >&2
-        exit 75
+        boot_fail update-in-progress "$LOCK_DIR is held by process $holder and did not come free in $LOCK_WAIT_SECONDS s. Nothing was changed; start again later (exit 75)." true 75
       fi
       sleep 0.2
       continue
@@ -134,8 +181,7 @@ lock_acquire() {
       # else (no hard links here, no permission) will not pass by itself.
       if [[ ! -e "$LOCK_DIR/$n.json" ]]; then
         if (($(date +%s) >= deadline)); then
-          echo "The lock file $LOCK_DIR/$n.json could not be created in $LOCK_WAIT_SECONDS s: $failure" >&2
-          exit 1
+          boot_fail update-lock-failed "The lock file $LOCK_DIR/$n.json could not be created in $LOCK_WAIT_SECONDS s: $failure" false 1
         fi
         sleep 0.2
       fi
@@ -216,12 +262,37 @@ pending_remove() {
   PENDING_FILE=""
 }
 
+LAUNCHER="$HERE/node_modules/.bin/sandcastle-loop"
+HARNESS="$HERE/node_modules/@honzapav/sandcastle-harness"
+
+# Before the hand-over: to a harness from before the Dispatcher's commands
+# `run` is the supervisor's own command, and `run --theme …` would start a
+# supervisor in the caller's foreground. Nothing is handed to it.
+guard_dispatcher() {
+  local version
+  case "$BOOT_COMMAND" in run | themes | status | stop) ;; *) return 0 ;; esac
+  if [[ -z "$BOOT_JSON" || -f "$HARNESS/src/commands/run.mts" ]]; then return 0; fi
+  version="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$HARNESS/package.json" 2>/dev/null | head -1)"
+  boot_fail harness-too-old "The harness this repo installs (v${version:-unknown}) is from before the Dispatcher's commands (v0.34.0); nothing was started. Pin a newer harness in .sandcastle/package.json." false 1
+}
+
+# Reading commands with a harness installed run on it as it is: they do not
+# wait for another start's update (a `stop` must not wait for its `npm ci`).
+# The launcher takes no update lock for them either.
+case "$BOOT_COMMAND" in
+  themes | status | stop | cleanup)
+    if [[ -x "$LAUNCHER" ]]; then
+      guard_dispatcher
+      exec "$LAUNCHER" "$@"
+    fi
+    ;;
+esac
+
 pending_mark "$@"
 trap pending_remove EXIT
 lock_acquire
 trap 'lock_release; pending_remove' EXIT
 
-LAUNCHER="$HERE/node_modules/.bin/sandcastle-loop"
 if [[ ! -x "$LAUNCHER" ]]; then
   # A repo that holds the harness on one version commits a lockfile and gets
   # exactly that (npm ci). Every other repo has no lockfile: package.json
@@ -230,21 +301,21 @@ if [[ ! -x "$LAUNCHER" ]]; then
   # npm's output goes to stderr: stdout is the launcher's alone (the
   # Dispatcher's commands print one JSON object there).
   if [[ -f "$HERE/package-lock.json" ]]; then
-    npm ci --prefix "$HERE" >&2
+    npm ci --prefix "$HERE" >&2 || boot_fail install-failed "npm ci in $HERE failed (exit $?); check .sandcastle/package-lock.json and the git credentials for the harness repo." false 1
   else
-    npm install --prefix "$HERE" --no-package-lock >&2
+    npm install --prefix "$HERE" --no-package-lock >&2 || boot_fail install-failed "npm install in $HERE failed (exit $?); check .sandcastle/package.json and the git credentials for the harness repo." false 1
   fi
 fi
 if [[ ! -x "$LAUNCHER" ]]; then
-  echo "Harness install did not produce $LAUNCHER; check .sandcastle/package.json and the git credentials for the harness repo." >&2
-  exit 1
+  boot_fail install-failed "Harness install did not produce $LAUNCHER; check .sandcastle/package.json and the git credentials for the harness repo." false 1
 fi
+guard_dispatcher
 
 # The launcher goes on under the lock taken here (this process becomes it, so
 # the holder on record stays right) and lets go of it itself. A harness from
 # before the lock could be handed over would wait for it instead: for that
 # one it is let go here.
-if grep -q adoptDirLock "$HERE/node_modules/@honzapav/sandcastle-harness/src/update-lock.mts" 2>/dev/null; then
+if grep -q adoptDirLock "$HARNESS/src/update-lock.mts" 2>/dev/null; then
   export SANDCASTLE_UPDATE_LOCK="$LOCK_GENERATION"
   trap - EXIT
 else

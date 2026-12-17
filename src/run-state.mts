@@ -28,6 +28,8 @@ export interface StartMarker {
   /** When the launcher started (`ps -o lstart=`); absent when ps could not say. */
   started?: string;
   at: string;
+  /** The theme a `run` of the Dispatcher starts the run on: known from the start on, before any launch record. */
+  theme?: string;
 }
 
 export interface ProcessProbe {
@@ -56,7 +58,7 @@ function readMarker(path: string): StartMarker | undefined {
 export function writeStartMarker(
   repoRoot: string,
   runId: string,
-  options: { pid?: number; startedAt?: (pid: number) => string | undefined } = {},
+  options: { pid?: number; startedAt?: (pid: number) => string | undefined; theme?: string } = {},
 ): () => void {
   const pid = options.pid ?? process.pid;
   const started = (options.startedAt ?? processStartedAt)(pid);
@@ -66,6 +68,7 @@ export function writeStartMarker(
     pid,
     ...(started === undefined ? {} : { started }),
     at: new Date().toISOString(),
+    ...(options.theme === undefined ? {} : { theme: options.theme }),
   };
   mkdirSync(join(repoRoot, STARTS_DIR), { recursive: true });
   // Written aside and renamed in, so a reader never sees half of it.
@@ -89,6 +92,20 @@ export function liveStartMarker(
   return sameProcessAlive(marker, probe.alive ?? processAlive, probe.startedAt ?? processStartedAt)
     ? marker
     : undefined;
+}
+
+/**
+ * The theme of a run that is being started: `live` when a start of it is
+ * going on, and then the theme its marker names (none for a `start`). While
+ * it is live, what an earlier run of the id left on record is not its theme.
+ */
+export function startingTheme(
+  repoRoot: string,
+  runId: string,
+  probe: ProcessProbe = {},
+): { live: boolean; theme: string | undefined } {
+  const marker = liveStartMarker(repoRoot, runId, probe);
+  return { live: marker !== undefined, theme: marker?.theme };
 }
 
 /** Run ids in the order of their numbers. */

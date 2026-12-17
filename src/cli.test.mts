@@ -469,9 +469,12 @@ test("status of a run whose supervisor is gone without a result: failed, never w
   writeFileSync(join(logs, "state.json"), JSON.stringify(state));
   const result = dispatch(root, ["status", "--run", "r29", "--json"]);
   assert.equal(result.status, 0, result.stderr);
+  // Whether the machine booted since the run started depends on this machine.
+  assert.equal(typeof result.reply?.machineRestarted, "boolean");
   assert.deepEqual(result.reply, {
     ...contract("status-failed"),
     reason: `The run's supervisor (process ${2 ** 30}) is gone and left no result.`,
+    machineRestarted: result.reply?.machineRestarted,
   });
 });
 
@@ -505,6 +508,7 @@ test("themes --json: one JSON object from four gh calls, and nothing written", (
       workable: true,
       wait: null,
       activeRun: null,
+      missingPredecessors: [],
     },
   ]);
   assert.equal(reply.incomplete, false);
@@ -685,7 +689,7 @@ test("run on a theme another run is working, or while an old-style loop is alive
     join(logs, "launch.json"),
     JSON.stringify({ schema: 1, runId: "r4", theme: "backlog/issue-14", account: null }),
   );
-  const unmark = writeStartMarker(root, "r4");
+  const unmark = writeStartMarker(root, "r4", { theme: "backlog/issue-14" });
   try {
     const same = dispatch(root, ["run", "--theme", "backlog/issue-14", "--run-id", "r5"]);
     assert.equal(same.status, 75, same.stderr);
@@ -709,6 +713,43 @@ test("run on a theme another run is working, or while an old-style loop is alive
     assert.ok(!existsSync(join(root, ".sandcastle/logs/runs/r5")));
   } finally {
     unmarkLoop();
+  }
+});
+
+/** The themes `themes --json` names a run for, with that run. */
+function activeThemesOf(root: string): [string, string][] {
+  const reply = dispatch(root, ["themes", "--json"]).reply as {
+    themes: { branch: string; activeRun: string | null }[];
+  };
+  return reply.themes
+    .filter((theme) => theme.activeRun !== null)
+    .map((theme) => [theme.branch, theme.activeRun as string]);
+}
+
+test("a run on a theme while another run of it is in its start, before any launch record: exit 75, theme-active", () => {
+  const root = repo(dispatched);
+  // The other start holds its start marker, which names its theme; its launch record is not written yet.
+  const unmark = writeStartMarker(root, "r4", { theme: "backlog/issue-14" });
+  // A reused run id: its old launch record names the theme, its new start another.
+  const logs = join(root, ".sandcastle/logs/runs/r6");
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(
+    join(logs, "launch.json"),
+    JSON.stringify({ schema: 1, runId: "r6", theme: "backlog/issue-9", account: null }),
+  );
+  const unmarkReused = writeStartMarker(root, "r6", { theme: "backlog/issue-21" });
+  try {
+    const same = dispatch(root, ["run", "--theme", "backlog/issue-14", "--run-id", "r5"]);
+    assert.equal(same.status, 75, same.stderr);
+    assert.equal(errorOf(same.reply).reason, "theme-active");
+    assert.ok(!existsSync(join(root, ".sandcastle/logs/runs/r5")));
+    assert.deepEqual(activeThemesOf(root), [["backlog/issue-14", "r4"]]);
+    // The reused id's old theme is nobody's now.
+    const old = dispatch(root, ["run", "--theme", "backlog/issue-9", "--run-id", "r7"]);
+    assert.doesNotMatch(JSON.stringify(old.reply), /theme-active/, old.stderr);
+  } finally {
+    unmark();
+    unmarkReused();
   }
 });
 
@@ -767,6 +808,17 @@ test("run handed over to a harness from before the Dispatcher's commands: a JSON
   assert.equal(reply.error.retryable, false);
   assert.ok(!existsSync(marker), "the old harness was not started");
   assert.ok(!existsSync(join(result.root, ".sandcastle/logs/runs/r5/launch.json")));
+});
+
+test("run handed over to a launcher that a signal ends after it answered: its answer stays the only JSON object", async () => {
+  const result = await runHandedOver((harness) => {
+    writeFileSync(
+      join(harness, "bin", "sandcastle-loop"),
+      `#!/bin/sh\necho '{"schema":1,"runId":"r5"}'\nkill -9 $$\n`,
+    );
+  });
+  assert.equal(result.code, 1, result.err);
+  assert.deepEqual(result.out.trim().split("\n"), ['{"schema":1,"runId":"r5"}']);
 });
 
 test("run handed over to a launcher that a signal ends: still one JSON error on stdout", async () => {

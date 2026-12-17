@@ -27,7 +27,8 @@
       "openPr": 31,
       "workable": true,
       "wait": null,
-      "activeRun": null
+      "activeRun": null,
+      "missingPredecessors": []
     },
     {
       "branch": "backlog/issue-14",
@@ -44,7 +45,8 @@
       "openPr": null,
       "workable": false,
       "wait": "#14 waits for #12 (open)",
-      "activeRun": null
+      "activeRun": null,
+      "missingPredecessors": []
     },
     {
       "branch": "backlog/issue-15",
@@ -61,7 +63,8 @@
       "openPr": null,
       "workable": true,
       "wait": null,
-      "activeRun": null
+      "activeRun": null,
+      "missingPredecessors": []
     }
   ]
 }

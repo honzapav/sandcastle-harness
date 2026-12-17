@@ -159,20 +159,54 @@ test("a predecessor outside the ready list costs one more call, for all of them 
   );
 });
 
-test("a predecessor number that names nothing fails the call; the states gh still printed count, the missing one is unknown", () => {
+test("a predecessor number that names nothing is no dependency: the theme does not wait for it and says so", () => {
   const ready = [
     issue(20, "A", ["ready-for-agent"], "2026-12-16T08:00:00Z", "Depends on: #7, #999"),
   ];
+  // gh fails the call when one number names nothing, and still prints the rest and why.
   const partial = Object.assign(new Error("gh: Could not resolve to an issue"), {
-    stdout: JSON.stringify({ data: { repository: { i7: { state: "OPEN" }, i999: null } } }),
+    stdout: JSON.stringify({
+      data: { repository: { i7: { state: "OPEN" }, i999: null } },
+      errors: [{ type: "NOT_FOUND", path: ["repository", "i999"], message: "Could not resolve" }],
+    }),
   });
   const { gh } = fakeGh({ ready, tracking: [], prs: [], states: partial });
   const reply = readThemes(config, gh, "0.34.0");
   assert.deepEqual(
-    reply.themes.map((theme) => [theme.workable, theme.wait]),
-    [[false, "#20 waits for #7 (open); predecessor state unknown"]],
+    reply.themes.map((theme) => [theme.workable, theme.wait, theme.missingPredecessors]),
+    [[false, "#20 waits for #7 (open)", [999]]],
   );
-  assert.equal(reply.incomplete, true);
+  assert.equal(reply.incomplete, false);
+  // A null GitHub does not say is missing is still unknown.
+  const silent = Object.assign(new Error("gh: something"), {
+    stdout: JSON.stringify({ data: { repository: { i7: { state: "OPEN" }, i999: null } } }),
+  });
+  const unsure = readThemes(
+    config,
+    fakeGh({ ready, tracking: [], prs: [], states: silent }).gh,
+    "0.34.0",
+  );
+  assert.deepEqual(
+    unsure.themes.map((theme) => [theme.workable, theme.wait, theme.missingPredecessors]),
+    [[false, "#20 waits for #7 (open); predecessor state unknown", []]],
+  );
+  assert.equal(unsure.incomplete, true);
+});
+
+test("trusted authors that fell back to the repo owner make the reply incomplete: issues of others are not listed", () => {
+  const untold = normalizeConfig({
+    project: "shop",
+    keychain: { claudeToken: "c", githubToken: "g" },
+  });
+  const { gh } = fakeGh({});
+  const withOwner = (args: string[]): string => {
+    if (args[0] === "repo" && args.includes("owner")) return "honzapav";
+    // The visibility cannot be read.
+    if (args[0] === "repo") throw new Error("gh: HTTP 502");
+    return gh(args);
+  };
+  assert.equal(readThemes(untold, withOwner, "0.34.0").incomplete, true);
+  assert.equal(readThemes(config, gh, "0.34.0").incomplete, false);
 });
 
 // The reviewer's reproduction (themes): a predecessor whose state could not

@@ -211,24 +211,89 @@ test("when origin's branch moved during the run, nothing of it is reverted: the 
 test("a clean worktree with everything pushed pushes nothing new", async () => {
   const r = setup();
   const before = git(r.origin, "rev-parse", BRANCH);
-  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+  assert.deepEqual(await wip(r), {
+    pushed: true,
+    commit: null,
+    ref: null,
+    reason: null,
+    leftOut: false,
+  });
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
 });
 
-test("a branch origin does not have yet is made on top of the base branch", async () => {
+test("a branch origin no longer has (deleted once its PR was merged) is not made again: the work goes to the separate branch", async () => {
   const r = setup();
   git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
   writeFileSync(join(r.worktree, "new.txt"), "new\n");
   const result = await wip(r);
-  assert.equal(result.pushed, true, result.reason ?? "");
-  assert.equal(git(r.origin, "rev-parse", `${BRANCH}^`), git(r.origin, "rev-parse", "main"));
-  assert.equal(git(r.origin, "show", `${BRANCH}:new.txt`), "new");
+  assert.equal(result.pushed, true, String(result.reason));
+  assert.equal(result.ref, WIP_REF);
+  assert.equal(git(r.origin, "for-each-ref", "--format=%(refname)", `refs/heads/${BRANCH}`), "");
+  assert.equal(git(r.origin, "rev-parse", `${WIP_REF}^`), git(r.origin, "rev-parse", "main"));
+  assert.equal(git(r.origin, "show", `${WIP_REF}:new.txt`), "new");
+  // Host mode the same, also for commits of the local branch with nothing uncommitted.
+  const h = hostSetup();
+  writeFileSync(join(h.worktree, "b.txt"), "b\n");
+  git(h.worktree, "add", "-A");
+  git(h.worktree, "commit", "--quiet", "-m", "RALPH: b");
+  const local = git(h.worktree, "rev-parse", "HEAD");
+  git(h.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
+  const hosted = await hostWip(h);
+  assert.deepEqual(hosted, {
+    pushed: true,
+    commit: null,
+    ref: WIP_REF,
+    reason: null,
+    leftOut: false,
+  });
+  assert.equal(git(h.origin, "rev-parse", WIP_REF), local);
+  assert.equal(git(h.origin, "for-each-ref", "--format=%(refname)", `refs/heads/${BRANCH}`), "");
+});
+
+test("a second push of a run's unfinished work with other content goes to a new separate branch, not over the first", async () => {
+  const r = setup();
+  git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
+  writeFileSync(join(r.worktree, "new.txt"), "first\n");
+  const first = await wip(r);
+  assert.equal(first.ref, WIP_REF, String(first.reason));
+  writeFileSync(join(r.worktree, "new.txt"), "second\n");
+  const second = await wip(r);
+  assert.equal(second.pushed, true, String(second.reason));
+  assert.equal(second.ref, `${WIP_REF}-2`);
+  assert.equal(git(r.origin, "show", `${WIP_REF}:new.txt`), "first");
+  assert.equal(git(r.origin, "show", `${WIP_REF}-2:new.txt`), "second");
+  // The same work again is already there.
+  const again = await wip(r);
+  assert.equal(again.pushed, true, String(again.reason));
+  assert.match(String(again.ref), /^sandcastle-wip\/r7\/backlog\/issue-4(-2|-3)?$/);
+});
+
+test("host mode: a worktree that cannot follow the pushed commit is still a push that happened", async () => {
+  const r = hostSetup();
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const result = await hostWip(r, {
+    // The local branch moves between the push and the update of the worktree.
+    beforePush: () => {
+      const tree = git(r.host, "rev-parse", `${BRANCH}^{tree}`);
+      const moved = git(r.host, "commit-tree", tree, "-p", BRANCH, "-m", "moved");
+      git(r.host, "update-ref", `refs/heads/${BRANCH}`, moved);
+    },
+  });
+  assert.equal(result.pushed, true, String(result.reason));
+  assert.equal(git(r.origin, "rev-parse", BRANCH), result.commit);
+  assert.match(String(result.reason), /pushed, but the worktree/);
 });
 
 test("no empty branch is made on origin when there is nothing to push", async () => {
   const r = setup();
   git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
-  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+  assert.deepEqual(await wip(r), {
+    pushed: true,
+    commit: null,
+    ref: null,
+    reason: null,
+    leftOut: false,
+  });
   assert.equal(git(r.origin, "for-each-ref", "--format=%(refname)"), "refs/heads/main");
 });
 
@@ -402,16 +467,34 @@ test("without a worktree: nothing to push when the clone's branch is what origin
   assert.match(String(ahead.reason), /no worktree.*commits.*not read/);
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
   git(r.clone, "push", "--quiet", "origin", BRANCH);
-  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+  assert.deepEqual(await wip(r), {
+    pushed: true,
+    commit: null,
+    ref: null,
+    reason: null,
+    leftOut: false,
+  });
   // The same from packed refs.
   git(r.clone, "pack-refs", "--all");
-  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+  assert.deepEqual(await wip(r), {
+    pushed: true,
+    commit: null,
+    ref: null,
+    reason: null,
+    leftOut: false,
+  });
 });
 
 test("a clone that is not there has nothing to push", async () => {
   const r = setup();
   rmSync(r.clone, { recursive: true, force: true });
-  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+  assert.deepEqual(await wip(r), {
+    pushed: true,
+    commit: null,
+    ref: null,
+    reason: null,
+    leftOut: false,
+  });
 });
 
 test("a push origin refuses leaves the branch as it was and gives the reason", async () => {
@@ -455,7 +538,13 @@ test("host mode without a worktree: the commits origin lacks still go", async ()
   git(r.worktree, "commit", "--quiet", "-m", "RALPH: b");
   const local = git(r.worktree, "rev-parse", "HEAD");
   git(r.host, "worktree", "remove", "--force", r.worktree);
-  assert.deepEqual(await hostWip(r), { pushed: true, commit: null, ref: BRANCH, reason: null });
+  assert.deepEqual(await hostWip(r), {
+    pushed: true,
+    commit: null,
+    ref: BRANCH,
+    reason: null,
+    leftOut: false,
+  });
   assert.equal(git(r.origin, "rev-parse", BRANCH), local);
   const missing = await hostWip(r, { branch: "backlog/issue-99" });
   assert.equal(missing.pushed, false);
@@ -569,6 +658,8 @@ test("a gitlink of the branch stays as it is and nothing under its path is added
   assert.equal(result.pushed, true, result.reason ?? "");
   assert.equal(result.ref, BRANCH);
   assert.match(String(result.reason), /left out.*sub/);
+  // What was left out is still only in the run's folder: the cleanup keeps it.
+  assert.equal(result.leftOut, true);
   const tree = git(r.origin, "ls-tree", "-r", BRANCH);
   assert.match(tree, new RegExp(`^160000 commit ${head}\\tsub$`, "m"));
   assert.doesNotMatch(tree, /sub\//);
@@ -581,6 +672,7 @@ test("a gitlink of the branch stays as it is and nothing under its path is added
   const quiet = await wip(clean);
   assert.equal(quiet.pushed, true, quiet.reason ?? "");
   assert.equal(quiet.reason, null);
+  assert.equal(quiet.leftOut, false);
 });
 
 test("git gets a minimal environment: no token where the worktree is read, the credential only where origin is talked to", async () => {

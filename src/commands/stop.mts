@@ -79,7 +79,7 @@ export async function stopRun(deps: StopDeps): Promise<StopReply> {
   await waitUntilOver(deps);
   const status = deps.status();
   const wip = await pushLeftWork(deps, status);
-  const keep = wip?.pushed === false ? (wip.reason ?? "the push failed") : undefined;
+  const keep = keptFor(wip);
   // A refusal (another cleanup at work, the run started again) is the caller's to repeat.
   const cleaned = await deps.cleanup(keep);
   return {
@@ -138,6 +138,13 @@ async function waitUntilOver(deps: StopDeps): Promise<void> {
   }
 }
 
+/** Why the run's folder stays: work that is not on origin, or left out of the push, is only there. */
+function keptFor(wip: WipResult | null): string | undefined {
+  if (wip?.pushed === false) return wip.reason ?? "the push failed";
+  if (wip?.leftOut === true) return wip.reason ?? "something was left out of the push";
+  return undefined;
+}
+
 /** What is not on origin yet is pushed from here; a run nobody knows has no branch to push. */
 async function pushLeftWork(deps: StopDeps, status: RunStatus): Promise<WipResult | null> {
   if (status.wip?.pushed === true || status.branch === null || !deps.pushWip) return status.wip;
@@ -145,7 +152,7 @@ async function pushLeftWork(deps: StopDeps, status: RunStatus): Promise<WipResul
   try {
     wip = await deps.pushWip(status);
   } catch (e) {
-    wip = { pushed: false, commit: null, ref: null, reason: (e as Error).message };
+    wip = { pushed: false, commit: null, ref: null, reason: (e as Error).message, leftOut: false };
   }
   deps.recordWip?.(wip);
   deps.log?.(

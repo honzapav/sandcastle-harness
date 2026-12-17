@@ -6456,7 +6456,7 @@ for (const row of [
           backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
           pushWip: (options) => {
             pushes.push({ ...options });
-            return { pushed: true, commit: "3f9c2b7", ref: THEME_3, reason: null };
+            return { pushed: true, commit: "3f9c2b7", ref: THEME_3, reason: null, leftOut: false };
           },
           runAgent: async () => {
             if (row.requested) {
@@ -6492,7 +6492,13 @@ for (const row of [
           agentStopped: undefined,
         },
       ]);
-      assert.deepEqual(result.wip, { pushed: true, commit: "3f9c2b7", ref: THEME_3, reason: null });
+      assert.deepEqual(result.wip, {
+        pushed: true,
+        commit: "3f9c2b7",
+        ref: THEME_3,
+        reason: null,
+        leftOut: false,
+      });
     } else {
       assert.deepEqual(pushes, []);
       assert.equal(result.wip, null);
@@ -6528,7 +6534,7 @@ test("docker mode: the stopped run's clone is read only after the containers tha
         pushWip: async (options) => {
           pushes.push({ ...options });
           const reason = (await options.agentStopped?.()) ?? null;
-          return { pushed: reason === null, commit: null, ref: null, reason };
+          return { pushed: reason === null, commit: null, ref: null, reason, leftOut: false };
         },
         runAgent: async () => {
           mkdirSync(logs, { recursive: true });
@@ -6555,6 +6561,7 @@ test("docker mode: the stopped run's clone is read only after the containers tha
     commit: null,
     ref: null,
     reason: "container 3f9c2b7d1e4a is still running",
+    leftOut: false,
   });
 });
 
