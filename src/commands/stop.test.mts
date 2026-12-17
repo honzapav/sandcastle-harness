@@ -208,7 +208,11 @@ function overRun(wip: WipResult | null, attempt: WipResult, over: Partial<RunSta
       return {
         runId: "r27",
         removed: [],
-        left: keepRunDir ? [`dir .sandcastle/runs/r27: kept (${keepRunDir})`] : [],
+        left: keepRunDir
+          ? [
+              `dir .sandcastle/runs/r27: kept, the run's unfinished work was not pushed (${keepRunDir})`,
+            ]
+          : [],
         skipped: [],
       };
     },

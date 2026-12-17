@@ -1,4 +1,5 @@
-import { writeSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   CleanupArgsError,
   CleanupBusyError,
@@ -97,4 +98,47 @@ export function errorReply(
 /** The command's one line on stdout; written before the call returns, so an exit right after loses nothing. */
 export function printJson(value: unknown): void {
   writeSync(1, `${JSON.stringify(value)}\n`);
+}
+
+/** The first harness version with the Dispatcher's commands; `themes --json` names it as `minHarness`. */
+export const DISPATCHER_COMMANDS_SINCE = "0.34.0";
+
+/**
+ * Whether the launcher at `path` has the Dispatcher's commands. To one from
+ * before them `run` is the supervisor's own command: handed `run --theme …`
+ * it would start a supervisor in the caller's foreground.
+ */
+export function launcherKnowsCommands(path: string): boolean {
+  try {
+    return existsSync(join(dirname(realpathSync(path)), "..", "src", "commands", "run.mts"));
+  } catch {
+    return false;
+  }
+}
+
+/** The version of the harness the launcher at `path` belongs to, or "unknown". */
+export function launcherVersion(path: string): string {
+  try {
+    const file = join(dirname(realpathSync(path)), "..", "package.json");
+    const version = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version;
+    return typeof version === "string" ? version : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** The repo pins a harness from before the Dispatcher's commands: nothing is handed over to it. */
+export function harnessTooOld(version: string): CommandError {
+  return new CommandError(
+    "harness-too-old",
+    `The harness this repo installs (v${version}) is from before the Dispatcher's commands (v${DISPATCHER_COMMANDS_SINCE}); nothing was started. Pin a newer harness in .sandcastle/package.json.`,
+  );
+}
+
+/** The launcher the call was handed over to ended without an exit status. */
+export function handOverEnded(signal: string | null): CommandError {
+  return new CommandError(
+    "handover-failed",
+    `The harness this call was handed over to was ended by ${signal ?? "a signal"} before it answered.`,
+  );
 }

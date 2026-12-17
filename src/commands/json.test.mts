@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { CleanupBusyError, LivenessUnknownError, RunAliveError } from "../cleanup.mts";
 import { ConfigError } from "../config.mts";
@@ -8,7 +10,15 @@ import { RunIdError } from "../run-id.mts";
 import { RunPortsError } from "../run-ports.mts";
 import { RetryableStartError } from "../start-update.mts";
 import { LockTimeoutError } from "../update-lock.mts";
-import { CommandError, describeError, errorReply } from "./json.mts";
+import {
+  CommandError,
+  DISPATCHER_COMMANDS_SINCE,
+  describeError,
+  errorReply,
+  handOverEnded,
+  harnessTooOld,
+  launcherKnowsCommands,
+} from "./json.mts";
 
 const fixture = (name: string): unknown =>
   JSON.parse(
@@ -49,4 +59,29 @@ test("every error has a reason and an exit code: 75 to repeat, 2 for the argumen
   assert.deepEqual(of(new SessionRunningError("x")), ["run-exists", 1, false]);
   assert.deepEqual(of(new Error("boom")), ["internal", 1, false]);
   assert.equal(describeError(new Error("boom")).message, "boom");
+});
+
+test("a hand-over of a JSON command goes only to a launcher that knows the commands", () => {
+  const dir = mkdtempSync(join(tmpdir(), "json-launcher-"));
+  const launcher = (name: string, commands: boolean): string => {
+    const root = join(dir, name);
+    mkdirSync(join(root, "bin"), { recursive: true });
+    mkdirSync(join(root, "src", "commands"), { recursive: true });
+    writeFileSync(join(root, "bin", "sandcastle-loop"), "#!/bin/sh\n");
+    if (commands) writeFileSync(join(root, "src", "commands", "run.mts"), "export {};\n");
+    return join(root, "bin", "sandcastle-loop");
+  };
+  assert.equal(launcherKnowsCommands(launcher("new", true)), true);
+  assert.equal(launcherKnowsCommands(launcher("old", false)), false);
+  assert.equal(launcherKnowsCommands(join(dir, "missing", "bin", "sandcastle-loop")), false);
+  const old = harnessTooOld("0.33.3");
+  assert.deepEqual([old.reason, old.exitCode, old.retryable], ["harness-too-old", 1, false]);
+  assert.match(old.message, /0\.33\.3.*0\.34\.0/);
+  assert.equal(DISPATCHER_COMMANDS_SINCE, "0.34.0");
+});
+
+test("a handed-over launcher that a signal ended is an error with a reply of its own", () => {
+  const ended = handOverEnded("SIGKILL");
+  assert.deepEqual([ended.reason, ended.exitCode], ["handover-failed", 1]);
+  assert.match(ended.message, /SIGKILL/);
 });

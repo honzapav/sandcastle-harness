@@ -152,7 +152,7 @@ test("a predecessor outside the ready list costs one more call, for all of them 
   );
 });
 
-test("a predecessor number that names nothing fails the call; the states gh still printed count", () => {
+test("a predecessor number that names nothing fails the call; the states gh still printed count, the missing one is unknown", () => {
   const ready = [
     issue(20, "A", ["ready-for-agent"], "2026-12-16T08:00:00Z", "Depends on: #7, #999"),
   ];
@@ -160,19 +160,72 @@ test("a predecessor number that names nothing fails the call; the states gh stil
     stdout: JSON.stringify({ data: { repository: { i7: { state: "OPEN" }, i999: null } } }),
   });
   const { gh } = fakeGh({ ready, tracking: [], prs: [], states: partial });
+  const reply = readThemes(config, gh, "0.34.0");
   assert.deepEqual(
-    readThemes(config, gh, "0.34.0").themes.map((theme) => [theme.workable, theme.wait]),
-    [[false, "#20 waits for #7 (open)"]],
+    reply.themes.map((theme) => [theme.workable, theme.wait]),
+    [[false, "#20 waits for #7 (open); predecessor state unknown"]],
+  );
+  assert.equal(reply.incomplete, true);
+});
+
+// The reviewer's reproduction (themes): a predecessor whose state could not
+// be read must not read as fine.
+test("a predecessor whose state gh does not give is unknown: the theme is not workable and the reply is incomplete", () => {
+  const ready = [
+    issue(20, "A", ["ready-for-agent"], "2026-12-16T08:00:00Z", "Depends on: #7"),
+    issue(21, "B", ["ready-for-agent"], "2026-12-16T08:00:00Z"),
+  ];
+  for (const states of [
+    Object.assign(new Error("network"), { stdout: "" }),
+    new Error("HTTP 502"),
+    "<html>502</html>",
+    JSON.stringify({ data: { repository: { i7: { state: "MERGED" } } } }),
+  ]) {
+    const { gh } = fakeGh({ ready, tracking: [], prs: [], states });
+    const reply = readThemes(config, gh, "0.34.0");
+    assert.deepEqual(
+      reply.themes.map((theme) => [theme.branch, theme.workable, theme.wait]),
+      [
+        ["backlog/issue-20", false, "predecessor state unknown"],
+        ["backlog/issue-21", true, null],
+      ],
+    );
+    assert.equal(reply.incomplete, true);
+  }
+  const { gh } = fakeGh({
+    ready,
+    tracking: [],
+    prs: [],
+    states: JSON.stringify({ data: { repository: { i7: { state: "CLOSED" } } } }),
+  });
+  const known = readThemes(config, gh, "0.34.0");
+  assert.equal(known.incomplete, false);
+  assert.deepEqual(
+    known.themes.map((theme) => theme.workable),
+    [true, true],
   );
 });
 
-test("a predecessor whose state gh does not give holds nothing back", () => {
-  const ready = [issue(20, "A", ["ready-for-agent"], "2026-12-16T08:00:00Z", "Depends on: #7")];
-  const { gh } = fakeGh({ ready, tracking: [], prs: [], states: new Error("HTTP 502") });
-  assert.deepEqual(
-    readThemes(config, gh, "0.34.0").themes.map((theme) => [theme.workable, theme.wait]),
-    [[true, null]],
-  );
+test("each theme says which run is working it: the run's id, r0 for an old-style loop in the clone, or nobody", () => {
+  const { gh } = fakeGh({});
+  const branches = (reply: ReturnType<typeof readThemes>) =>
+    reply.themes.map((theme) => [theme.branch, theme.activeRun]);
+  const byTheme = new Map([["backlog/issue-14", "r27"]]);
+  assert.deepEqual(branches(readThemes(config, gh, "0.34.0", { byTheme, loop: false })), [
+    ["backlog/tracking-10", null],
+    ["backlog/issue-14", "r27"],
+    ["backlog/issue-15", null],
+  ]);
+  assert.deepEqual(branches(readThemes(config, gh, "0.34.0", { byTheme, loop: true })), [
+    ["backlog/tracking-10", "r0"],
+    ["backlog/issue-14", "r27"],
+    ["backlog/issue-15", "r0"],
+  ]);
+});
+
+test("the reply names the first harness version that has these commands", () => {
+  const { gh } = fakeGh({});
+  assert.equal(readThemes(config, gh, "0.35.1").minHarness, "0.34.0");
 });
 
 test("issues or PRs that cannot be read are an error to repeat, never an empty list", () => {

@@ -1,7 +1,9 @@
 {
   "schema": 1,
   "harness": "0.34.0",
+  "minHarness": "0.34.0",
   "perRunDatabase": true,
+  "incomplete": false,
   "themes": [
     {
       "branch": "backlog/tracking-10",
@@ -24,7 +26,8 @@
       "dependsOn": [],
       "openPr": 31,
       "workable": true,
-      "wait": null
+      "wait": null,
+      "activeRun": null
     },
     {
       "branch": "backlog/issue-14",
@@ -40,7 +43,8 @@
       "dependsOn": ["backlog/tracking-10"],
       "openPr": null,
       "workable": false,
-      "wait": "#14 waits for #12 (open)"
+      "wait": "#14 waits for #12 (open)",
+      "activeRun": null
     },
     {
       "branch": "backlog/issue-15",
@@ -56,7 +60,8 @@
       "dependsOn": [],
       "openPr": null,
       "workable": true,
-      "wait": null
+      "wait": null,
+      "activeRun": null
     }
   ]
 }

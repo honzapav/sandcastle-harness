@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { Liveness } from "../cleanup.mts";
 import { runPaths } from "../run-dir.mts";
 import {
   LAUNCH_FILE,
@@ -216,4 +217,50 @@ test("when it cannot be told whether the run goes on, a run without a live super
   writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), WORKING);
   assert.equal(runStatus({ ...deps, processAlive: () => true }).state, "working");
   assert.equal(runStatus(deps).state, "failed");
+});
+
+test("a finished run's result says whether a harness update is pending now, not when the run ended", () => {
+  const result = fixture("status-pr");
+  const deps = repo(result.runId);
+  writeJsonFile(runFile(deps.repoRoot, deps.paths, RESULT_FILE), result);
+  assert.equal(runStatus(deps).harnessUpdatePending, false);
+  writeUpdatePending(deps.repoRoot, true);
+  assert.deepEqual(runStatus(deps), { ...result, harnessUpdatePending: true });
+});
+
+test("a run id that is being started again is preparing: the earlier run's result and state are not this run's", () => {
+  const result = fixture("status-pr");
+  const deps = repo(result.runId, {
+    liveness: () => ({ state: "alive", reason: "starting, launcher process 48100 has begun" }),
+  });
+  writeJsonFile(runFile(deps.repoRoot, deps.paths, RESULT_FILE), result);
+  writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), WORKING);
+  const status = runStatus(deps);
+  assert.equal(status.state, "preparing");
+  assert.equal(status.outcome, null);
+  assert.equal(status.pr, null);
+  assert.equal(status.branch, null);
+  // A session of the finished run that still stands is not a new start.
+  const over = { ...deps, liveness: (): Liveness => ({ state: "alive", reason: "tmux session" }) };
+  assert.equal(runStatus(over).state, "done");
+});
+
+test("a supervisor known by its pid alone counts as working only while its state is fresh or the run is seen alive", () => {
+  const at = Date.parse(WORKING.updatedAt);
+  const record = { ...WORKING, pidStartedAt: null };
+  const deps = repo("r27", { processAlive: () => true, now: () => at + 60_000 });
+  writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), record);
+  assert.equal(runStatus(deps).state, "working");
+  // An hour of silence: the pid may be another process by now.
+  const later = { ...deps, now: () => at + 3_600_000 };
+  const stale = runStatus(later);
+  assert.equal(stale.state, "failed");
+  assert.match(stale.reason ?? "", /pid alone|not seen alive/);
+  assert.equal(
+    runStatus({ ...later, liveness: () => ({ state: "alive", reason: "tmux session" }) }).state,
+    "working",
+  );
+  // With the start time on record the process is told apart, however old the state.
+  writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), WORKING);
+  assert.equal(runStatus(later).state, "working");
 });

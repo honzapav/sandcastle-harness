@@ -4,7 +4,15 @@ import { test } from "node:test";
 import { normalizeConfig } from "../config.mts";
 import { runPaths } from "../run-dir.mts";
 import { CommandError } from "./json.mts";
-import { isSupervisorCall, parseRunArgs, runReply, takeRunFlag } from "./run.mts";
+import {
+  activeThemes,
+  commandOf,
+  isSupervisorCall,
+  parseRunArgs,
+  refuseActiveTheme,
+  runReply,
+  takeRunFlag,
+} from "./run.mts";
 
 const fixture = (name: string): unknown =>
   JSON.parse(
@@ -80,5 +88,64 @@ test("what run prints once the session is up is the contract's", () => {
       harnessUpdatePending: false,
     }),
     fixture("run"),
+  );
+});
+
+test("a theme a run is working, and any theme while an old-style loop is alive in the clone, is not started: repeat later", () => {
+  const byTheme = new Map([["backlog/issue-14", "r5"]]);
+  const again = (reason: string) => (e: unknown) =>
+    e instanceof CommandError && e.reason === reason && e.exitCode === 75 && e.retryable;
+  assert.throws(
+    () => refuseActiveTheme("backlog/issue-14", "r6", { byTheme, loop: false }),
+    again("theme-active"),
+  );
+  assert.throws(
+    () => refuseActiveTheme("backlog/issue-15", "r6", { byTheme, loop: true }),
+    again("loop-active"),
+  );
+  // Another theme goes; the run's own id is the start's to refuse (run-exists, run-starting).
+  refuseActiveTheme("backlog/issue-15", "r6", { byTheme, loop: false });
+  refuseActiveTheme("backlog/issue-14", "r5", { byTheme, loop: false });
+});
+
+test("the command is found behind flags: JSON mode does not depend on the order of the arguments", () => {
+  assert.deepEqual(commandOf(["run", "--theme", "x"]), {
+    command: "run",
+    args: ["run", "--theme", "x"],
+  });
+  assert.deepEqual(commandOf(["--json", "status", "--run", "r5"]), {
+    command: "status",
+    args: ["status", "--json", "--run", "r5"],
+  });
+  assert.deepEqual(commandOf(["--run-id", "r5", "--theme", "run", "run"]), {
+    command: "run",
+    args: ["run", "--run-id", "r5", "--theme", "run"],
+  });
+  assert.deepEqual(commandOf(["--run-id=r5", "--review-only", "start", "tempo"]), {
+    command: "start",
+    args: ["start", "--run-id=r5", "--review-only", "tempo"],
+  });
+  assert.deepEqual(commandOf(["--json"]), { command: undefined, args: ["--json"] });
+  assert.deepEqual(commandOf([]), { command: undefined, args: [] });
+});
+
+test("what is being worked comes from the live runs: each numbered run's theme from its launch record, r0 as the old-style loop", () => {
+  const themes: Record<string, string> = { r4: "backlog/issue-14", r9: "backlog/issue-15" };
+  const active = activeThemes(
+    [{ runId: "r0" }, { runId: "r4" }, { runId: "r7" }, { runId: "r9" }],
+    (runId) => themes[runId],
+  );
+  assert.equal(active.loop, true);
+  // r7 was started without a theme (`start --run-id`): it names none.
+  assert.deepEqual(
+    [...active.byTheme],
+    [
+      ["backlog/issue-14", "r4"],
+      ["backlog/issue-15", "r9"],
+    ],
+  );
+  assert.deepEqual(
+    activeThemes([], () => undefined),
+    { byTheme: new Map(), loop: false },
   );
 });

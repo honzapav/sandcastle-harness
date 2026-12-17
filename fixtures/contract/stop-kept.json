@@ -11,6 +11,7 @@
     "url": "https://github.com/acme/shop/pull/33"
   },
   "changedFiles": ["src/export/email.ts"],
+  "changedFilesTruncated": false,
   "costUsd": 2.01,
   "usage": {
     "inputTokens": 1500,
@@ -38,7 +39,7 @@
   "cleanup": {
     "removed": [],
     "left": [
-      "dir .sandcastle/runs/r27: kept (the worktree of backlog/issue-14 holds a git dir of its own (sub/.git))"
+      "dir .sandcastle/runs/r27: kept, the run's unfinished work was not pushed (the worktree of backlog/issue-14 holds a git dir of its own (sub/.git))"
     ],
     "skipped": [],
     "dockerUnavailable": false

@@ -346,3 +346,26 @@ test("the lock is passed on only to a launcher that knows how to take it", () =>
   symlinkSync(join(root, "new/bin/sandcastle-loop"), join(root, ".bin/sandcastle-loop"));
   assert.equal(launcherAdoptsLock(join(root, ".bin/sandcastle-loop")), true);
 });
+
+test("a dispatched start checks what the live runs work under the lock, before its run is marked starting", () => {
+  const seen: string[][] = [];
+  const refusal = new Error("theme-active");
+  const refused = steps({
+    activeRuns: () => [running("r4")],
+    refuseActive: (active) => {
+      seen.push(active.map((run) => run.runId));
+      throw refusal;
+    },
+  });
+  assert.throws(
+    () => updateSharedClone(refused.steps),
+    (e: unknown) => e === refusal,
+  );
+  assert.deepEqual(seen, [["r4"]]);
+  assert.ok(!refused.calls.includes("mark"));
+  assert.ok(!refused.calls.includes("pull"));
+  // Without the check a start goes as before.
+  const plain = steps({ activeRuns: () => [running("r4")] });
+  updateSharedClone(plain.steps);
+  assert.ok(plain.calls.includes("mark"));
+});

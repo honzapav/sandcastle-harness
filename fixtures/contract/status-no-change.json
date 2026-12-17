@@ -8,6 +8,7 @@
   "branch": "backlog/tracking-10",
   "pr": null,
   "changedFiles": [],
+  "changedFilesTruncated": false,
   "costUsd": 0.4102,
   "usage": {
     "inputTokens": 300,

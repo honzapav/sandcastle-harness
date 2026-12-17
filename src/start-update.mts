@@ -66,6 +66,8 @@ export interface UpdateSteps {
   activeRuns(): ActiveRun[];
   /** Makes this run visible as starting (run-state.mts). */
   markStarting(): void;
+  /** A dispatched start's own refusals over what the live runs work; throws to refuse. */
+  refuseActive?(active: ActiveRun[]): void;
   /** Fast-forwards the clone; true when HEAD moved. Calls `beforeChange` before each change. */
   checkMainTree(beforeChange: () => void): boolean;
   installState(): HarnessInstallState | null;
@@ -122,6 +124,7 @@ function refuseStart(steps: UpdateSteps, active: ActiveRun[]): void {
       `Run ${runId} is not started: this repo has hostPreStart/hostPostStop commands and perRunDatabase is false, so its runs share one stack, and the hostPostStop of one run would take it down under the other. Going on: ${describeRuns(others)}. Start again when it is over, or make the stack per run (perRunDatabase: true, see README, Runs).`,
       "shared-stack",
     );
+  steps.refuseActive?.(active);
 }
 
 export function updateSharedClone(steps: UpdateSteps): void {

@@ -18,8 +18,26 @@ import {
   runLiveness,
   writePendingStart,
 } from "./cleanup.mts";
-import { CommandError, describeError, errorReply, printJson } from "./commands/json.mts";
-import { isSupervisorCall, parseRunArgs, runReply, takeRunFlag } from "./commands/run.mts";
+import {
+  CommandError,
+  describeError,
+  errorReply,
+  handOverEnded,
+  harnessTooOld,
+  launcherKnowsCommands,
+  launcherVersion,
+  printJson,
+} from "./commands/json.mts";
+import {
+  type ActiveThemes,
+  activeThemes,
+  commandOf,
+  isSupervisorCall,
+  parseRunArgs,
+  refuseActiveTheme,
+  runReply,
+  takeRunFlag,
+} from "./commands/run.mts";
 import { runStatus, type StatusDeps, statusLines } from "./commands/status.mts";
 import { stopExitCode, stopRun } from "./commands/stop.mts";
 import { ghCli, readThemes, themeLines } from "./commands/themes.mts";
@@ -167,6 +185,11 @@ let RUN_ID = DEFAULT_RUN_ID;
 // Set when stdout is the one JSON object of a Dispatcher's command.
 let JSON_MODE = false;
 
+// The theme of a dispatched start (`run --theme`): it is refused under the
+// update lock while another run works the theme or a loop without a run id
+// is alive in the clone.
+let DISPATCHED_THEME: string | undefined;
+
 /** stdio of a child whose output the operator should see: never on stdout in JSON mode. */
 function shown(): StdioOptions {
   return JSON_MODE ? ["inherit", 2, 2] : "inherit";
@@ -292,6 +315,19 @@ function runsGoingOn(project: string | undefined) {
   return activeRuns({ repoRoot: process.cwd(), project });
 }
 
+/** The theme a numbered run was started on, from its launch record. */
+function launchedTheme(config: HarnessConfig, runId: string): string | undefined {
+  const record = readJsonFile<LaunchRecord>(
+    runFile(process.cwd(), runPaths(config.project, runId), LAUNCH_FILE),
+  );
+  return typeof record?.theme === "string" ? record.theme : undefined;
+}
+
+/** What the live runs of the clone work (commands/run.mts, activeThemes). */
+function liveThemes(config: HarnessConfig, runs = runsGoingOn(config.project)): ActiveThemes {
+  return activeThemes(runs, (runId) => launchedTheme(config, runId));
+}
+
 // What start and check do holding the update lock, with the real effects
 // (start-update.mts has the order and the reasons).
 function syncSharedClone(config: HarnessConfig, command: "start" | "check"): void {
@@ -310,6 +346,11 @@ function syncSharedClone(config: HarnessConfig, command: "start" | "check"): voi
       removeStartMarker = writeStartMarker(process.cwd(), RUN_ID);
       mkdirSync(paths(config).dir, { recursive: true });
     },
+    refuseActive:
+      DISPATCHED_THEME === undefined
+        ? undefined
+        : (active) =>
+            refuseActiveTheme(DISPATCHED_THEME as string, RUN_ID, liveThemes(config, active)),
     checkMainTree: (beforeChange) => checkMainTree(config, process.cwd(), { beforeChange }),
     // After the reinstall the running copy's package.json is the old
     // version's file; the installed one says what is there now.
@@ -401,7 +442,14 @@ function upgradeTo(source: string, version: string, installed: string): void {
 // two. A harness from before that could be passed would wait for the lock
 // instead, so for it the lock is let go first. The start marker goes: the
 // copy writes its own under the same lock.
+// A JSON command goes only to a launcher that has it: to a harness from
+// before the Dispatcher's commands `run` is the supervisor, which would start
+// in the caller's foreground and ignore the arguments.
 function handOver(launcher: string, reason: string): never {
+  if (JSON_MODE && !launcherKnowsCommands(launcher)) {
+    removeStartMarker?.();
+    throw harnessTooOld(launcherVersion(launcher));
+  }
   console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
   removeStartMarker?.();
   const lock = heldLock;
@@ -417,6 +465,8 @@ function handOver(launcher: string, reason: string): never {
   });
   // A copy that ended before it let go of the lock.
   lock?.();
+  // Killed before it answered: the reply is this launcher's to give.
+  if (rerun.status === null && JSON_MODE) throw handOverEnded(rerun.signal);
   process.exit(rerun.status ?? 1);
 }
 
@@ -673,12 +723,12 @@ async function start(
       resetHostPostStopClaim(process.cwd(), run.claim);
     },
     prepare: () => {
+      // The run's records start with this launch, whatever an earlier use
+      // of the id left (a numbered start without a theme too; r0 has none).
+      clearRunRecords(process.cwd(), run);
       mkdirSync(run.dir, { recursive: true });
       mkdirSync(run.logs, { recursive: true });
       if (!dispatched) return;
-      // The run's records start with this launch, whatever an earlier use
-      // of the id left.
-      clearRunRecords(process.cwd(), run);
       const record: LaunchRecord = {
         schema: 1,
         runId: RUN_ID,
@@ -873,7 +923,12 @@ const needsNumberedRun = (command: string): CommandError =>
 
 /** `themes [--json]`: reads GitHub, changes nothing. */
 function themes(config: HarnessConfig, rest: string[]): void {
-  const reply = readThemes(config, ghCli(process.cwd()), installedHarnessVersion());
+  const reply = readThemes(
+    config,
+    ghCli(process.cwd()),
+    installedHarnessVersion(),
+    liveThemes(config),
+  );
   if (rest.includes("--json")) printJson(reply);
   else for (const line of themeLines(reply)) console.log(line);
 }
@@ -881,6 +936,7 @@ function themes(config: HarnessConfig, rest: string[]): void {
 /** `run --theme <branch> --run-id r<number> [--account <name>]`: a start on one theme; prints JSON. */
 async function runTheme(config: HarnessConfig, rest: string[]): Promise<void> {
   const args = parseRunArgs(config, RUN_ID, rest);
+  DISPATCHED_THEME = args.theme;
   const dispatched: Dispatched = { theme: args.theme, launched: false };
   try {
     await start(config, args.account, false, dispatched);
@@ -1107,11 +1163,12 @@ const RUN_FLAG_COMMANDS = ["status", "stop"];
 const JSON_COMMANDS = ["themes", "status", "stop"];
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+  // The command first, wherever the flags were: `--json status --run r5`.
+  const { command: named, args: argv } = commandOf(process.argv.slice(2));
   const supervisor = isSupervisorCall(argv);
   JSON_MODE =
     !supervisor &&
-    (argv[0] === "run" || (JSON_COMMANDS.includes(argv[0] ?? "") && argv.includes("--json")));
+    (named === "run" || (JSON_COMMANDS.includes(named ?? "") && argv.includes("--json")));
   // In JSON mode stdout is the reply's alone (printJson writes to it directly).
   if (JSON_MODE) console.log = (...line: unknown[]) => console.error(...line);
   let taken = takeRunId(argv);

@@ -40,7 +40,11 @@ export interface StatusDeps {
   liveness: () => Liveness;
   /** Whether the recorded process is still that process (update-lock.mts, sameProcessAlive). */
   processAlive: (record: { pid: number; started?: string }) => boolean;
+  now?: () => number;
 }
+
+/** How long a state written by a supervisor known by its pid alone speaks for that pid. */
+const PID_ALONE_MAX_AGE_MS = 15 * 60_000;
 
 const STATE_OF: Record<RunPhase, RunState> = {
   prepare: "preparing",
@@ -53,8 +57,24 @@ const STATE_OF: Record<RunPhase, RunState> = {
 export function runStatus(deps: StatusDeps): RunStatus {
   const { repoRoot, paths } = deps;
   const file = (name: string): string => runFile(repoRoot, paths, name);
-  const result = readJsonFile<RunStatus>(file(RESULT_FILE));
-  if (result?.schema === SCHEMA && typeof result.state === "string") return result;
+  let live: Liveness | undefined;
+  const liveness = (): Liveness => {
+    live ??= deps.liveness();
+    return live;
+  };
+  // A launcher is starting the run id again: what an earlier run of the id
+  // left on record is not this run's.
+  const now = liveness();
+  const restarting =
+    paths.runId !== DEFAULT_RUN_ID && now.state === "alive" && now.reason.startsWith("starting");
+  const result = restarting ? undefined : readJsonFile<RunStatus>(file(RESULT_FILE));
+  // Whether an update waits is a fact of now, not of when the run ended.
+  if (result?.schema === SCHEMA && typeof result.state === "string")
+    return {
+      ...result,
+      changedFilesTruncated: result.changedFilesTruncated === true,
+      harnessUpdatePending: readUpdatePending(repoRoot),
+    };
 
   const base: RunStatus = {
     schema: SCHEMA,
@@ -66,6 +86,7 @@ export function runStatus(deps: StatusDeps): RunStatus {
     branch: null,
     pr: null,
     changedFiles: null,
+    changedFilesTruncated: false,
     costUsd: null,
     usage: null,
     outcome: null,
@@ -76,7 +97,7 @@ export function runStatus(deps: StatusDeps): RunStatus {
     harnessUpdatePending: readUpdatePending(repoRoot),
     wip: null,
   };
-  const state = readJsonFile<RunProgress>(file(STATE_FILE));
+  const state = restarting ? undefined : readJsonFile<RunProgress>(file(STATE_FILE));
   if (state && Number.isInteger(state.pid) && state.phase in STATE_OF) {
     const known: RunStatus = {
       ...base,
@@ -87,26 +108,40 @@ export function runStatus(deps: StatusDeps): RunStatus {
       usage: state.usage ?? null,
       account: state.account ?? null,
     };
-    if (deps.processAlive({ pid: state.pid, started: state.pidStartedAt ?? undefined }))
-      return { ...known, state: STATE_OF[state.phase], phase: state.phase };
+    // Without a start time on record the pid may be another process by now:
+    // it counts only while the state is fresh, or the run is seen alive.
+    const byPidAlone = typeof state.pidStartedAt !== "string" || state.pidStartedAt === "";
+    const age = (deps.now ?? Date.now)() - Date.parse(state.updatedAt ?? "");
+    const pidAlive = deps.processAlive({
+      pid: state.pid,
+      started: state.pidStartedAt ?? undefined,
+    });
+    const stale =
+      pidAlive && byPidAlone && !(age < PID_ALONE_MAX_AGE_MS) && liveness().state !== "alive";
+    if (pidAlive && !stale) return { ...known, state: STATE_OF[state.phase], phase: state.phase };
     return {
       ...known,
       state: "failed",
       outcome: "failed",
-      reason: `The run's supervisor (process ${state.pid}) is gone and left no result.`,
+      reason: stale
+        ? `The run's supervisor is on record by its pid alone (process ${state.pid}), its state is older than ${PID_ALONE_MAX_AGE_MS / 60_000} minutes and the run is not seen alive; it left no result.`
+        : `The run's supervisor (process ${state.pid}) is gone and left no result.`,
       // What the account stood at when the supervisor died says nothing of now.
       account: null,
     };
   }
 
-  const launch = readJsonFile<LaunchRecord>(file(LAUNCH_FILE));
+  // The start clears the earlier run's result and state before it writes its
+  // own launch record: while either is still there, the launch record is the
+  // earlier run's too.
+  const earlier = restarting && (existsSync(file(RESULT_FILE)) || existsSync(file(STATE_FILE)));
+  const launch = earlier ? undefined : readJsonFile<LaunchRecord>(file(LAUNCH_FILE));
   const launched: RunStatus = {
     ...base,
     startedAt: launch?.launchedAt ?? null,
     branch: launch?.theme ?? null,
   };
-  const liveness = deps.liveness();
-  if (liveness.state === "alive") {
+  if (now.state === "alive") {
     // Run r0 writes no state: its session is all there is to see.
     return paths.runId === DEFAULT_RUN_ID
       ? { ...launched, state: "working" }
@@ -116,10 +151,10 @@ export function runStatus(deps: StatusDeps): RunStatus {
     launch !== undefined ||
     (paths.runId !== DEFAULT_RUN_ID && existsSync(join(repoRoot, paths.dir, RESOURCES_FILE)));
   // tmux could not be asked: the run may be going on, so it is not failed.
-  if (liveness.state === "unknown")
+  if (now.state === "unknown")
     return {
       ...launched,
-      reason: `The state of run ${paths.runId} is not known: ${liveness.reason}.`,
+      reason: `The state of run ${paths.runId} is not known: ${now.reason}.`,
     };
   if (trace)
     return {

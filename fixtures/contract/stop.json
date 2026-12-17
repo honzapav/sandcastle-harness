@@ -11,6 +11,7 @@
     "url": "https://github.com/acme/shop/pull/33"
   },
   "changedFiles": ["src/export/email.ts"],
+  "changedFilesTruncated": false,
   "costUsd": 2.01,
   "usage": {
     "inputTokens": 1500,

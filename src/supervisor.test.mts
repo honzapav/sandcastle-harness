@@ -6417,8 +6417,14 @@ test("a run that ends its theme without a change says so: no-change, with the is
 });
 
 for (const row of [
-  { name: "asked by `stop --json`", requested: true },
-  { name: "ended any other way", requested: false },
+  { name: "asked by `stop --json`", requested: true, files: ["src/a.ts"] },
+  { name: "ended any other way", requested: false, files: ["src/a.ts"] },
+  // GitHub lists at most 300 files of a comparison.
+  {
+    name: "with more changed files than GitHub lists",
+    requested: false,
+    files: Array.from({ length: 300 }, (_, i) => `src/${i}.ts`),
+  },
 ]) {
   test(`a run stopped by a signal, ${row.name}: stopped, the unfinished work ${row.requested ? "pushed" : "left alone"}`, async () => {
     const root = makeRepoRoot();
@@ -6437,7 +6443,7 @@ for (const row of [
             [],
             [
               ["pr list --state open", "[]"],
-              [COMPARE_FILES_3, '["src/a.ts"]'],
+              [COMPARE_FILES_3, JSON.stringify(row.files)],
               [COMPARE_ISSUE_3, "1"],
             ],
           ),
@@ -6464,7 +6470,8 @@ for (const row of [
     assert.equal(result.outcome, "stopped");
     assert.equal(result.reason, "stopped by SIGTERM");
     assert.equal(result.branch, THEME_3);
-    assert.deepEqual(result.changedFiles, ["src/a.ts"]);
+    assert.deepEqual(result.changedFiles, row.files);
+    assert.equal(result.changedFilesTruncated, row.files.length >= 300);
     if (row.requested) {
       assert.deepEqual(pushes, [
         {

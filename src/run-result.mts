@@ -74,6 +74,8 @@ export interface RunStatus {
   pr: RunPr | null;
   /** Files the branch changes against the main branch; null when not read. */
   changedFiles: string[] | null;
+  /** GitHub lists at most 300 files of a comparison: true when the list may not be all of them. */
+  changedFilesTruncated: boolean;
   costUsd: number | null;
   usage: TokenUsage | null;
   outcome: RunOutcome | null;
@@ -241,6 +243,8 @@ export interface RunReport {
 }
 
 const TOUCH_EVERY_MS = 60_000;
+/** What GitHub's compare API lists at most. */
+const COMPARE_FILE_CAP = 300;
 
 /** The supervisor's side: a numbered run's state.json and result.json. Never throws. */
 export function createRunReport(
@@ -307,6 +311,7 @@ export function createRunReport(
         branch: facts.branch,
         pr: facts.pr,
         changedFiles: end.changedFiles,
+        changedFilesTruncated: (end.changedFiles?.length ?? 0) >= COMPARE_FILE_CAP,
         costUsd: facts.costUsd,
         usage: facts.usage,
         outcome,

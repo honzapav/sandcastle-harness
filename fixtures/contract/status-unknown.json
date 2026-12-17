@@ -8,6 +8,7 @@
   "branch": null,
   "pr": null,
   "changedFiles": null,
+  "changedFilesTruncated": false,
   "costUsd": null,
   "usage": null,
   "outcome": null,

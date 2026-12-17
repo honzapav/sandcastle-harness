@@ -132,3 +132,69 @@ export function runReply(o: {
     harnessUpdatePending: o.harnessUpdatePending,
   };
 }
+
+/** What is being worked in the clone: the theme of every numbered run that is alive, and whether an old-style loop (run r0) is. */
+export interface ActiveThemes {
+  /** Theme branch to the id of the run that works it. */
+  byTheme: Map<string, string>;
+  loop: boolean;
+}
+
+/**
+ * What the live runs (running, starting or stopping) work: a numbered run
+ * the theme of its launch record, run r0 any theme it finds.
+ */
+export function activeThemes(
+  runs: { runId: string }[],
+  themeOf: (runId: string) => string | undefined,
+): ActiveThemes {
+  const byTheme = new Map<string, string>();
+  let loop = false;
+  for (const { runId } of runs) {
+    if (runId === DEFAULT_RUN_ID) {
+      loop = true;
+      continue;
+    }
+    const theme = themeOf(runId);
+    if (theme !== undefined && !byTheme.has(theme)) byTheme.set(theme, runId);
+  }
+  return { byTheme, loop };
+}
+
+/**
+ * A theme is one run's at a time, and an old-style loop takes any theme it
+ * finds: both are refused to repeat later. The run's own id is the start's
+ * to refuse.
+ */
+export function refuseActiveTheme(theme: string, runId: string, active: ActiveThemes): void {
+  if (active.loop)
+    throw new CommandError(
+      "loop-active",
+      `Run ${runId} is not started: a loop without a run id (r0) is alive in this clone and takes the themes it finds. Start again when it has ended.`,
+      { retryable: true },
+    );
+  const other = active.byTheme.get(theme);
+  if (other !== undefined && other !== runId)
+    throw new CommandError(
+      "theme-active",
+      `Run ${runId} is not started: run ${other} is working ${theme}. Start again when it has ended.`,
+      { retryable: true },
+    );
+}
+
+/** Flags that take a value: what follows one is never the command. */
+const VALUE_FLAGS = ["--run-id", "--run", "--theme", "--account"];
+
+/**
+ * The command among the arguments, wherever the flags are, and the arguments
+ * with it in front: `--json status --run r5` is `status --json --run r5`.
+ */
+export function commandOf(argv: string[]): { command: string | undefined; args: string[] } {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    if (VALUE_FLAGS.includes(arg)) i++;
+    else if (!arg.startsWith("--"))
+      return { command: arg, args: [arg, ...argv.slice(0, i), ...argv.slice(i + 1)] };
+  }
+  return { command: undefined, args: argv };
+}

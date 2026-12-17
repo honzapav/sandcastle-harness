@@ -1040,7 +1040,8 @@ follows them. Call them through `bootstrap.sh`, like every other command:
 ```
 
 Each prints exactly one JSON object with `"schema": 1` on stdout, in one
-line, and nothing else there; every other line of the launcher and of the
+line, and nothing else there, also when flags come before the command
+(`--json status --run r27`); every other line of the launcher and of the
 tools it runs goes to stderr. A copy of `bootstrap.sh` from before these
 commands prints npm's output on stdout when it installs the harness: copy
 the template again. `fixtures/contract/` holds one example of every reply;
@@ -1058,7 +1059,7 @@ An error is a reply too:
 | 3 | `stop` only. The reply is the command's answer and the run is stopped, but something of it is still on the machine: `cleanup.left` says what. Call `cleanup --run <id>` until it exits 0. | |
 | 75 | Nothing is wrong and nothing was changed that the same call would not change again: repeat the call later. `retryable` is true. | see below |
 | 2 | The call itself is wrong. | `usage`, `invalid-theme`, `unknown-account` |
-| 1 | Any other error. | `config`, `start-failed`, `run-exists`, `stop-failed`, `internal` |
+| 1 | Any other error. | `config`, `start-failed`, `run-exists`, `stop-failed`, `harness-too-old`, `handover-failed`, `internal` |
 
 The reasons of exit 75:
 
@@ -1067,6 +1068,8 @@ The reasons of exit 75:
 | `lock-timeout`, `lock-lost` | another start holds the update lock, or the lock was taken over | `run` |
 | `run-starting` | a launcher is starting this run id (it has begun, or holds the start marker) | `run`, `stop` |
 | `run-ending` | the supervisor of this run id's last loop is still finishing after a `stop` | `run` |
+| `theme-active` | another run (running, starting or still finishing) works this theme | `run` |
+| `loop-active` | a loop without a run id (r0) is alive in the clone; it takes any theme it finds | `run` |
 | `shared-stack` | another run is going on and the repo's runs share one stack | `run` |
 | `install-changed` | the harness install changed during the start | `run` |
 | `config-unreadable` | the installed harness cannot read the config and runs are going on | `run` |
@@ -1080,16 +1083,32 @@ The reasons of exit 75:
 **`themes --json`** lists what the repo has for a run to work on: the themes
 a start would find (see Themes), each with its ready issues, the branches of
 other themes it waits for (`dependsOn`), its open PR and whether a run can
-work on it now (`workable`; `wait` says what it waits for). It reads GitHub
-and nothing else: it starts nothing, takes no lock, writes no file and asks
-no model, and the order is the rules' alone (a theme with an open PR first,
+work on it now (`workable`; `wait` says what it waits for), and the run that
+works it now (`activeRun`: its run id, `"r0"` for every theme while a loop
+without a run id is alive in the clone, otherwise `null`). A predecessor
+whose state GitHub did not give is never read as done: its theme is not
+workable, `wait` says `predecessor state unknown`, and the reply has
+`incomplete: true`, so a short or empty list can be told from a whole one.
+It reads GitHub, the runs' records and whether their tmux sessions are
+there, and nothing else: it starts nothing, takes no lock, writes no file
+and asks no model, and the order is the rules' alone (a theme with an open PR first,
 then by lowest issue number). It makes four `gh` calls (the caller's own
 login, the ready issues, the tracking issues, the open PRs), a fifth for the
 states of all predecessors outside the ready list when there are any, and
 two more in a repo that does not set `trustedAuthors`. The title of an issue
 whose author is not trusted is `null`: text by others is never passed on.
-`harness` is the installed version, `perRunDatabase` the repo's setting.
-Without `--json` it prints one line a theme.
+`harness` is the installed version, `minHarness` the first version that has
+these commands, `perRunDatabase` the repo's setting. Without `--json` it
+prints one line a theme.
+
+Before the first `run` on a clone, the caller checks that `themes --json`
+answers with `"schema": 1` and a `harness` not lower than `minHarness`
+(0.34.0). A harness from before these commands takes `run` for its own
+supervisor command: it would start a supervisor in the caller's foreground
+and ignore the arguments. When `run` would hand over to such a harness (a
+self-update installs an older pin), it refuses instead: `harness-too-old`,
+exit 1, nothing started. A launcher handed over to that is killed before it
+answers yields `handover-failed`.
 
 **`run --theme <branch> --run-id r<number> [--account <name>]`** starts one
 run on one theme and returns once its tmux session is up; the run goes on
@@ -1102,6 +1121,10 @@ account and no other. The reply names the `runId`, the `branch`, the
 log directory (`logs`, absolute), the `harness` version and
 `harnessUpdatePending`. A run id whose session exists is refused
 (`run-exists`); the records of an earlier run of the same id are replaced.
+A theme that another run works, and any theme while a loop without a run id
+is alive in the clone, is refused with exit 75 (`theme-active`,
+`loop-active`); the check runs under the update lock, so two starts cannot
+both pass it.
 
 Every numbered run (`--run-id`, also with `start`) leaves the theme order to
 its caller and reports to its caller alone: it runs no `plan` phase and
@@ -1126,14 +1149,17 @@ run's PR. `no-change` comes with the `reason` (it starts with `Empty batch:`
 or `No new commit:`, as in the batch summary), with `blocked`, the issues the
 run labelled as blocked, and `blockFailed`, the ones it could not label.
 `changedFiles` lists the files the branch changes against the main branch
-(GitHub's compare, at the end of the run; `null` when not read). `costUsd`
+(GitHub's compare, at the end of the run; `null` when not read);
+`changedFilesTruncated` is true when the list has 300 files, the most
+GitHub lists, so it may not be all of them. `costUsd`
 and `usage` are the run's totals so far. `account` is the Claude account the
 run is on: `{ name, fiveHour, sevenDay, at }`, percent of the 5-hour and of
 the fullest 7-day window as Claude Code's own stream last said, and when
 that was (`at`). A number the stream has not given is `null`; nothing is
 estimated. While an agent call runs the record follows the stream by at most
 a minute. `harnessUpdatePending` is true when the last `start`, `check` or
-`run` of the repo found a newer harness waiting for the repo's runs to end.
+`run` of the repo found a newer harness waiting for the repo's runs to end;
+it is read at the time of the call, also for a run that has ended.
 `wip` is set by a `stop` (below).
 
 The supervisor writes `state.json` while the run goes on and `result.json`
@@ -1141,16 +1167,26 @@ at its end, both in the run's log directory
 (`.sandcastle/logs/runs/r27/`), which a cleanup leaves. `result.json` has
 the shape of the `status` reply and is written last, after `hostPostStop`.
 A `state.json` whose supervisor (pid and start time) is no longer alive is a
-failed run, also while its tmux session still stands. Run `r0` writes
-neither.
+failed run, also while its tmux session still stands. A supervisor on record
+by its pid alone (no start time) counts as alive only while its
+`state.json` is less than 15 minutes old or the run is seen alive. While a
+launcher starts a run id again, what the earlier run of that id left is not
+read: the run is `preparing`. Run `r0` writes neither.
 
 **`stop --run r<number> --json`** ends the run and leaves nothing of it on
 the machine. It asks the supervisor for the unfinished work, ends the tmux
 session, waits until nothing of the run is alive and then runs the cleanup
-(see Cleanup). The supervisor pushes what the agent had not pushed to the
-run's branch (one commit, `<commitPrefix>: work in progress, run r27 stopped`, never
-forced); `wip` says whether that worked (`pushed`, the `commit` made, the
-`reason` when not). The reply is the `status` reply (`state: "stopped"`,
+(see Cleanup). The supervisor pushes what the agent had not pushed (one
+commit, `<commitPrefix>: work in progress, run r27 stopped`, never forced);
+`wip` says whether that worked (`pushed`, the `commit` made, the `ref` it
+went to, the `reason` when not or what was left out). When the supervisor
+did not push it (it died, or the push failed), `stop` tries the same push
+itself once nothing of the run is alive. When the work did not get to
+origin for any reason other than there being nothing to push, the run's
+folder, which holds it, is not removed: it is named in `cleanup.left` with
+the reason and the exit code is 3 (`fixtures/contract/stop-kept.json`). A
+later `stop` tries the push again; `cleanup --run <id>` by an operator
+removes the folder whatever is in it. The reply is the `status` reply (`state: "stopped"`,
 `outcome: "stopped"`, the `branch`) plus `cleanup` with what was `removed`,
 `left` and `skipped`, and `dockerUnavailable`: true when docker could not be
 asked what the run has, so its containers and network may still be there.
@@ -1167,24 +1203,47 @@ call is repeated.
 The work in progress is pushed like this. In docker mode the agent's
 container could write the run's clone, its git config included, so:
 
-- the containers that mount the clone are stopped first; when that cannot
-  be confirmed (docker does not answer, a container does not stop) nothing
-  is pushed and `wip.reason` says so;
+- the containers of the run are stopped first: those that mount the clone,
+  those in the run's record and those on the run's network. Nothing of the
+  clone is read before. Each of them, the recorded agent container
+  included, must be seen stopped or gone by its id; with no record, no
+  container found and no network of the run's own (egress off), nothing is
+  confirmed. When it
+  cannot be confirmed (docker does not answer, a container does not stop)
+  nothing is pushed and `wip.reason` says so;
 - git never runs with the clone's git dir. The commit is built in an empty
   git dir of the host's own, with the worktree's files as the work tree, the
   host repo's objects as read-only alternates and no system or user git
   config: hooks, `core.fsmonitor`, filters named in `.gitattributes`, a
   changed `origin`, `url.*.insteadOf` and `include.path` of the clone are
   never read;
-- the commit goes to the URL of the host repo's `origin`, and its parent is
-  the branch as origin has it (the base branch for a branch not pushed
-  yet). Commits the agent made and did not push are not read as commits:
-  their files are in the worktree and go in the one commit;
+- git never enters a git dir nested in the worktree: a worktree that holds
+  a `.git` file or directory anywhere below its root (a repo the agent made,
+  a submodule checkout, a `.git` file pointing elsewhere) is not pushed at
+  all and `wip.reason` names it. A gitlink the branch already has stays as
+  it is and nothing under its path is added; `wip.reason` says what was
+  left out;
+- every git call gets an environment built from a short list (`PATH`,
+  `TMPDIR`, `LANG`, the variables of the push's own git dir); the
+  credential and the network variables only go to the calls that talk to
+  origin, never to the calls that read the worktree;
+- the commit's parent is the commit the worktree was checked out at, read
+  from the clone as plain files (a 40-hex sha that the host's objects
+  have). When origin's branch still points there, the commit goes to the
+  branch. Otherwise (origin's branch moved during the run, the sha is not
+  known, or in host mode origin is not an ancestor) it goes to a branch of
+  its own, `sandcastle-wip/<run id>/<branch>`, and `wip.ref` names it:
+  nothing anybody else pushed is undone. Commits the agent made and did not
+  push are not read as commits: their files are in the worktree and go in
+  the one commit. It goes to the URL of the host repo's `origin`;
 - a link is committed as a link; more than 5,000 changed files, a file over
   50 MiB or more than 200 MiB in all is not pushed at all, and `wip.reason`
   says which limit;
 - a run whose worktree is gone (the agent's call had ended and the worktree
-  was clean) has nothing uncommitted: nothing is pushed.
+  was clean) has nothing uncommitted: nothing is pushed when the clone's
+  branch is what origin has; when the clone has commits origin lacks they
+  are not read, nothing is pushed and the folder is kept;
+- no branch is made on origin when there is nothing to push.
 
 In host mode there is no container: the local branch stays the parent, so
 the agent's own commits go as they are.

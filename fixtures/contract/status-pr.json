@@ -6,8 +6,12 @@
   "startedAt": "2026-12-16T10:00:20.000Z",
   "endedAt": "2026-12-16T10:52:41.000Z",
   "branch": "backlog/issue-14",
-  "pr": { "number": 33, "url": "https://github.com/acme/shop/pull/33" },
+  "pr": {
+    "number": 33,
+    "url": "https://github.com/acme/shop/pull/33"
+  },
   "changedFiles": ["src/export/email.ts", "src/export/email.test.ts"],
+  "changedFilesTruncated": false,
   "costUsd": 3.2075,
   "usage": {
     "inputTokens": 2100,

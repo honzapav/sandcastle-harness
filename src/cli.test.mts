@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -494,11 +495,17 @@ test("themes --json: one JSON object from four gh calls, and nothing written", (
       openPr: 33,
       workable: true,
       wait: null,
+      activeRun: null,
     },
   ]);
+  assert.equal(result.reply?.incomplete, false);
   const calls = readFileSync(result.tools.ghLog, "utf8").trim().split("\n");
   assert.equal(calls.length, 4, calls.join("\n"));
-  assert.ok(!existsSync(result.tools.tmuxLog), "themes asks tmux nothing");
+  // Which runs are alive is asked of tmux, and nothing else.
+  const asked = existsSync(result.tools.tmuxLog)
+    ? readFileSync(result.tools.tmuxLog, "utf8").trim().split("\n")
+    : [];
+  for (const call of asked) assert.match(call, /^-L \S+ has-session -t \S+$/);
   assert.deepEqual(everything(root), before);
 });
 
@@ -648,4 +655,121 @@ test("stop --json and status --json when tmux cannot be asked: nothing cleaned, 
   const status = cli(root, ["status", "--run", "r7", "--json"], env);
   assert.equal(status.status, 0, status.stderr);
   assert.equal(JSON.parse(status.stdout).state, "unknown");
+});
+
+test("flags before the command: the reply is still one JSON object, also for a run id that is none", () => {
+  const root = repo(dispatched);
+  const status = dispatch(root, ["--json", "status", "--run", "r99"]);
+  assert.equal(status.status, 0, status.stderr);
+  assert.deepEqual(status.reply, contract("status-unknown"));
+  const bad = dispatch(root, ["--run-id", "seven", "run", "--theme", "backlog/issue-14"]);
+  assert.equal(bad.status, 2, bad.stderr);
+  assert.equal(errorOf(bad.reply).reason, "usage");
+  const themes = dispatch(root, ["--json", "themes"]);
+  assert.equal(themes.status, 0, themes.stderr);
+  assert.equal(themes.reply?.schema, 1);
+});
+
+test("run on a theme another run is working, or while an old-style loop is alive in the clone: exit 75, nothing started", () => {
+  const root = repo(dispatched);
+  const logs = join(root, ".sandcastle/logs/runs/r4");
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(
+    join(logs, "launch.json"),
+    JSON.stringify({ schema: 1, runId: "r4", theme: "backlog/issue-14", account: null }),
+  );
+  const unmark = writeStartMarker(root, "r4");
+  try {
+    const same = dispatch(root, ["run", "--theme", "backlog/issue-14", "--run-id", "r5"]);
+    assert.equal(same.status, 75, same.stderr);
+    assert.equal(errorOf(same.reply).reason, "theme-active");
+    assert.ok(!existsSync(join(root, ".sandcastle/logs/runs/r5")));
+    // themes says who works what.
+    const themes = dispatch(root, ["themes", "--json"]);
+    const listed = (themes.reply?.themes ?? []) as { branch: string; activeRun: string | null }[];
+    assert.deepEqual(
+      listed.filter((theme) => theme.activeRun !== null).map((t) => [t.branch, t.activeRun]),
+      [["backlog/issue-14", "r4"]],
+    );
+  } finally {
+    unmark();
+  }
+  const unmarkLoop = writeStartMarker(root, "r0");
+  try {
+    const any = dispatch(root, ["run", "--theme", "backlog/issue-14", "--run-id", "r5"]);
+    assert.equal(any.status, 75, any.stderr);
+    assert.equal(errorOf(any.reply).reason, "loop-active");
+    assert.ok(!existsSync(join(root, ".sandcastle/logs/runs/r5")));
+  } finally {
+    unmarkLoop();
+  }
+});
+
+/**
+ * `run` as a process of a copy of this harness that waits for the update
+ * lock; once it has the lock, `replace` has turned the copy into another
+ * harness, and the launcher hands over to it.
+ */
+async function runHandedOver(replace: (harness: string) => void) {
+  const harness = mkdtempSync(join(tmpdir(), "cli-harness-"));
+  const here = fileURLToPath(new URL("..", import.meta.url));
+  for (const name of ["src", "bin", "package.json"])
+    cpSync(join(here, name), join(harness, name), { recursive: true });
+  symlinkSync(join(here, "node_modules"), join(harness, "node_modules"));
+  // The config error path: it takes the update lock and needs no git or Docker.
+  const root = repo({ ...valid, keyOfANewerHarness: true });
+  const other = acquireDirLock(join(root, UPDATE_LOCK_PATH));
+  const child = spawn(
+    "bash",
+    [join(harness, "bin/sandcastle-loop"), "run", "--theme", "backlog/issue-14", "--run-id", "r5"],
+    { cwd: root, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  const waiting = new Promise<void>((resolve) => {
+    child.stderr.on("data", (chunk) => {
+      err += chunk;
+      if (err.includes("waiting for it")) resolve();
+    });
+  });
+  await Promise.race([waiting, once(child, "exit")]);
+  replace(harness);
+  appendFileSync(join(harness, "package.json"), "\n");
+  other();
+  const [code] = await once(child, "exit");
+  return { root, code: code as number | null, out, err };
+}
+
+test("run handed over to a harness from before the Dispatcher's commands: a JSON error harness-too-old, exit 1, nothing started", async () => {
+  const marker = join(tmpdir(), `cli-old-harness-${process.pid}-${Date.now()}`);
+  const result = await runHandedOver((harness) => {
+    // To such a harness `run` is the supervisor: it must never be called.
+    rmSync(join(harness, "src", "commands"), { recursive: true });
+    writeFileSync(
+      join(harness, "bin", "sandcastle-loop"),
+      `#!/bin/sh\necho started > ${JSON.stringify(marker)}\n`,
+    );
+  });
+  assert.equal(result.code, 1, result.err);
+  const lines = result.out.trim().split("\n");
+  assert.equal(lines.length, 1, result.out);
+  const reply = JSON.parse(lines[0] as string);
+  assert.equal(reply.schema, 1);
+  assert.equal(reply.error.reason, "harness-too-old");
+  assert.equal(reply.error.retryable, false);
+  assert.ok(!existsSync(marker), "the old harness was not started");
+  assert.ok(!existsSync(join(result.root, ".sandcastle/logs/runs/r5/launch.json")));
+});
+
+test("run handed over to a launcher that a signal ends: still one JSON error on stdout", async () => {
+  const result = await runHandedOver((harness) => {
+    writeFileSync(join(harness, "bin", "sandcastle-loop"), "#!/bin/sh\nkill -9 $$\n");
+  });
+  assert.equal(result.code, 1, result.err);
+  const lines = result.out.trim().split("\n");
+  assert.equal(lines.length, 1, result.out);
+  const reply = JSON.parse(lines[0] as string);
+  assert.equal(reply.error.reason, "handover-failed");
+  assert.match(reply.error.message, /SIGKILL/);
 });

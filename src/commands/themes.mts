@@ -14,7 +14,8 @@ import {
   predecessorMap,
   workableThemes,
 } from "../predecessors.mts";
-import { CommandError, SCHEMA } from "./json.mts";
+import { CommandError, DISPATCHER_COMMANDS_SINCE, SCHEMA } from "./json.mts";
+import type { ActiveThemes } from "./run.mts";
 
 // `themes --json`: what the repo has for a run to work on, for the
 // Dispatcher. It reads GitHub and nothing else: no agent, no ordering model,
@@ -35,20 +36,29 @@ export interface ThemeEntry {
   /** Branches of the other themes that hold a predecessor of one of this theme's issues. */
   dependsOn: string[];
   openPr: number | null;
-  /** False when every issue of the theme waits for a predecessor. */
+  /** False when every issue of the theme waits for a predecessor, or the state of a predecessor is not known. */
   workable: boolean;
   /** What a theme that is not workable waits for. */
   wait: string | null;
+  /** The run that works the theme now: its id, `r0` when a loop without a run id is alive in the clone, or null. */
+  activeRun: string | null;
 }
 
 export interface ThemesReply {
   schema: 1;
   harness: string;
+  /** The first harness version with these commands: `run` is called only when `harness` is not lower. */
+  minHarness: string;
   perRunDatabase: boolean;
+  /** True when something could not be read and themes are held back for it; an empty or short list is then not the whole answer. */
+  incomplete: boolean;
   themes: ThemeEntry[];
 }
 
 type Gh = (args: string[]) => string;
+
+/** The `wait` of a theme one of whose predecessors GitHub said nothing of. */
+export const UNKNOWN_WAIT = "predecessor state unknown";
 
 const GH_TIMEOUT_MS = 60_000;
 
@@ -111,7 +121,12 @@ function issueStates(gh: Gh, issues: number[]): Map<number, boolean> {
 }
 
 /** Throws CommandError `github-unreadable` (exit 75) when the issues or PRs cannot be read. */
-export function readThemes(config: HarnessConfig, gh: Gh, harness: string): ThemesReply {
+export function readThemes(
+  config: HarnessConfig,
+  gh: Gh,
+  harness: string,
+  active: ActiveThemes = { byTheme: new Map(), loop: false },
+): ThemesReply {
   const lookup = (args: string[]): string | undefined => {
     try {
       return gh(args).trim() || undefined;
@@ -160,6 +175,8 @@ export function readThemes(config: HarnessConfig, gh: Gh, harness: string): Them
     isOpen: (issue) => (ready.has(issue) ? true : states.get(issue)),
     openPrsClosing: (issue) => closing.filter((pr) => pr.closes.includes(issue)),
   };
+  // A predecessor whose state GitHub did not give: unknown never reads as fine.
+  const unknown = new Set(outside.filter((issue) => !states.has(issue)));
   const choice = workableThemes(themes, predecessors, facts);
   const waits = new Map(choice.skipped.map((skip) => [skip.theme.branch, skip.waits]));
   const branchOf = new Map(
@@ -170,9 +187,18 @@ export function readThemes(config: HarnessConfig, gh: Gh, harness: string): Them
   return {
     schema: SCHEMA,
     harness,
+    minHarness: DISPATCHER_COMMANDS_SINCE,
     perRunDatabase: config.perRunDatabase,
+    incomplete: unknown.size > 0,
     themes: themes.map((theme) => {
       const waiting = waits.get(theme.branch);
+      const unread = theme.issues.some((issue) =>
+        (predecessors.get(issue) ?? []).some((predecessor) => unknown.has(predecessor)),
+      );
+      const wait = [
+        ...(waiting === undefined ? [] : waiting.map(describeWait)),
+        ...(unread ? [UNKNOWN_WAIT] : []),
+      ];
       const dependsOn = theme.issues
         .flatMap((issue) => predecessors.get(issue) ?? [])
         .map((issue) => branchOf.get(issue))
@@ -184,8 +210,9 @@ export function readThemes(config: HarnessConfig, gh: Gh, harness: string): Them
           .filter((detail): detail is ReadyIssueDetail => detail !== undefined),
         dependsOn: [...new Set(dependsOn)],
         openPr: prs.find((pr) => pr.head === theme.branch)?.number ?? null,
-        workable: waiting === undefined,
-        wait: waiting === undefined ? null : waiting.map(describeWait).join("; "),
+        workable: wait.length === 0,
+        wait: wait.length === 0 ? null : wait.join("; "),
+        activeRun: active.byTheme.get(theme.branch) ?? (active.loop ? "r0" : null),
       };
     }),
   };
@@ -197,7 +224,8 @@ export function themeLines(reply: ThemesReply): string[] {
   return reply.themes.map((theme) => {
     const issues = theme.issues.map((issue) => `#${issue.number}`).join(" ");
     const pr = theme.openPr === null ? "" : `, PR #${theme.openPr}`;
+    const run = theme.activeRun === null ? "" : `, run ${theme.activeRun}`;
     const wait = theme.wait === null ? "" : `, waits: ${theme.wait}`;
-    return `${theme.branch}: ${issues}${pr}${wait}`;
+    return `${theme.branch}: ${issues}${pr}${run}${wait}`;
   });
 }

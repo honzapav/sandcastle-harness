@@ -149,6 +149,7 @@ test("a numbered run writes its state while it goes on and its result once", () 
     branch: "backlog/issue-4",
     pr: PR,
     changedFiles: ["src/a.ts"],
+    changedFilesTruncated: false,
     costUsd: 1.5,
     usage: null,
     outcome: "pr",
