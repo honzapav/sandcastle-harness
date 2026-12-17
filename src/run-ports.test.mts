@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  DB_NAME_ENV,
   DEFAULT_RUN_PORTS,
   expandRunEnv,
   portIsFree,
@@ -20,6 +21,7 @@ import {
   runEnv,
   runEnvFrom,
   runEnvShellLines,
+  runPortsStateDir,
   withRunEnv,
 } from "./run-ports.mts";
 import { writeStartMarker } from "./run-state.mts";
@@ -56,10 +58,10 @@ test("two runs never get the same port, in one repo or across repos", async () =
   const c = await reserveRunPorts(
     request(state, "r1", { project: "blog", repoRoot: "/repos/blog", tmux: "sandcastle-blog-r1" }),
   );
-  const used = [a, b, c].map((p) => [p.dbPort, p.dbPort + RUN_PORT_SLOT - 1] as const);
-  for (const [i, x] of used.entries())
-    for (const [j, y] of used.entries())
-      if (i !== j) assert.ok(x[1] < y[0] || y[1] < x[0], `${x} overlaps ${y}`);
+  // Slots of RUN_PORT_SLOT ports that do not overlap start at least that far apart.
+  const starts = [a, b, c].map((p) => p.dbPort).sort((x, y) => x - y);
+  assert.ok(Number(starts[1]) - Number(starts[0]) >= RUN_PORT_SLOT, starts.join(","));
+  assert.ok(Number(starts[2]) - Number(starts[1]) >= RUN_PORT_SLOT, starts.join(","));
 });
 
 test("a repo with a range of its own does not get ports another repo's run holds", async () => {
@@ -343,4 +345,14 @@ test("portIsFree sees a listener on the IPv6 loopback too", async (t) => {
     server.close();
     await once(server, "close");
   }
+});
+
+test("the registry is the user's, wherever the repo is; SANDCASTLE_STATE_DIR moves it", () => {
+  assert.equal(runPortsStateDir({ HOME: "/home/loop" }), "/home/loop/.cache/sandcastle/run-ports");
+  assert.equal(
+    runPortsStateDir({ HOME: "/home/loop", SANDCASTLE_STATE_DIR: "/tmp/state" }),
+    "/tmp/state",
+  );
+  // The database of a run is named after the project and the run.
+  assert.equal(runEnv("shop", "r7", { dbPort: 21022, portBase: 21023 })[DB_NAME_ENV], "shop-r7");
 });

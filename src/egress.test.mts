@@ -456,13 +456,21 @@ test("a numbered run's proxy and network carry its id; its refusals go to its ow
   const root = mkdtempSync(join(tmpdir(), "egress-run-"));
   const calls: string[][] = [];
   let running = false;
+  const answers: Record<string, () => string> = {
+    "network inspect": () => {
+      throw new Error("no such network");
+    },
+    inspect: () => String(running),
+    run: () => {
+      running = true;
+      return "";
+    },
+    logs: () => "egress proxy on :3128",
+  };
   const docker = (args: string[]): string => {
     calls.push(args);
-    if (args[0] === "network" && args[1] === "inspect") throw new Error("no such network");
-    if (args[0] === "inspect") return running ? "true" : "false";
-    if (args[0] === "run") running = true;
-    if (args[0] === "logs") return "egress proxy on :3128";
-    return "";
+    const answer = answers[`${args[0]} ${args[1]}`] ?? answers[String(args[0])];
+    return answer ? answer() : "";
   };
   const runtime = createEgressRuntime({
     project: "shop",

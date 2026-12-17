@@ -69,7 +69,7 @@ export interface PortHolder {
 }
 
 /** The record of a run's ports in its directory (`portsFile`). */
-export interface RunPortsRecord {
+interface RunPortsRecord {
   runId: string;
   dbName: string;
   dbPort: number;
@@ -187,20 +187,21 @@ function readRegistry(stateDir: string): PortHolder[] {
       reservations?: unknown;
     };
     if (!Array.isArray(parsed.reservations)) return [];
-    return parsed.reservations.filter(
-      (h): h is PortHolder =>
-        typeof h === "object" &&
-        h !== null &&
-        Number.isInteger((h as PortHolder).dbPort) &&
-        typeof (h as PortHolder).runId === "string" &&
-        typeof (h as PortHolder).repoRoot === "string" &&
-        typeof (h as PortHolder).tmux === "string",
-    );
+    return parsed.reservations.filter(isPortHolder);
   } catch {
     // No registry yet, or a torn one: nothing is known to be reserved, and
     // the bind check still refuses a port something listens on.
     return [];
   }
+}
+
+function isPortHolder(value: unknown): value is PortHolder {
+  if (typeof value !== "object" || value === null) return false;
+  const holder = value as Record<string, unknown>;
+  return (
+    Number.isInteger(holder.dbPort) &&
+    ["runId", "repoRoot", "tmux"].every((key) => typeof holder[key] === "string")
+  );
 }
 
 /** Written aside and renamed in, so a reader never sees half of it. */
