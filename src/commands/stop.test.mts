@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { CleanupBusyError, type CleanupResult, RunAliveError } from "../cleanup.mts";
-import type { RunStatus } from "../run-result.mts";
+import type { RunStatus, WipResult } from "../run-result.mts";
 import { CommandError } from "./json.mts";
 import { type StopDeps, type StopReply, stopExitCode, stopRun } from "./stop.mts";
 
@@ -64,7 +64,7 @@ test("stop: asks for the work, ends the session, waits for the supervisor, clean
   const { deps, log } = fakeRun();
   assert.deepEqual(await stopRun(deps), STOP);
   // The request is on disk before the signal reaches the supervisor.
-  assert.deepEqual(log, ["request", "kill", "cleanup", "status"]);
+  assert.deepEqual(log, ["request", "kill", "status", "cleanup"]);
   assert.equal(STOP.outcome, "stopped");
   assert.equal(STOP.branch, "backlog/issue-14");
   assert.equal(STOP.wip?.pushed, true);
@@ -172,4 +172,92 @@ test("when it cannot be told whether the run goes on, nothing is signalled or cl
       e instanceof CommandError && e.reason === "liveness-unknown" && e.exitCode === 75,
   );
   assert.deepEqual(log, []);
+});
+
+// The unfinished work: `stop` itself pushes what the supervisor did not, and
+// a run whose work is not on origin keeps its folder.
+
+const NOT_PUSHED: WipResult = {
+  pushed: false,
+  commit: null,
+  ref: null,
+  reason: "the worktree of backlog/issue-14 holds a git dir of its own (sub/.git)",
+};
+const PUSHED: WipResult = {
+  pushed: true,
+  commit: "3f9c2b7d1e4a5f60718293a4b5c6d7e8f9012345",
+  ref: "sandcastle-wip/r27/backlog/issue-14",
+  reason: null,
+};
+
+/** A run that is over, with `wip` on its record; `attempt` is what stop's own push gives. */
+function overRun(wip: WipResult | null, attempt: WipResult, over: Partial<RunStatus> = {}) {
+  const calls: string[] = [];
+  const kept: (string | undefined)[] = [];
+  const recorded: WipResult[] = [];
+  const { deps, end } = fakeRun({
+    status: () => ({ ...(STOPPED as RunStatus), wip, ...over }),
+    pushWip: async (status) => {
+      calls.push(`push ${status.branch}`);
+      return attempt;
+    },
+    recordWip: (result) => recorded.push(result),
+    cleanup: async (keepRunDir) => {
+      calls.push("cleanup");
+      kept.push(keepRunDir);
+      return {
+        runId: "r27",
+        removed: [],
+        left: keepRunDir ? [`dir .sandcastle/runs/r27: kept (${keepRunDir})`] : [],
+        skipped: [],
+      };
+    },
+  });
+  end();
+  return { deps, calls, kept, recorded };
+}
+
+test("work the supervisor could not push is tried again by stop; still not pushed, the run's folder stays and the exit code is 3", async () => {
+  const run = overRun(NOT_PUSHED, NOT_PUSHED);
+  const reply = await stopRun(run.deps);
+  assert.deepEqual(run.calls, ["push backlog/issue-14", "cleanup"]);
+  assert.deepEqual(run.kept, [NOT_PUSHED.reason]);
+  assert.deepEqual(reply, fixture<StopReply>("stop-kept"));
+  assert.equal(stopExitCode(reply), 3);
+  assert.deepEqual(run.recorded, [NOT_PUSHED]);
+});
+
+test("a later stop that gets the work to origin cleans the folder, and the reply says where the work is", async () => {
+  const run = overRun(NOT_PUSHED, PUSHED);
+  const reply = await stopRun(run.deps);
+  assert.deepEqual(run.kept, [undefined]);
+  assert.deepEqual(reply.wip, PUSHED);
+  assert.deepEqual(reply.cleanup.left, []);
+  assert.equal(stopExitCode(reply), 0);
+  assert.deepEqual(run.recorded, [PUSHED]);
+});
+
+test("a run whose supervisor died gets the push from stop itself; work that is on origin is not pushed again", async () => {
+  const dead = overRun(null, PUSHED, { state: "failed", outcome: "failed" });
+  assert.deepEqual((await stopRun(dead.deps)).wip, PUSHED);
+  assert.deepEqual(dead.calls, ["push backlog/issue-14", "cleanup"]);
+  const done = overRun(PUSHED, NOT_PUSHED);
+  assert.deepEqual((await stopRun(done.deps)).wip, PUSHED);
+  assert.deepEqual(done.calls, ["cleanup"]);
+  // Nothing is on record to push for a run nobody knows.
+  const unknown = overRun(null, NOT_PUSHED, { state: "unknown", branch: null });
+  assert.equal((await stopRun(unknown.deps)).wip, null);
+  assert.deepEqual(unknown.calls, ["cleanup"]);
+  assert.deepEqual(unknown.kept, [undefined]);
+});
+
+test("a push by stop that throws is a push that did not happen", async () => {
+  const run = overRun(null, PUSHED);
+  run.deps.pushWip = async () => {
+    throw new Error("gh is not logged in");
+  };
+  const reply = await stopRun(run.deps);
+  assert.equal(reply.wip?.pushed, false);
+  assert.match(reply.wip?.reason ?? "", /gh is not logged in/);
+  assert.match(run.kept[0] ?? "", /gh is not logged in/);
 });

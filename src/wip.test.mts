@@ -7,14 +7,16 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pushWip, stopContainersMounting, type WipOptions, worktreeOf } from "./wip.mts";
+import { confirmAgentStopped, pushWip, type WipOptions, wipRef, worktreeOf } from "./wip.mts";
 
 // Real git over throwaway repos: an origin, the host's repo cloned from it,
 // the agent's clone of the host repo (as agentrepo.mts makes it) and the
@@ -78,6 +80,7 @@ const wip = (r: Repos, extra: Partial<WipOptions> = {}) =>
     hostRepo: r.host,
     branch: BRANCH,
     baseBranch: "main",
+    runId: "r7",
     message: MESSAGE,
     agentStopped: stopped,
     ...extra,
@@ -109,6 +112,7 @@ const hostWip = (r: Repos, extra: Partial<WipOptions> = {}) =>
     hostRepo: r.host,
     branch: BRANCH,
     baseBranch: "main",
+    runId: "r7",
     message: MESSAGE,
     trustedWorktree: true,
     ...extra,
@@ -127,6 +131,7 @@ test("uncommitted work goes to the branch on origin as one commit on top of it",
   const result = await wip(r);
   assert.equal(result.pushed, true, result.reason ?? "");
   assert.equal(result.reason, null);
+  assert.equal(result.ref, BRANCH);
   const tip = git(r.origin, "rev-parse", BRANCH);
   assert.equal(result.commit, tip);
   assert.equal(git(r.origin, "rev-parse", `${BRANCH}^`), before);
@@ -143,7 +148,13 @@ test("uncommitted work goes to the branch on origin as one commit on top of it",
     assert.throws(() => git(repo, "cat-file", "-e", `${tip}^{commit}`));
 });
 
-test("what the agent committed and did not push goes too, in the one commit on origin's tip", async () => {
+const WIP_REF = "sandcastle-wip/r7/backlog/issue-4";
+
+test("the separate branch of a run's unfinished work is named after the run and the branch", () => {
+  assert.equal(wipRef("r7", BRANCH), WIP_REF);
+});
+
+test("commits the agent did not push are not read: the worktree goes to the run's separate branch, origin's branch stays", async () => {
   const r = setup();
   const before = git(r.origin, "rev-parse", BRANCH);
   writeFileSync(join(r.worktree, "b.txt"), "b\n");
@@ -152,15 +163,55 @@ test("what the agent committed and did not push goes too, in the one commit on o
   writeFileSync(join(r.worktree, "c.txt"), "c\n");
   const result = await wip(r);
   assert.equal(result.pushed, true, result.reason ?? "");
-  assert.equal(git(r.origin, "rev-parse", `${BRANCH}^`), before);
-  assert.equal(git(r.origin, "show", `${BRANCH}:b.txt`), "b");
+  assert.equal(result.ref, WIP_REF);
+  assert.equal(git(r.origin, "rev-parse", BRANCH), before);
+  assert.equal(git(r.origin, "rev-parse", WIP_REF), result.commit);
+  assert.equal(git(r.origin, "show", `${WIP_REF}:b.txt`), "b");
+  assert.equal(git(r.origin, "show", `${WIP_REF}:c.txt`), "c");
+});
+
+test("what the agent itself pushed is the base even when the host's repo never fetched it", async () => {
+  const r = setup();
+  writeFileSync(join(r.worktree, "b.txt"), "b\n");
+  git(r.worktree, "add", "-A");
+  git(r.worktree, "commit", "--quiet", "-m", "RALPH: b");
+  git(r.worktree, "push", "--quiet", "origin", BRANCH);
+  const pushed = git(r.origin, "rev-parse", BRANCH);
+  writeFileSync(join(r.worktree, "c.txt"), "c\n");
+  const result = await wip(r);
+  assert.equal(result.pushed, true, result.reason ?? "");
+  assert.equal(result.ref, BRANCH);
+  assert.equal(git(r.origin, "rev-parse", `${BRANCH}^`), pushed);
   assert.equal(git(r.origin, "show", `${BRANCH}:c.txt`), "c");
+});
+
+// The reviewer's reproduction (revert): somebody else pushed to the branch
+// during the run. Their commit must not be undone inside the WIP commit.
+test("when origin's branch moved during the run, nothing of it is reverted: the work goes to the separate branch", async () => {
+  const r = setup();
+  const base = git(r.origin, "rev-parse", BRANCH);
+  writeFileSync(join(r.worktree, "a.txt"), "one\nagent work\n");
+  const other = join(mkdtempSync(join(tmpdir(), "wip-other-")), "clone");
+  git(tmpdir(), "clone", "--quiet", "--branch", BRANCH, r.origin, other);
+  writeFileSync(join(other, "b.txt"), "FIX FROM SOMEONE ELSE\n");
+  git(other, "add", "-A");
+  git(other, "commit", "--quiet", "-m", "someone else's fix");
+  git(other, "push", "--quiet", "origin", BRANCH);
+  const theirs = git(r.origin, "rev-parse", BRANCH);
+  const result = await wip(r);
+  assert.equal(result.pushed, true, result.reason ?? "");
+  assert.equal(result.ref, WIP_REF);
+  assert.equal(git(r.origin, "rev-parse", BRANCH), theirs);
+  assert.equal(git(r.origin, "show", `${BRANCH}:b.txt`), "FIX FROM SOMEONE ELSE");
+  // On the base the worktree was checked out at: the commit shows the agent's change only.
+  assert.equal(git(r.origin, "rev-parse", `${WIP_REF}^`), base);
+  assert.equal(git(r.origin, "diff", "--name-only", `${WIP_REF}^`, WIP_REF), "a.txt");
 });
 
 test("a clean worktree with everything pushed pushes nothing new", async () => {
   const r = setup();
   const before = git(r.origin, "rev-parse", BRANCH);
-  assert.deepEqual(await wip(r), { pushed: true, commit: null, reason: null });
+  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
 });
 
@@ -172,6 +223,13 @@ test("a branch origin does not have yet is made on top of the base branch", asyn
   assert.equal(result.pushed, true, result.reason ?? "");
   assert.equal(git(r.origin, "rev-parse", `${BRANCH}^`), git(r.origin, "rev-parse", "main"));
   assert.equal(git(r.origin, "show", `${BRANCH}:new.txt`), "new");
+});
+
+test("no empty branch is made on origin when there is nothing to push", async () => {
+  const r = setup();
+  git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
+  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+  assert.equal(git(r.origin, "for-each-ref", "--format=%(refname)"), "refs/heads/main");
 });
 
 test("no push while the agent's container is not confirmed stopped, and the reason says so", async () => {
@@ -332,14 +390,28 @@ test("more than the limits allow is not pushed at all, and the reason names the 
   assert.equal(fits.pushed, true, fits.reason ?? "");
 });
 
-test("without a worktree nothing of the agent's clone is read: no push, and the reason says so", async () => {
+test("without a worktree: nothing to push when the clone's branch is what origin has, no push when it is not", async () => {
   const r = setup();
   const before = git(r.origin, "rev-parse", BRANCH);
+  writeFileSync(join(r.worktree, "b.txt"), "b\n");
+  git(r.worktree, "add", "-A");
+  git(r.worktree, "commit", "--quiet", "-m", "RALPH: b");
   git(r.clone, "worktree", "remove", "--force", r.worktree);
-  const result = await wip(r);
-  assert.equal(result.pushed, false);
-  assert.match(result.reason ?? "", /no worktree/);
+  const ahead = await wip(r);
+  assert.equal(ahead.pushed, false);
+  assert.match(ahead.reason ?? "", /no worktree.*commits.*not read/);
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
+  git(r.clone, "push", "--quiet", "origin", BRANCH);
+  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+  // The same from packed refs.
+  git(r.clone, "pack-refs", "--all");
+  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
+});
+
+test("a clone that is not there has nothing to push", async () => {
+  const r = setup();
+  rmSync(r.clone, { recursive: true, force: true });
+  assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
 });
 
 test("a push origin refuses leaves the branch as it was and gives the reason", async () => {
@@ -383,66 +455,270 @@ test("host mode without a worktree: the commits origin lacks still go", async ()
   git(r.worktree, "commit", "--quiet", "-m", "RALPH: b");
   const local = git(r.worktree, "rev-parse", "HEAD");
   git(r.host, "worktree", "remove", "--force", r.worktree);
-  assert.deepEqual(await hostWip(r), { pushed: true, commit: null, reason: null });
+  assert.deepEqual(await hostWip(r), { pushed: true, commit: null, ref: BRANCH, reason: null });
   assert.equal(git(r.origin, "rev-parse", BRANCH), local);
   const missing = await hostWip(r, { branch: "backlog/issue-99" });
   assert.equal(missing.pushed, false);
   assert.match(missing.reason ?? "", /no local branch backlog\/issue-99/);
 });
 
-// The containers that can write the clone are stopped before git reads it.
+// A nested git dir in the worktree is the agent's: git inside it would run
+// with its config. Nothing is pushed, and nothing of it runs.
 
-function fakeDocker(containers: Record<string, { mounts: string[]; running: boolean }>) {
+interface Nested {
+  r: Repos;
+  marker: string;
+  /** The nested repo's HEAD. */
+  head: string;
+}
+
+/** `sub/` in the worktree: a repo of its own whose config runs `marker` commands. */
+function nestedRepo(config: (marker: string) => string): Nested {
+  const r = setup();
+  const marker = join(r.base, "PWNED");
+  const sub = join(r.worktree, "sub");
+  mkdirSync(sub);
+  git(sub, "init", "--quiet", "--initial-branch=main");
+  writeFileSync(join(sub, ".gitattributes"), "f filter=evil\n");
+  writeFileSync(join(sub, "f"), "one\n");
+  git(sub, "add", ".");
+  git(sub, "commit", "--quiet", "-m", "sub");
+  const head = git(sub, "rev-parse", "HEAD");
+  appendFileSync(join(sub, ".git", "config"), config(marker));
+  writeFileSync(join(sub, "f"), "two\n");
+  const past = new Date(Date.now() - 100_000);
+  utimesSync(join(sub, "f"), past, past);
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  return { r, marker, head };
+}
+
+/** The branch on origin gets a gitlink at `sub`, and the worktree's base follows it. */
+function gitlinkOnBranch(r: Repos, head: string): void {
+  git(r.host, "checkout", "--quiet", "-b", "tmp");
+  git(r.host, "update-index", "--add", "--cacheinfo", `160000,${head},sub`);
+  git(r.host, "commit", "--quiet", "-m", "gitlink");
+  git(r.host, "push", "--quiet", "origin", `tmp:refs/heads/${BRANCH}`);
+  git(r.host, "checkout", "--quiet", "main");
+  git(r.clone, "fetch", "--quiet", "origin");
+  git(r.clone, "update-ref", `refs/heads/${BRANCH}`, `refs/remotes/origin/${BRANCH}`);
+}
+
+const FILTER = (marker: string): string =>
+  `[filter "evil"]\n\tclean = "sh -c 'env | grep -c GH_TOKEN > ${marker}; cat'"\n`;
+const FSMONITOR = (marker: string): string => `[core]\n\tfsmonitor = "touch ${marker}"\n`;
+const SECRETS = { GH_TOKEN: "secret-token", CLAUDE_CODE_OAUTH_TOKEN: "secret-claude" };
+
+for (const [name, config, gitlink] of [
+  [
+    "a clean filter, with a gitlink to it in the branch (the reviewer's reproduction)",
+    FILTER,
+    true,
+  ],
+  ["a clean filter, untracked", FILTER, false],
+  ["core.fsmonitor, with a gitlink to it in the branch", FSMONITOR, true],
+  ["core.fsmonitor, untracked", FSMONITOR, false],
+] as const) {
+  test(`a nested repo in the worktree is never entered: ${name}`, async () => {
+    const { r, marker, head } = nestedRepo(config);
+    if (gitlink) gitlinkOnBranch(r, head);
+    const before = git(r.origin, "rev-parse", BRANCH);
+    const result = await wip(r, { env: { ...process.env, ...SECRETS } });
+    assert.equal(
+      existsSync(marker),
+      false,
+      "a command of the nested repo's config ran on the host",
+    );
+    assert.equal(result.pushed, false);
+    assert.equal(result.commit, null);
+    assert.match(result.reason ?? "", /git dir of its own.*sub\/\.git/);
+    assert.equal(git(r.origin, "rev-parse", BRANCH), before);
+    assert.equal(
+      git(r.origin, "for-each-ref", "--format=%(refname)", "refs/heads/sandcastle-wip"),
+      "",
+    );
+  });
+}
+
+test("a .git file that points out of the worktree, and a .git under another spelling, are refused the same way", async () => {
+  for (const name of [".git", ".GIT", ".Git"]) {
+    const r = setup();
+    const marker = join(r.base, "PWNED");
+    const outside = join(r.base, "outside");
+    git(r.base, "init", "--quiet", "--initial-branch=main", outside);
+    appendFileSync(join(outside, ".git", "config"), FILTER(marker) + FSMONITOR(marker));
+    mkdirSync(join(r.worktree, "pkg"));
+    writeFileSync(join(r.worktree, "pkg", name), `gitdir: ${join(outside, ".git")}\n`);
+    writeFileSync(join(r.worktree, "pkg", ".gitattributes"), "* filter=evil\n");
+    writeFileSync(join(r.worktree, "pkg", "code.ts"), "export const x = 1;\n");
+    const result = await wip(r, { env: { ...process.env, ...SECRETS } });
+    assert.equal(existsSync(marker), false);
+    assert.equal(result.pushed, false);
+    assert.match(result.reason ?? "", /git dir of its own.*pkg\//);
+  }
+});
+
+test("a gitlink of the branch stays as it is and nothing under its path is added; the reply says what was left out", async () => {
+  const r = setup();
+  const head = git(r.host, "rev-parse", "HEAD");
+  gitlinkOnBranch(r, head);
+  // What the agent put where the submodule would be: plain files, no git dir.
+  mkdirSync(join(r.worktree, "sub"));
+  writeFileSync(join(r.worktree, "sub", "code.ts"), "export const x = 1;\n");
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const result = await wip(r);
+  assert.equal(result.pushed, true, result.reason ?? "");
+  assert.equal(result.ref, BRANCH);
+  assert.match(result.reason ?? "", /left out.*sub/);
+  const tree = git(r.origin, "ls-tree", "-r", BRANCH);
+  assert.match(tree, new RegExp(`^160000 commit ${head}\\tsub$`, "m"));
+  assert.doesNotMatch(tree, /sub\//);
+  assert.equal(git(r.origin, "show", `${BRANCH}:a.txt`), "two");
+  // An empty directory there, as a checkout leaves it, is nothing left out.
+  const clean = setup();
+  gitlinkOnBranch(clean, git(clean.host, "rev-parse", "HEAD"));
+  mkdirSync(join(clean.worktree, "sub"));
+  writeFileSync(join(clean.worktree, "a.txt"), "two\n");
+  const quiet = await wip(clean);
+  assert.equal(quiet.pushed, true, quiet.reason ?? "");
+  assert.equal(quiet.reason, null);
+});
+
+test("git gets a minimal environment: no token where the worktree is read, the credential only where origin is talked to", async () => {
+  const r = setup();
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const bin = mkdtempSync(join(tmpdir(), "wip-bin-"));
+  const log = join(bin, "calls.log");
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh\nprintf '%s|%s\\n' "$*" "$(env | cut -d= -f1 | sort | tr '\\n' ' ')" >> ${log}\nexec ${real} "$@"\n`,
+  );
+  chmodSync(join(bin, "git"), 0o755);
+  const result = await wip(r, {
+    env: {
+      ...process.env,
+      ...SECRETS,
+      AWS_SECRET_ACCESS_KEY: "x",
+      PATH: `${bin}:${process.env.PATH}`,
+    },
+  });
+  assert.equal(result.pushed, true, result.reason ?? "");
+  const calls = readFileSync(log, "utf8").trim().split("\n");
+  assert.ok(calls.length > 5);
+  for (const call of calls) {
+    const [args, names] = call.split("|") as [string, string];
+    assert.doesNotMatch(names, /CLAUDE|AWS/, args);
+    const remote = /(^| )(ls-remote|fetch|push) /.test(args) && !args.includes("--work-tree");
+    assert.equal(/\bGH_TOKEN\b/.test(names), remote, args);
+  }
+});
+
+// Nothing of the clone is read while a container that could write it runs.
+
+function fakeDocker(
+  containers: Record<string, { mounts?: string[]; running: boolean; network?: string }>,
+  networks: Record<string, string> = {},
+) {
   const calls: string[] = [];
+  const missing = (what: string): never => {
+    throw Object.assign(new Error("failed"), {
+      stderr: `Error response from daemon: No such ${what}`,
+    });
+  };
   const exec = async (args: string[]): Promise<string> => {
     calls.push(args.join(" "));
-    const id = args.at(-1) as string;
-    if (args[0] === "ps") return Object.keys(containers).join("\n");
-    if (args[0] === "stop") {
-      (containers[id] as { running: boolean }).running = false;
-      return id;
+    const last = args.at(-1) as string;
+    if (args[0] === "network") return networks[last] ?? missing("network");
+    if (args[0] === "ps") {
+      const filter = args.find((arg) => arg.startsWith("network="))?.slice("network=".length);
+      return Object.entries(containers)
+        .filter(([, c]) => filter === undefined || c.network === filter)
+        .map(([id]) => id)
+        .join("\n");
     }
-    if (args.includes("{{.State.Running}}")) return String(containers[id]?.running);
-    return (containers[id]?.mounts ?? []).join("\n");
+    const container = containers[last] ?? missing("container");
+    if (args[0] === "stop") {
+      container.running = false;
+      return last;
+    }
+    if (args.includes("{{.State.Running}}")) return String(container.running);
+    if (args.join(" ").includes("NetworkSettings")) return `${container.network ?? ""} `;
+    return (container.mounts ?? []).join("\n");
   };
   return { exec, calls };
 }
 
-const ID_A = "a".repeat(64);
-const ID_B = "b".repeat(64);
-const ID_C = "c".repeat(64);
+const id = (letter: string): string => letter.repeat(64);
+const CLONE = "/repo/.sandcastle/runs/r7/agent-repo";
+const NET = "f".repeat(64);
+const stops = (calls: string[]): string[] => calls.filter((call) => call.startsWith("stop"));
 
-test("the containers that mount the clone are stopped, the others are left alone", async () => {
-  const docker = fakeDocker({
-    [ID_A]: { mounts: ["/repo/.sandcastle/runs/r7/agent-repo/.git"], running: true },
-    [ID_B]: { mounts: ["/repo/.sandcastle/runs/r70/agent-repo"], running: true },
-    [ID_C]: { mounts: ["/repo/.sandcastle/runs/r7/agent-repo"], running: false },
-  });
-  const reason = await stopContainersMounting(
-    ["/repo/.sandcastle/runs/r7/agent-repo"],
+test("the containers on record, on the run's network and mounting the clone are stopped; the others are left alone", async () => {
+  const docker = fakeDocker(
+    {
+      [id("a")]: { mounts: [`${CLONE}/.git`], running: true },
+      [id("b")]: { mounts: ["/repo/.sandcastle/runs/r70/agent-repo"], running: true },
+      [id("c")]: { running: true, network: NET },
+      [id("d")]: { running: true },
+      [id("e")]: { mounts: [CLONE], running: false },
+    },
+    { "sandcastle-shop-r7": NET },
+  );
+  const reason = await confirmAgentStopped(
+    { dirs: [CLONE], recorded: [id("d"), id("9")], network: "sandcastle-shop-r7" },
     docker.exec,
   );
   assert.equal(reason, undefined);
-  assert.deepEqual(
-    docker.calls.filter((call) => call.startsWith("stop")),
-    [`stop --time 10 ${ID_A}`],
+  assert.deepEqual(stops(docker.calls).sort(), [
+    `stop --time 10 ${id("a")}`,
+    `stop --time 10 ${id("c")}`,
+    `stop --time 10 ${id("d")}`,
+  ]);
+});
+
+test("nothing on record and nothing found is no confirmation without a network of the run's own", async () => {
+  const none = fakeDocker({ [id("b")]: { mounts: ["/elsewhere"], running: true } });
+  assert.match(
+    (await confirmAgentStopped({ dirs: ["/clone-1"], recorded: [] }, none.exec)) ?? "",
+    /no container of the run is on record and none was found/,
+  );
+  // A recorded container that is gone is seen by its id.
+  assert.equal(
+    await confirmAgentStopped({ dirs: ["/clone-1"], recorded: [id("9")] }, none.exec),
+    undefined,
+  );
+  // The run's own network says who is on it: nobody.
+  const net = fakeDocker({}, { "sandcastle-shop-r8": NET });
+  assert.equal(
+    await confirmAgentStopped(
+      { dirs: ["/clone-1"], recorded: [], network: "sandcastle-shop-r8" },
+      net.exec,
+    ),
+    undefined,
+  );
+  // A network that is not there says nothing.
+  assert.match(
+    (await confirmAgentStopped(
+      { dirs: ["/clone-1"], recorded: [], network: "sandcastle-shop-r9" },
+      net.exec,
+    )) ?? "",
+    /no container of the run is on record and none was found/,
   );
 });
 
 test("a container that does not stop, or a docker that cannot say, is a reason and no confirmation", async () => {
-  // A container's mounts are asked once (cleanup.mts): an id of its own.
-  const stubborn = fakeDocker({ ["d".repeat(64)]: { mounts: ["/clone"], running: true } });
+  const stubborn = fakeDocker({ [id("1")]: { mounts: ["/clone-2"], running: true } });
   const exec = async (args: string[]): Promise<string> =>
     args[0] === "stop" ? "" : stubborn.exec(args);
   assert.match(
-    (await stopContainersMounting(["/clone"], exec)) ?? "",
-    /dddddddddddd is still running/,
+    (await confirmAgentStopped({ dirs: ["/clone-2"], recorded: [] }, exec)) ?? "",
+    /111111111111 is still running/,
   );
   const down = async (): Promise<string> => {
     throw Object.assign(new Error("failed"), { stderr: "Cannot connect to the Docker daemon" });
   };
   assert.match(
-    (await stopContainersMounting(["/clone"], down)) ?? "",
+    (await confirmAgentStopped({ dirs: ["/clone-2"], recorded: [id("2")] }, down)) ?? "",
     /docker could not be asked.*Cannot connect to the Docker daemon/,
   );
 });

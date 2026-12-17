@@ -490,6 +490,12 @@ function markedRunIds(repoRoot: string): string[] {
 }
 
 export interface CleanupDeps {
+  /**
+   * Why the run's folder must stay: its unfinished work is in it and did not
+   * get to origin (`stop --json`). Everything else of the run is removed and
+   * the folder is in `left` with this reason.
+   */
+  keepRunDir?: string;
   /** The shared clone the runs were started in. */
   repoRoot: string;
   /** Docker mode; undefined in host mode, which has no container or network. */
@@ -933,7 +939,14 @@ async function removeRun(
   }
   const dir = join(deps.repoRoot, paths.dir);
   // Only ever `.sandcastle/runs/<run id>`: run r0's directory is `.sandcastle`.
-  if (result.left.length === 0 && paths.dir === `${RUNS_DIR}/${id}` && existsSync(dir)) {
+  if (paths.dir !== `${RUNS_DIR}/${id}` || !existsSync(dir)) return;
+  if (deps.keepRunDir !== undefined) {
+    result.left.push(
+      `dir ${paths.dir}: kept, the run's unfinished work was not pushed (${deps.keepRunDir})`,
+    );
+    return;
+  }
+  if (result.left.length === 0) {
     try {
       rmSync(dir, { recursive: true, force: true });
       result.removed.push(`dir ${paths.dir}`);

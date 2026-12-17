@@ -53,8 +53,11 @@ export interface RunPr {
 
 /** Unfinished work a `stop` asked the run to push to its branch. */
 export interface WipResult {
+  /** True also when there was nothing to push (`ref` is null then). */
   pushed: boolean;
   commit: string | null;
+  /** The branch on origin that took the work: the run's branch, or `sandcastle-wip/<run>/<branch>` when origin's branch had moved or the work's base is not known. */
+  ref: string | null;
   /** Why nothing was pushed. */
   reason: string | null;
 }

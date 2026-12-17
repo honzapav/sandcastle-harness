@@ -1,5 +1,5 @@
 import { CLEANUP_EXIT, type CleanupResult, type Liveness } from "../cleanup.mts";
-import type { RunStatus } from "../run-result.mts";
+import type { RunStatus, WipResult } from "../run-result.mts";
 import { CommandError } from "./json.mts";
 
 // `stop --run <id> --json`: ends a run for the Dispatcher and leaves nothing
@@ -11,8 +11,13 @@ import { CommandError } from "./json.mts";
 //    (`stop` without `--json`, Ctrl-C) pushes nothing.
 // 2. The tmux session is ended; the supervisor gets the signal, sends its
 //    summary, runs hostPostStop and writes its result (`stopped`).
-// 3. Once nothing of the run is alive, the cleanup removes what it left
-//    (cleanup.mts).
+// 3. Once nothing of the run is alive: work that is not on origin yet (the
+//    supervisor could not push it, or died before it tried) is pushed from
+//    here, the same way. Then the cleanup removes what the run left
+//    (cleanup.mts). When the work did not get to origin, the run's folder,
+//    which holds it, is kept and named in `cleanup.left`; a later `stop`
+//    tries the push again, and `cleanup --run <id>` removes the folder
+//    whatever is in it.
 // 4. The reply is the run's status plus what the cleanup did. When the
 //    cleanup left something the run is stopped all the same, and the exit
 //    code is the cleanup's 3 (stopExitCode).
@@ -43,8 +48,13 @@ export interface StopDeps {
   liveness: () => Liveness;
   /** How long the supervisor may take to end: its summary, the push and hostPostStop. */
   timeoutMs: number;
-  cleanup: () => Promise<CleanupResult>;
+  /** `keepRunDir`: why the run's folder stays (cleanup.mts). */
+  cleanup: (keepRunDir?: string) => Promise<CleanupResult>;
   status: () => RunStatus;
+  /** Pushes the run's unfinished work from this process (wip.mts). Absent: nothing is tried. */
+  pushWip?: (status: RunStatus) => Promise<WipResult>;
+  /** Puts the outcome of that push on the run's record. */
+  recordWip?: (wip: WipResult) => void;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   log?: (line: string) => void;
@@ -100,10 +110,28 @@ export async function stopRun(deps: StopDeps): Promise<StopReply> {
       );
     await deps.sleep(POLL_MS);
   }
+  const status = deps.status();
+  // What is not on origin yet is pushed from here; a run nobody knows has no branch to push.
+  let wip = status.wip;
+  if (wip?.pushed !== true && status.branch !== null && deps.pushWip) {
+    try {
+      wip = await deps.pushWip(status);
+    } catch (e) {
+      wip = { pushed: false, commit: null, ref: null, reason: (e as Error).message };
+    }
+    deps.recordWip?.(wip);
+    log(
+      wip.pushed
+        ? `Run ${deps.runId}: the unfinished work is on origin${wip.ref ? ` (${wip.ref})` : ""}.`
+        : `Run ${deps.runId}: the unfinished work was not pushed: ${wip.reason}`,
+    );
+  }
+  const keep = wip?.pushed === false ? (wip.reason ?? "the push failed") : undefined;
   // A refusal (another cleanup at work, the run started again) is the caller's to repeat.
-  const cleaned = await deps.cleanup();
+  const cleaned = await deps.cleanup(keep);
   return {
-    ...deps.status(),
+    ...status,
+    wip,
     cleanup: {
       removed: cleaned.removed,
       left: cleaned.left,

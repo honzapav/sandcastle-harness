@@ -1466,3 +1466,24 @@ test("cleanup --orphans that hits an error after cleaning some runs still prints
   assert.equal(typeof printed.error, "string");
   assert.equal(printed.dockerUnavailable, false);
 });
+
+test("a run whose unfinished work was not pushed keeps its folder: everything else goes, the folder is left with the reason, and a plain cleanup removes it later", async () => {
+  const s = setup();
+  const run = await leaveRun(s, "shop", "r7");
+  const kept = await cleanupRun("shop", "r7", {
+    ...s.deps,
+    keepRunDir: "the worktree holds a git dir of its own",
+  });
+  assert.deepEqual(kept.left, [
+    "dir .sandcastle/runs/r7: kept, the run's unfinished work was not pushed (the worktree holds a git dir of its own)",
+  ]);
+  assert.deepEqual(s.world.containers, []);
+  assert.deepEqual(s.world.networks, []);
+  assert.equal(readFileSync(join(s.root, run.paths.agentRepo, "file.txt"), "utf8"), "work\n");
+  // The operator's own cleanup takes it.
+  const later = await cleanupRun("shop", "r7", s.deps);
+  assert.deepEqual(later.left, []);
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r7")), false);
+  // A run without a folder has nothing to keep.
+  assert.deepEqual((await cleanupRun("shop", "r7", { ...s.deps, keepRunDir: "x" })).left, []);
+});

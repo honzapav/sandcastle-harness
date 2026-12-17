@@ -6444,7 +6444,7 @@ for (const row of [
           backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
           pushWip: (options) => {
             pushes.push({ ...options });
-            return { pushed: true, commit: "3f9c2b7", reason: null };
+            return { pushed: true, commit: "3f9c2b7", ref: THEME_3, reason: null };
           },
           runAgent: async () => {
             if (row.requested) {
@@ -6472,13 +6472,14 @@ for (const row of [
           hostRepo: root,
           branch: THEME_3,
           baseBranch: "main",
+          runId: "r7",
           message: "RALPH: work in progress, run r7 stopped",
           trustedWorktree: true,
           // No container in host mode.
           agentStopped: undefined,
         },
       ]);
-      assert.deepEqual(result.wip, { pushed: true, commit: "3f9c2b7", reason: null });
+      assert.deepEqual(result.wip, { pushed: true, commit: "3f9c2b7", ref: THEME_3, reason: null });
     } else {
       assert.deepEqual(pushes, []);
       assert.equal(result.wip, null);
@@ -6492,7 +6493,7 @@ test("docker mode: the stopped run's clone is read only after the containers tha
   const probe: SignalProbe = {};
   const clone = join(root, ".sandcastle", "runs", "r7", "agent-repo");
   const logs = join(root, ".sandcastle", "logs", "runs", "r7");
-  const asked: string[][] = [];
+  const asked: { dirs: string[]; recorded: string[]; network?: string }[] = [];
   const pushes: Record<string, unknown>[] = [];
   await withEnv(THEME_3_PIN, () =>
     assert.rejects(
@@ -6503,20 +6504,18 @@ test("docker mode: the stopped run's clone is read only after the containers tha
         },
         ghOutput: batchGhWith([], [["pr list --state open", "[]"]]),
         backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
-        prepareAgentRepo: () => {
-          mkdirSync(join(clone, ".git"), { recursive: true });
-          writeFileSync(join(clone, ".git", "HEAD"), "ref: refs/heads/main\n");
-          return clone;
+        // Nothing of the clone is read on the way to the push: no scrub, no look at its git dir.
+        scrubAgentRepo: () => {
+          throw new Error("the clone was read before its containers were stopped");
         },
-        scrubAgentRepo: () => {},
-        stopContainers: async (dirs) => {
-          asked.push(dirs);
+        confirmAgentStopped: async (containers) => {
+          asked.push(containers);
           return "container 3f9c2b7d1e4a is still running";
         },
         pushWip: async (options) => {
           pushes.push({ ...options });
           const reason = (await options.agentStopped?.()) ?? null;
-          return { pushed: reason === null, commit: null, reason };
+          return { pushed: reason === null, commit: null, ref: null, reason };
         },
         runAgent: async () => {
           mkdirSync(logs, { recursive: true });
@@ -6532,10 +6531,14 @@ test("docker mode: the stopped run's clone is read only after the containers tha
   assert.equal(pushes[0]?.repo, clone);
   assert.equal(pushes[0]?.hostRepo, root);
   assert.equal(pushes[0]?.trustedWorktree, false);
-  assert.ok(asked[0]?.includes(clone), JSON.stringify(asked));
+  assert.equal(pushes[0]?.runId, "r7");
+  assert.ok(asked[0]?.dirs.includes(clone), JSON.stringify(asked));
+  assert.deepEqual(asked[0]?.recorded, []);
+  assert.equal(asked[0]?.network, "sandcastle-egress-testproj-r7");
   assert.deepEqual(runRecord(root, "r7", "result.json").wip, {
     pushed: false,
     commit: null,
+    ref: null,
     reason: "container 3f9c2b7d1e4a is still running",
   });
 });

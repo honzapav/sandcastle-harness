@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "runId": "r27",
+  "state": "stopped",
+  "phase": null,
+  "startedAt": "2026-12-16T10:00:20.000Z",
+  "endedAt": "2026-12-16T10:40:12.000Z",
+  "branch": "backlog/issue-14",
+  "pr": {
+    "number": 33,
+    "url": "https://github.com/acme/shop/pull/33"
+  },
+  "changedFiles": ["src/export/email.ts"],
+  "costUsd": 2.01,
+  "usage": {
+    "inputTokens": 1500,
+    "cacheCreationInputTokens": 60000,
+    "cacheReadInputTokens": 1000000,
+    "outputTokens": 24000
+  },
+  "outcome": "stopped",
+  "reason": "stopped by SIGHUP",
+  "blocked": [],
+  "blockFailed": [],
+  "account": {
+    "name": "tempo",
+    "fiveHour": 44,
+    "sevenDay": 61.2,
+    "at": "2026-12-16T10:39:50.000Z"
+  },
+  "harnessUpdatePending": false,
+  "wip": {
+    "pushed": false,
+    "commit": null,
+    "ref": null,
+    "reason": "the worktree of backlog/issue-14 holds a git dir of its own (sub/.git)"
+  },
+  "cleanup": {
+    "removed": [],
+    "left": [
+      "dir .sandcastle/runs/r27: kept (the worktree of backlog/issue-14 holds a git dir of its own (sub/.git))"
+    ],
+    "skipped": [],
+    "dockerUnavailable": false
+  }
+}

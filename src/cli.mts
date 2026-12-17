@@ -13,6 +13,7 @@ import {
   cleanupRun,
   createRunDocker,
   parseCleanupArgs,
+  readRunResources,
   runCleanupCommand,
   runLiveness,
   writePendingStart,
@@ -82,6 +83,9 @@ import {
   clearRunRecords,
   LAUNCH_FILE,
   type LaunchRecord,
+  RESULT_FILE,
+  type RunStatus,
+  readJsonFile,
   readUpdatePending,
   runFile,
   STOP_REQUEST_FILE,
@@ -115,6 +119,7 @@ import {
   withDirLock,
 } from "./update-lock.mts";
 import { formatCost, formatUsage, parseLoopTotals } from "./usage.mts";
+import { cloneDirs, confirmAgentStopped, pushWip, wipMessage } from "./wip.mts";
 
 // Launcher. `start` runs the fail-fast checks on the host and opens a tmux
 // session whose command reads the tokens from the Keychain and starts the
@@ -922,6 +927,8 @@ async function stopJson(config: HarnessConfig): Promise<void> {
   const say = (line: string): void => console.error(line);
   const deps = cleanupDeps(config, say);
   const request = runFile(process.cwd(), run, STOP_REQUEST_FILE);
+  const host = config.sandbox === "host";
+  const clone = resolve(process.cwd(), run.agentRepo);
   const reply = await stopRun({
     runId: RUN_ID,
     sessionAlive: () => sessionAlive(config),
@@ -937,8 +944,37 @@ async function stopJson(config: HarnessConfig): Promise<void> {
     timeoutMs:
       hostPostStopBudgetMs(config.hostPostStop.length, config.hostPostStopTimeoutSeconds) +
       STOP_MARGIN_MS,
-    cleanup: () => cleanupRun(config.project, RUN_ID, deps),
+    // Docker mode: the folder holds the run's clone, the only copy of work that is not on origin.
+    cleanup: (keepRunDir) =>
+      cleanupRun(
+        config.project,
+        RUN_ID,
+        host || keepRunDir === undefined ? deps : { ...deps, keepRunDir },
+      ),
     status: () => runStatus(statusDeps(config, readOnlyDeps(config))),
+    pushWip: (status) =>
+      pushWip({
+        repo: host ? process.cwd() : clone,
+        hostRepo: process.cwd(),
+        branch: status.branch as string,
+        baseBranch: config.mainBranch,
+        runId: RUN_ID,
+        message: wipMessage(config.commitPrefix, RUN_ID),
+        trustedWorktree: host,
+        agentStopped: host
+          ? undefined
+          : () =>
+              confirmAgentStopped({
+                dirs: cloneDirs(clone),
+                recorded: readRunResources(process.cwd(), config.project, RUN_ID)?.containers ?? [],
+                network: config.egress.enabled ? run.network : undefined,
+              }),
+      }),
+    recordWip: (wip) => {
+      const file = runFile(process.cwd(), run, RESULT_FILE);
+      const result = readJsonFile<RunStatus>(file);
+      if (result) writeJsonFile(file, { ...result, wip });
+    },
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
     now: Date.now,
     log: say,

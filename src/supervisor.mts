@@ -64,6 +64,7 @@ import {
   containersMounting,
   DOCKER_ASK_TIMEOUT_MS,
   networkContainers,
+  readRunResources,
   recordRunContainers,
   runLabels,
   writeGhDirMarker,
@@ -177,7 +178,13 @@ import {
   startHeartbeat,
   takeWebhookSecret,
 } from "./webhook.mts";
-import { pushWip, stopContainersMounting } from "./wip.mts";
+import {
+  type AgentContainers,
+  cloneDirs,
+  confirmAgentStopped,
+  pushWip,
+  wipMessage,
+} from "./wip.mts";
 
 // Supervisor: run() in a limit-survival loop. The loop never runs on extra
 // usage: a call that bills as extra usage or hits a Claude subscription limit
@@ -518,8 +525,8 @@ export interface SupervisorDeps {
   startGithubAuth?: typeof startGithubAuth;
   /** Pushes a stopped run's unfinished work to its branch; production: wip.mts. */
   pushWip?: (options: Parameters<typeof pushWip>[0]) => WipResult | Promise<WipResult>;
-  /** Stops the containers that mount the directories; why that is not confirmed, or nothing (wip.mts). */
-  stopContainers?: (dirs: string[]) => Promise<string | undefined>;
+  /** Stops the run's containers; why that is not confirmed, or nothing (wip.mts). */
+  confirmAgentStopped?: (containers: AgentContainers) => Promise<string | undefined>;
 }
 
 /** Set by the loop once its notifier exists; reports nothing for the loop's own exit. */
@@ -2151,33 +2158,31 @@ export async function runSupervisor(
   // what the agent had not committed or pushed goes to the batch branch, so
   // the run's clone can be removed. Any other stop pushes nothing.
   async function pushStoppedWork(): Promise<WipResult> {
-    const none = (reason: string): WipResult => ({ pushed: false, commit: null, reason });
-    if (!summaryReady) return none("the run was stopped before it started to work");
-    const repo = checkoutRepo();
-    if (!repo) return none("the run has no checkout of the repo yet");
-    // The container wrote the clone: it is stopped before the clone is
-    // read, and git never runs with the clone's git dir (wip.mts).
-    const cloneDirs = (): string[] => {
-      try {
-        return [...new Set([runClone, realpathSync(runClone)])];
-      } catch {
-        return [runClone];
-      }
-    };
+    // Docker mode: the container wrote the clone. Nothing of it is read
+    // before the run's containers are stopped, and git never runs with a
+    // git dir the agent could write (wip.mts).
     const result = await (deps.pushWip ?? pushWip)({
-      repo,
+      repo: inContainer ? runClone : repoRoot,
       hostRepo: repoRoot,
       branch,
       baseBranch: config.mainBranch,
-      message: `${config.commitPrefix}: work in progress, run ${paths.runId} stopped`,
+      runId: paths.runId,
+      message: wipMessage(config.commitPrefix, paths.runId),
       trustedWorktree: !inContainer,
       agentStopped: inContainer
-        ? () => (deps.stopContainers ?? stopContainersMounting)(cloneDirs())
+        ? () =>
+            (deps.confirmAgentStopped ?? confirmAgentStopped)({
+              dirs: cloneDirs(runClone),
+              recorded: readRunResources(repoRoot, config.project, paths.runId)?.containers ?? [],
+              network: egress ? paths.network : undefined,
+            })
         : undefined,
     });
     log(
       result.pushed
-        ? `Stop requested: the work on ${branch} is on origin${result.commit ? ` (commit ${result.commit} holds what was not committed)` : ""}.`
+        ? result.ref
+          ? `Stop requested: the work on ${branch} is on origin, branch ${result.ref}${result.commit ? ` (commit ${result.commit} holds what was not committed)` : ""}.`
+          : `Stop requested: nothing on ${branch} was left to push.`
         : `Stop requested, but the work on ${branch} was not pushed: ${result.reason}`,
     );
     return result;
