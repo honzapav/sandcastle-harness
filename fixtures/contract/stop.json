@@ -6,7 +6,10 @@
   "startedAt": "2026-12-16T10:00:20.000Z",
   "endedAt": "2026-12-16T10:40:12.000Z",
   "branch": "backlog/issue-14",
-  "pr": { "number": 33, "url": "https://github.com/acme/shop/pull/33" },
+  "pr": {
+    "number": 33,
+    "url": "https://github.com/acme/shop/pull/33"
+  },
   "changedFiles": ["src/export/email.ts"],
   "costUsd": 2.01,
   "usage": {
@@ -40,6 +43,7 @@
       "dir .sandcastle/runs/r27"
     ],
     "left": [],
-    "skipped": []
+    "skipped": [],
+    "dockerUnavailable": false
   }
 }

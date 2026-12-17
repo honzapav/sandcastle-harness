@@ -13,14 +13,14 @@ import {
   cleanupRun,
   createRunDocker,
   parseCleanupArgs,
-  runAliveReason,
   runCleanupCommand,
+  runLiveness,
   writePendingStart,
 } from "./cleanup.mts";
 import { CommandError, describeError, errorReply, printJson } from "./commands/json.mts";
 import { isSupervisorCall, parseRunArgs, runReply, takeRunFlag } from "./commands/run.mts";
 import { runStatus, type StatusDeps, statusLines } from "./commands/status.mts";
-import { stopRun } from "./commands/stop.mts";
+import { stopExitCode, stopRun } from "./commands/stop.mts";
 import { ghCli, readThemes, themeLines } from "./commands/themes.mts";
 import {
   CLAUDE_HOME_PATH,
@@ -88,7 +88,7 @@ import {
   writeJsonFile,
   writeUpdatePending,
 } from "./run-result.mts";
-import { liveStartMarker, writeStartMarker } from "./run-state.mts";
+import { writeStartMarker } from "./run-state.mts";
 import {
   keepAwakePrefix,
   platformTools,
@@ -892,7 +892,7 @@ function statusDeps(config: HarnessConfig, deps: CleanupDeps): StatusDeps {
   return {
     repoRoot: process.cwd(),
     paths: paths(config),
-    aliveReason: () => runAliveReason(config.project, RUN_ID, deps),
+    liveness: () => runLiveness(config.project, RUN_ID, deps),
     processAlive: (record) => sameProcessAlive(record),
   };
 }
@@ -922,30 +922,30 @@ async function stopJson(config: HarnessConfig): Promise<void> {
   const say = (line: string): void => console.error(line);
   const deps = cleanupDeps(config, say);
   const request = runFile(process.cwd(), run, STOP_REQUEST_FILE);
-  printJson(
-    await stopRun({
-      runId: RUN_ID,
-      starting: () => liveStartMarker(process.cwd(), RUN_ID)?.pid,
-      sessionAlive: () => sessionAlive(config),
-      requestStop: () =>
-        writeJsonFile(request, { schema: 1, runId: RUN_ID, at: new Date().toISOString() }),
-      killSession: () => {
-        const killed = tmux(config, ["kill-session", "-t", socket(config)]).status === 0;
-        // A run that goes on was not asked to push anything by a later, plain stop.
-        if (!killed && sessionAlive(config)) rmSync(request, { force: true });
-        return killed;
-      },
-      aliveReason: () => runAliveReason(config.project, RUN_ID, deps),
-      timeoutMs:
-        hostPostStopBudgetMs(config.hostPostStop.length, config.hostPostStopTimeoutSeconds) +
-        STOP_MARGIN_MS,
-      cleanup: () => cleanupRun(config.project, RUN_ID, deps),
-      status: () => runStatus(statusDeps(config, readOnlyDeps(config))),
-      sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
-      now: Date.now,
-      log: say,
-    }),
-  );
+  const reply = await stopRun({
+    runId: RUN_ID,
+    sessionAlive: () => sessionAlive(config),
+    requestStop: () =>
+      writeJsonFile(request, { schema: 1, runId: RUN_ID, at: new Date().toISOString() }),
+    killSession: () => {
+      const killed = tmux(config, ["kill-session", "-t", socket(config)]).status === 0;
+      // A run that goes on was not asked to push anything by a later, plain stop.
+      if (!killed && sessionAlive(config)) rmSync(request, { force: true });
+      return killed;
+    },
+    liveness: () => runLiveness(config.project, RUN_ID, deps),
+    timeoutMs:
+      hostPostStopBudgetMs(config.hostPostStop.length, config.hostPostStopTimeoutSeconds) +
+      STOP_MARGIN_MS,
+    cleanup: () => cleanupRun(config.project, RUN_ID, deps),
+    status: () => runStatus(statusDeps(config, readOnlyDeps(config))),
+    sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+    now: Date.now,
+    log: say,
+  });
+  printJson(reply);
+  // The run is stopped; 3 says something of it is still on the machine.
+  process.exitCode = stopExitCode(reply);
 }
 
 function usage(): never {

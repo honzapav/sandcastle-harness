@@ -243,6 +243,10 @@ test("a run whose last supervisor is still finishing is not started again yet", 
   const other = steps({ activeRuns: () => [stopping("r3")], installState: () => stale });
   updateSharedClone(other.steps);
   assert.ok(!other.calls.includes("npm ci"));
+  assert.throws(
+    () => updateSharedClone(steps({ activeRuns: () => [stopping("r7")] }).steps),
+    (e: unknown) => e instanceof RetryableStartError && e.reason === "run-ending",
+  );
 });
 
 test("which errors mean start again later, which mean something is wrong, and which are not the launcher's to report", () => {

@@ -1,5 +1,10 @@
 import { writeSync } from "node:fs";
-import { CleanupArgsError, CleanupBusyError, RunAliveError } from "../cleanup.mts";
+import {
+  CleanupArgsError,
+  CleanupBusyError,
+  LivenessUnknownError,
+  RunAliveError,
+} from "../cleanup.mts";
 import { ConfigError } from "../config.mts";
 import { SessionRunningError, StartError } from "../launch.mts";
 import { MainTreeError } from "../main-tree.mts";
@@ -68,6 +73,7 @@ export function describeError(e: unknown): DescribedError {
   if (e instanceof LockLostError) return retry("lock-lost", message);
   if (e instanceof CleanupBusyError) return retry("cleanup-busy", message);
   if (e instanceof RunAliveError) return retry("run-alive", message);
+  if (e instanceof LivenessUnknownError) return retry("liveness-unknown", message);
   // Another run holds the ports now; a later start finds free ones.
   if (e instanceof RunPortsError) return retry("ports", message);
   if (e instanceof RunIdError || e instanceof CleanupArgsError) return fail("usage", message, 2);

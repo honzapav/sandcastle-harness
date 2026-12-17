@@ -26,7 +26,7 @@ function repo(runId: string, over: Partial<StatusDeps> = {}): StatusDeps {
   return {
     repoRoot,
     paths: runPaths("shop", runId),
-    aliveReason: () => undefined,
+    liveness: () => ({ state: "dead" }),
     processAlive: () => false,
     ...over,
   };
@@ -65,7 +65,9 @@ test("a run nothing is on record for is unknown, not an error", () => {
 });
 
 test("a run whose launcher is still starting it is preparing", () => {
-  const deps = repo("r27", { aliveReason: () => "starting, launcher process 48100" });
+  const deps = repo("r27", {
+    liveness: () => ({ state: "alive", reason: "starting, launcher process 48100" }),
+  });
   writeJsonFile(runFile(deps.repoRoot, deps.paths, LAUNCH_FILE), {
     schema: 1,
     runId: "r27",
@@ -79,7 +81,7 @@ test("a run whose launcher is still starting it is preparing", () => {
 test("a run whose supervisor works is working, with what the supervisor last wrote", () => {
   const seen: { pid: number; started?: string }[] = [];
   const deps = repo("r27", {
-    aliveReason: () => "tmux session sandcastle-shop-r27",
+    liveness: () => ({ state: "alive", reason: "tmux session sandcastle-shop-r27" }),
     processAlive: (record) => {
       seen.push(record);
       return true;
@@ -101,7 +103,7 @@ test("the phases map to the states: prepare, the agent's phases, hand-over", () 
     ["hand-over", "handing-over"],
   ] as const) {
     const deps = repo("r27", {
-      aliveReason: () => "supervisor process 48211",
+      liveness: () => ({ state: "alive", reason: "supervisor process 48211" }),
       processAlive: () => true,
     });
     writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), { ...WORKING, phase });
@@ -125,7 +127,9 @@ test("a supervisor that died without a result is failed, never working", () => {
   writeJsonFile(runFile(dead.repoRoot, dead.paths, STATE_FILE), state);
   assert.deepEqual(runStatus(dead), fixture("status-failed"));
   // Its tmux session still stands (or a process got its pid): failed all the same.
-  const lingering = repo("r29", { aliveReason: () => "tmux session sandcastle-shop-r29" });
+  const lingering = repo("r29", {
+    liveness: () => ({ state: "alive", reason: "tmux session sandcastle-shop-r29" }),
+  });
   writeJsonFile(runFile(lingering.repoRoot, lingering.paths, STATE_FILE), state);
   assert.deepEqual(runStatus(lingering), fixture("status-failed"));
 });
@@ -144,7 +148,7 @@ test("a finished run is its result, whatever else is on record", () => {
   for (const name of ["status-pr", "status-no-change"]) {
     const result = fixture(name);
     const deps = repo(result.runId, {
-      aliveReason: () => "tmux session",
+      liveness: () => ({ state: "alive", reason: "tmux session" }),
       processAlive: () => true,
     });
     writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), WORKING);
@@ -157,14 +161,19 @@ test("a finished run is its result, whatever else is on record", () => {
 
 test("run r0 has no records: its session says working or nothing is known", () => {
   assert.equal(
-    runStatus(repo("r0", { aliveReason: () => "tmux session sandcastle-shop" })).state,
+    runStatus(
+      repo("r0", { liveness: () => ({ state: "alive", reason: "tmux session sandcastle-shop" }) }),
+    ).state,
     "working",
   );
   assert.equal(runStatus(repo("r0")).state, "unknown");
 });
 
 test("status changes nothing on disk", () => {
-  const deps = repo("r27", { aliveReason: () => "tmux session", processAlive: () => true });
+  const deps = repo("r27", {
+    liveness: () => ({ state: "alive", reason: "tmux session" }),
+    processAlive: () => true,
+  });
   writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), WORKING);
   const before = files(deps.repoRoot).map((file) => [file, readFileSync(file, "utf8")]);
   runStatus(deps);
@@ -185,4 +194,26 @@ test("status without --json says the same in lines", () => {
     "run r99: unknown",
     "Nothing on this machine is on record for run r99.",
   ]);
+});
+
+test("when it cannot be told whether the run goes on, a run without a live supervisor on record is unknown, not failed", () => {
+  const reason =
+    "tmux could not be asked about session sandcastle-shop-r27, so whether the run is going on is not known";
+  const deps = repo("r27", { liveness: () => ({ state: "unknown", reason }) });
+  writeJsonFile(runFile(deps.repoRoot, deps.paths, LAUNCH_FILE), {
+    schema: 1,
+    runId: "r27",
+    theme: "backlog/issue-14",
+    account: null,
+    launchedAt: "2026-12-16T10:00:00.000Z",
+  });
+  const status = runStatus(deps);
+  assert.equal(status.state, "unknown");
+  assert.equal(status.outcome, null);
+  assert.equal(status.branch, "backlog/issue-14");
+  assert.match(status.reason ?? "", /tmux could not be asked/);
+  // A supervisor on record decides by itself, whatever tmux says.
+  writeJsonFile(runFile(deps.repoRoot, deps.paths, STATE_FILE), WORKING);
+  assert.equal(runStatus({ ...deps, processAlive: () => true }).state, "working");
+  assert.equal(runStatus(deps).state, "failed");
 });

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { RESOURCES_FILE } from "../cleanup.mts";
+import { type Liveness, RESOURCES_FILE } from "../cleanup.mts";
 import type { RunPaths } from "../run-dir.mts";
 import { DEFAULT_RUN_ID } from "../run-id.mts";
 import {
@@ -29,14 +29,15 @@ import { SCHEMA } from "./json.mts";
 //   is starting it, or its session is up and the supervisor has not written
 //   yet.
 // - A run with something on record and nothing alive is failed; a run with
-//   nothing at all is unknown.
+//   nothing at all is unknown, and so is one of which it cannot be told
+//   whether it goes on (tmux could not be asked).
 
 export interface StatusDeps {
   /** The shared clone. */
   repoRoot: string;
   paths: RunPaths;
-  /** Why the run counts as going on (cleanup.mts, runAliveReason), or undefined. */
-  aliveReason: () => string | undefined;
+  /** Whether the run is going on, as far as it can be told (cleanup.mts, runLiveness). */
+  liveness: () => Liveness;
   /** Whether the recorded process is still that process (update-lock.mts, sameProcessAlive). */
   processAlive: (record: { pid: number; started?: string }) => boolean;
 }
@@ -104,7 +105,8 @@ export function runStatus(deps: StatusDeps): RunStatus {
     startedAt: launch?.launchedAt ?? null,
     branch: launch?.theme ?? null,
   };
-  if (deps.aliveReason() !== undefined) {
+  const liveness = deps.liveness();
+  if (liveness.state === "alive") {
     // Run r0 writes no state: its session is all there is to see.
     return paths.runId === DEFAULT_RUN_ID
       ? { ...launched, state: "working" }
@@ -113,6 +115,12 @@ export function runStatus(deps: StatusDeps): RunStatus {
   const trace =
     launch !== undefined ||
     (paths.runId !== DEFAULT_RUN_ID && existsSync(join(repoRoot, paths.dir, RESOURCES_FILE)));
+  // tmux could not be asked: the run may be going on, so it is not failed.
+  if (liveness.state === "unknown")
+    return {
+      ...launched,
+      reason: `The state of run ${paths.runId} is not known: ${liveness.reason}.`,
+    };
   if (trace)
     return {
       ...launched,

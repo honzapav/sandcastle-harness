@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { CleanupBusyError, type CleanupResult, RunAliveError } from "../cleanup.mts";
 import type { RunStatus } from "../run-result.mts";
 import { CommandError } from "./json.mts";
-import { type StopDeps, type StopReply, stopRun } from "./stop.mts";
+import { type StopDeps, type StopReply, stopExitCode, stopRun } from "./stop.mts";
 
 const fixture = <T extends object>(name: string): T =>
   JSON.parse(
@@ -23,7 +23,6 @@ function fakeRun(over: Partial<StopDeps> & { endsAfter?: number } = {}) {
   let clock = 0;
   const deps: StopDeps = {
     runId: "r27",
-    starting: () => undefined,
     sessionAlive: () => session,
     requestStop: () => log.push("request"),
     killSession: () => {
@@ -31,9 +30,13 @@ function fakeRun(over: Partial<StopDeps> & { endsAfter?: number } = {}) {
       session = false;
       return true;
     },
-    aliveReason: () => {
+    liveness: () => {
       if (!session && supervisor && ++polls > (over.endsAfter ?? 2)) supervisor = false;
-      return session ? "tmux session" : supervisor ? "supervisor process 48211" : undefined;
+      return session
+        ? { state: "alive", reason: "tmux session" }
+        : supervisor
+          ? { state: "alive", reason: "supervisor process 48211" }
+          : { state: "dead" };
     },
     sleep: async (ms) => {
       clock += ms;
@@ -42,7 +45,7 @@ function fakeRun(over: Partial<StopDeps> & { endsAfter?: number } = {}) {
     timeoutMs: 60_000,
     cleanup: async (): Promise<CleanupResult> => {
       log.push("cleanup");
-      return { runId: "r27", ...(CLEANED as Omit<CleanupResult, "runId">) };
+      return { runId: "r27", removed: CLEANED.removed, left: [], skipped: [] };
     },
     status: () => {
       log.push("status");
@@ -75,7 +78,10 @@ test("stop on a run that already ended, and a second stop: no signal, a cleanup 
   const first = await stopRun(deps);
   const second = await stopRun(deps);
   assert.deepEqual(first, second);
-  assert.deepEqual(first, { ...STOPPED, cleanup: { removed: [], left: [], skipped: [] } });
+  assert.deepEqual(first, {
+    ...STOPPED,
+    cleanup: { removed: [], left: [], skipped: [], dockerUnavailable: false },
+  });
   assert.ok(!log.includes("kill") && !log.includes("request"));
 });
 
@@ -87,7 +93,7 @@ test("a session that ended between the look and the kill is a stopped run, not a
       session = false;
       return false;
     },
-    aliveReason: () => undefined,
+    liveness: () => ({ state: "dead" }),
   });
   assert.equal((await stopRun(deps)).state, "stopped");
 });
@@ -102,7 +108,10 @@ test("a session that cannot be ended is an error, and nothing is cleaned", async
 });
 
 test("a run that is still being started is not stopped: repeat later", async () => {
-  const { deps, log } = fakeRun({ starting: () => 48100, sessionAlive: () => false });
+  const { deps, log } = fakeRun({
+    sessionAlive: () => false,
+    liveness: () => ({ state: "alive", reason: "starting, launcher process 48100 has begun" }),
+  });
   await assert.rejects(
     stopRun(deps),
     (e: unknown) => e instanceof CommandError && e.reason === "run-starting" && e.exitCode === 75,
@@ -130,10 +139,37 @@ test("a cleanup that is refused is passed on as it is: busy and alive are both t
   }
 });
 
-test("what the cleanup left is in the reply; the run is stopped all the same", async () => {
-  const left = { runId: "r27", removed: [], left: ["docker: daemon not reachable"], skipped: [] };
+test("what the cleanup left is in the reply, the run is stopped all the same, and the exit code is the cleanup's 3", async () => {
+  const left = {
+    runId: "r27",
+    removed: ["ports from 21022"],
+    left: ["docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock"],
+    skipped: [],
+  };
   const { deps } = fakeRun({ cleanup: async () => left });
   const reply = await stopRun(deps);
+  assert.deepEqual(reply, fixture<StopReply>("stop-left"));
   assert.equal(reply.state, "stopped");
-  assert.deepEqual(reply.cleanup.left, ["docker: daemon not reachable"]);
+  assert.equal(reply.cleanup.dockerUnavailable, true);
+  assert.equal(stopExitCode(reply), 3);
+  assert.equal(stopExitCode(STOP), 0);
+  // Left for another reason: docker was reachable.
+  const other = await stopRun(
+    fakeRun({ cleanup: async () => ({ ...left, left: ["hostPostStop: exit 1"] }) }).deps,
+  );
+  assert.equal(other.cleanup.dockerUnavailable, false);
+  assert.equal(stopExitCode(other), 3);
+});
+
+test("when it cannot be told whether the run goes on, nothing is signalled or cleaned: repeat later", async () => {
+  const { deps, log } = fakeRun({
+    sessionAlive: () => false,
+    liveness: () => ({ state: "unknown", reason: "tmux could not be asked" }),
+  });
+  await assert.rejects(
+    stopRun(deps),
+    (e: unknown) =>
+      e instanceof CommandError && e.reason === "liveness-unknown" && e.exitCode === 75,
+  );
+  assert.deepEqual(log, []);
 });

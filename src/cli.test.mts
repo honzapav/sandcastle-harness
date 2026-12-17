@@ -573,7 +573,7 @@ test("stop --json on a run that never was, twice: exit 0 both times, the same re
   assert.deepEqual(replies[0], replies[1]);
   assert.deepEqual(replies[0], {
     ...contract("status-unknown"),
-    cleanup: { removed: [], left: [], skipped: [] },
+    cleanup: { removed: [], left: [], skipped: [], dockerUnavailable: false },
   });
 });
 
@@ -614,4 +614,38 @@ test("a bare `run`, as the session of an older launcher calls it, is still the s
     assert.match(result.stdout, /The supervisor crashed: /);
     assert.doesNotMatch(result.stdout, /"schema"/);
   }
+});
+
+test("stop --json with docker down: the reply on stdout, what is left in it, exit 3 like cleanup", () => {
+  const root = repo(valid);
+  const dir = leftRun(root, "r7");
+  const result = cli(
+    root,
+    ["stop", "--run", "r7", "--json"],
+    fakeTools({ docker: DOCKER_DOWN, tmux: NO_SESSION }),
+  );
+  assert.equal(result.status, 3, result.stderr);
+  const reply = JSON.parse(result.stdout);
+  assert.equal(reply.schema, 1);
+  assert.equal(reply.runId, "r7");
+  assert.equal(reply.error, undefined);
+  assert.equal(reply.cleanup.dockerUnavailable, true);
+  assert.match(reply.cleanup.left[0], /^docker: .*Cannot connect to the Docker daemon/);
+  assert.equal(existsSync(join(dir, "agent-repo", "file.txt")), true);
+});
+
+test("stop --json and status --json when tmux cannot be asked: nothing cleaned, exit 75; status says unknown", () => {
+  const root = repo(valid);
+  const dir = leftRun(root, "r7");
+  const env = fakeTools({ docker: EMPTY_DOCKER, tmux: "exit 127" });
+  const stopped = cli(root, ["stop", "--run", "r7", "--json"], {
+    ...env,
+    DOCKER_CALLS: join(dir, "..", "docker-calls"),
+  });
+  assert.equal(stopped.status, 75, stopped.stderr);
+  assert.equal(JSON.parse(stopped.stdout).error.reason, "liveness-unknown");
+  assert.equal(existsSync(join(dir, "agent-repo", "file.txt")), true);
+  const status = cli(root, ["status", "--run", "r7", "--json"], env);
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).state, "unknown");
 });

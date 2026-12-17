@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { CleanupBusyError, RunAliveError } from "../cleanup.mts";
+import { CleanupBusyError, LivenessUnknownError, RunAliveError } from "../cleanup.mts";
 import { ConfigError } from "../config.mts";
 import { SessionRunningError, StartError } from "../launch.mts";
 import { RunIdError } from "../run-id.mts";
@@ -35,6 +35,7 @@ test("every error has a reason and an exit code: 75 to repeat, 2 for the argumen
   assert.deepEqual(of(new LockTimeoutError("x")), ["lock-timeout", 75, true]);
   assert.deepEqual(of(new CleanupBusyError("x")), ["cleanup-busy", 75, true]);
   assert.deepEqual(of(new RunAliveError("x")), ["run-alive", 75, true]);
+  assert.deepEqual(of(new LivenessUnknownError("x")), ["liveness-unknown", 75, true]);
   assert.deepEqual(of(new RunPortsError("x")), ["ports", 75, true]);
   assert.deepEqual(of(new CommandError("github-unreadable", "x", { retryable: true })), [
     "github-unreadable",

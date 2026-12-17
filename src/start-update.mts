@@ -111,6 +111,7 @@ function refuseStart(steps: UpdateSteps, active: ActiveRun[]): void {
   if (ending)
     throw new RetryableStartError(
       `Run ${runId} is not started yet: the supervisor of its last loop (process ${ending.pid}) is still finishing; start again when it has ended.`,
+      "run-ending",
     );
   const others = active.filter((run) => run.runId !== runId);
   const hooks = config.hostPreStart.length + config.hostPostStop.length > 0;
