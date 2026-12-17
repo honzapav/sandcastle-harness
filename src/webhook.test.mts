@@ -242,6 +242,29 @@ test("unknown parts stay out of the body, ok goes on batch-summary, the run tag 
     at,
   );
   assert.equal(empty.duvod, "Empty batch: b has no change against main. #4 waits for #3 (open).");
+  assert.ok(!("blokovano" in empty) && !("blokace_selhala" in empty));
+  const blocked = loopEventBody(
+    {
+      event: "batch-summary",
+      message: "Batch b: complete",
+      run: "2/24",
+      ok: true,
+      blocked: [3],
+      blockFailed: [4],
+    },
+    ctx,
+    {},
+    at,
+  );
+  assert.deepEqual(blocked.blokovano, [3]);
+  assert.deepEqual(blocked.blokace_selhala, [4]);
+  const none = loopEventBody(
+    { event: "batch-summary", message: "m", run: "2/24", ok: true, blocked: [], blockFailed: [] },
+    ctx,
+    {},
+    at,
+  );
+  assert.ok(!("blokovano" in none) && !("blokace_selhala" in none));
 });
 
 test("event types follow the receiver: stopped is stop, the rest keep their names", () => {

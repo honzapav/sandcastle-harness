@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 
-// With the loop webhook on and a backlog at start, the batch PR is the
-// harness's, not the agent's first issue's: a draft opens when the batch
-// starts, so the PR and its URL exist from the first event on (the webhook
-// carries it), every finished issue adds its `Closes #<n>` line, and after a
+// With a backlog at start, the batch PR is the harness's, not the agent's
+// first issue's: a draft opens when the batch starts, so the PR and its URL
+// exist from the first event on (the webhook, when one is set, carries it),
+// every finished issue adds its `Closes #<n>` line, and after a
 // batch that ended well the draft is marked ready for review (a resumed one
 // only when it carries the agent label). GitHub refuses a PR without commits, so a new batch branch starts
 // with an empty commit on mainBranch, made through the API. Every call goes
@@ -318,4 +318,52 @@ export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
   if (!view.isDraft || !/\bcloses\s+#\d+/i.test(body)) return false;
   gh(["pr", "ready", String(pr)]);
   return true;
+}
+
+export interface BlockResult {
+  /** Issues that got the label. */
+  blocked: number[];
+  /** Issues gh refused to label, with gh's reason: they are not blocked. */
+  failed: { issue: number; reason: string }[];
+  /** Labelled issues whose comment failed. */
+  uncommented: number[];
+}
+
+/**
+ * Adds `label` to each issue and leaves `comment` on it. gh refuses a label
+ * the repo lacks, so the label is created first (`gh label create` refuses
+ * one that exists and leaves it as it is). An issue gh refuses is reported
+ * and the rest goes on; the comment goes only to an issue that got the label.
+ */
+export function blockIssues(gh: Gh, issues: number[], label: string, comment: string): BlockResult {
+  const result: BlockResult = { blocked: [], failed: [], uncommented: [] };
+  if (issues.length === 0) return result;
+  try {
+    gh([
+      "label",
+      "create",
+      label,
+      "--color",
+      "B60205",
+      "--description",
+      "The agent could not get this done; a human has to look before it is taken again.",
+    ]);
+  } catch {
+    // It exists, or gh is failing: the labelling below tells which.
+  }
+  for (const issue of issues) {
+    try {
+      gh(["issue", "edit", String(issue), "--add-label", label]);
+    } catch (e) {
+      result.failed.push({ issue, reason: (e as Error).message });
+      continue;
+    }
+    result.blocked.push(issue);
+    try {
+      gh(["issue", "comment", String(issue), "--body", comment]);
+    } catch {
+      result.uncommented.push(issue);
+    }
+  }
+  return result;
 }

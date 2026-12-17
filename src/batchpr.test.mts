@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  blockIssues,
   createBatchBranch,
   createDraftPr,
   dropFalseClosesOfBatchPr,
@@ -402,4 +403,65 @@ test("dropFalseClosesOfBatchPr throws when the PR cannot be read", () => {
     () => dropFalseClosesOfBatchPr(gh, 12, { label: "agent", branch: "b", own: true }),
     /HTTP 502/,
   );
+});
+
+test("blockIssues creates the label, labels every issue and comments why", () => {
+  const { gh, calls } = fakeGh([
+    ["label create", ""],
+    ["issue edit", ""],
+    ["issue comment", ""],
+  ]);
+  assert.deepEqual(blockIssues(gh, [3, 4], "agent-blocked", "No code change."), {
+    blocked: [3, 4],
+    failed: [],
+    uncommented: [],
+  });
+  assert.deepEqual(calls[0].slice(0, 3), ["label", "create", "agent-blocked"]);
+  assert.deepEqual(calls.slice(1), [
+    ["issue", "edit", "3", "--add-label", "agent-blocked"],
+    ["issue", "comment", "3", "--body", "No code change."],
+    ["issue", "edit", "4", "--add-label", "agent-blocked"],
+    ["issue", "comment", "4", "--body", "No code change."],
+  ]);
+});
+
+test("blockIssues labels in a repo where the label exists: the refused create is no failure", () => {
+  const { gh } = fakeGh([
+    ["label create", new Error("label with name agent-blocked already exists")],
+    ["issue edit", ""],
+    ["issue comment", ""],
+  ]);
+  assert.deepEqual(blockIssues(gh, [3], "agent-blocked", "x").blocked, [3]);
+});
+
+test("blockIssues with no issue asks gh for nothing", () => {
+  const { gh, calls } = fakeGh([]);
+  assert.deepEqual(blockIssues(gh, [], "agent-blocked", "x").blocked, []);
+  assert.deepEqual(calls, []);
+});
+
+test("blockIssues goes on after an issue gh refuses, and comments only on a labelled one", () => {
+  const { gh, calls } = fakeGh([
+    ["label create", ""],
+    ["issue edit 3", new Error("'agent-blocked' not found")],
+    ["issue edit 4", ""],
+    ["issue comment", ""],
+  ]);
+  const result = blockIssues(gh, [3, 4], "agent-blocked", "No code change.");
+  assert.deepEqual(result.blocked, [4]);
+  assert.deepEqual(result.failed, [{ issue: 3, reason: "'agent-blocked' not found" }]);
+  assert.ok(!calls.some((c) => c[1] === "comment" && c[2] === "3"));
+});
+
+test("blockIssues counts an issue as blocked when only its comment fails", () => {
+  const { gh } = fakeGh([
+    ["label create", ""],
+    ["issue edit", ""],
+    ["issue comment", new Error("HTTP 502")],
+  ]);
+  assert.deepEqual(blockIssues(gh, [3], "agent-blocked", "No code change."), {
+    blocked: [3],
+    failed: [],
+    uncommented: [3],
+  });
 });

@@ -11,6 +11,7 @@ import {
   type PredecessorFacts,
   predecessorMap,
   waitOf,
+  waitOrUnknown,
   workableThemes,
 } from "./predecessors.mts";
 
@@ -291,4 +292,25 @@ test("gh facts: a failing gh is unknown, never a wait", () => {
 
 test("the phrases are lowercase, so the case-insensitive match finds every spelling", () => {
   for (const phrase of DEPENDENCY_PHRASES) assert.equal(phrase, phrase.toLowerCase());
+});
+
+test("waitOrUnknown: a predecessor that cannot be read is unknown, never taken for closed", () => {
+  const map = new Map([[9, [5, 6]]]);
+  const pr = [{ number: 419, head: "other" }];
+  // Readable and done: nothing holds the issue back.
+  assert.equal(waitOrUnknown(9, "b", map, facts({ 5: false, 6: false })), undefined);
+  assert.equal(waitOrUnknown(10, "b", map, facts({})), undefined, "no predecessors");
+  // The issue's own state is not given.
+  assert.equal(waitOrUnknown(9, "b", map, facts({ 5: false })), "unknown");
+  // Closed, but the PRs that may hold its code cannot be listed.
+  assert.equal(waitOrUnknown(9, "b", map, facts({ 5: false, 6: false }, {}, false)), "unknown");
+  // A known wait wins over an unknown predecessor, whichever comes first.
+  assert.deepEqual(waitOrUnknown(9, "b", map, facts({ 6: true })), { issue: 9, predecessor: 6 });
+  assert.deepEqual(waitOrUnknown(9, "b", map, facts({ 5: false, 6: false }, { 6: pr })), {
+    issue: 9,
+    predecessor: 6,
+    pr: 419,
+  });
+  // The PR of the theme's own branch holds nothing back.
+  assert.equal(waitOrUnknown(9, "other", map, facts({ 5: false, 6: false }, { 6: pr })), undefined);
 });
