@@ -198,3 +198,26 @@ export function commandOf(argv: string[]): { command: string | undefined; args: 
   }
   return { command: undefined, args: argv };
 }
+
+/** The commands whose stdout is one JSON object with `--json`; `run` always is one. */
+const JSON_COMMANDS = ["themes", "status", "stop"];
+
+/** A launcher call: its command, the arguments with the command first, and whether stdout is one JSON object. */
+export function invocation(argv: string[]): {
+  command: string | undefined;
+  args: string[];
+  supervisor: boolean;
+  json: boolean;
+} {
+  const { command, args } = commandOf(argv);
+  const supervisor = isSupervisorCall(args);
+  const jsonCommand =
+    command === "run" || (JSON_COMMANDS.includes(command ?? "") && args.includes("--json"));
+  return { command, args, supervisor, json: !supervisor && jsonCommand };
+}
+
+/** The pid of the session's first pane, from `tmux list-panes -F '#{pane_pid}'`. */
+export function panePid(status: number | null, stdout: string): number | null {
+  const pid = Number(stdout.trim().split("\n")[0]);
+  return status === 0 && Number.isInteger(pid) && pid > 0 ? pid : null;
+}

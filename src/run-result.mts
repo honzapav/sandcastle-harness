@@ -21,7 +21,7 @@ export const RESULT_FILE = "result.json";
 export const LAUNCH_FILE = "launch.json";
 export const STOP_REQUEST_FILE = "stop-request.json";
 /** Whether a newer harness waits for the repo's runs to end, as the last start or check found it. */
-export const UPDATE_PENDING_PATH = `${LOGS_DIR}/harness-update.json`;
+const UPDATE_PENDING_PATH = `${LOGS_DIR}/harness-update.json`;
 
 export type RunState =
   | "preparing"

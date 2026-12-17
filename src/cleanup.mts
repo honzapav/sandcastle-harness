@@ -316,18 +316,23 @@ export type AsyncDockerExec = (args: string[]) => Promise<string>;
 /** How long one docker question of a running supervisor may take. */
 export const DOCKER_ASK_TIMEOUT_MS = 5_000;
 
-const dockerCliAsync: AsyncDockerExec = (args) =>
-  new Promise((resolve, reject) => {
-    execFile(
-      "docker",
-      args,
-      { encoding: "utf8", timeout: DOCKER_ASK_TIMEOUT_MS },
-      (error, stdout, stderr) => {
-        if (error) reject(Object.assign(error, { stderr }));
-        else resolve(stdout.trim());
-      },
-    );
-  });
+/** The docker CLI, each call given `timeoutMs`; a failed call rejects with docker's stderr on the error. */
+export function dockerExec(timeoutMs: number): AsyncDockerExec {
+  return (args) =>
+    new Promise((resolve, reject) => {
+      execFile(
+        "docker",
+        args,
+        { encoding: "utf8", timeout: timeoutMs },
+        (error, stdout, stderr) => {
+          if (error) reject(Object.assign(error, { stderr }));
+          else resolve(stdout.trim());
+        },
+      );
+    });
+}
+
+const dockerCliAsync = dockerExec(DOCKER_ASK_TIMEOUT_MS);
 
 /** Mount sources of the containers already looked at; a container's mounts never change. */
 const mountsSeen = new Map<string, string[]>();

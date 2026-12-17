@@ -22,17 +22,15 @@ import {
   CommandError,
   describeError,
   errorReply,
-  handOverEnded,
-  harnessTooOld,
-  launcherKnowsCommands,
-  launcherVersion,
+  handOverExit,
+  handOverRefusal,
   printJson,
 } from "./commands/json.mts";
 import {
   type ActiveThemes,
   activeThemes,
-  commandOf,
-  isSupervisorCall,
+  invocation,
+  panePid,
   parseRunArgs,
   refuseActiveTheme,
   runReply,
@@ -447,12 +445,10 @@ function upgradeTo(source: string, version: string, installed: string): void {
 // before the Dispatcher's commands `run` is the supervisor, which would start
 // in the caller's foreground and ignore the arguments.
 function handOver(launcher: string, reason: string): never {
-  if (JSON_MODE && !launcherKnowsCommands(launcher)) {
-    removeStartMarker?.();
-    throw harnessTooOld(launcherVersion(launcher));
-  }
-  console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
+  const refusal = handOverRefusal(JSON_MODE, launcher);
   removeStartMarker?.();
+  if (refusal) throw refusal;
+  console.log(`${reason}; restarting sandcastle-loop ${process.argv.slice(2).join(" ")}.`);
   const ended = handOverWithLock(heldLock, launcherAdoptsLock(launcher), (lockEnv) => {
     const rerun = spawnSync(launcher, process.argv.slice(2), {
       stdio: "inherit",
@@ -461,8 +457,7 @@ function handOver(launcher: string, reason: string): never {
     return { status: rerun.status, signal: rerun.signal };
   });
   // Killed before it answered: the reply is this launcher's to give.
-  if (ended.status === null && JSON_MODE) throw handOverEnded(ended.signal);
-  process.exit(ended.status ?? 1);
+  process.exit(handOverExit(JSON_MODE, ended));
 }
 
 function requiredTools(config: HarnessConfig): string[] {
@@ -755,48 +750,58 @@ async function start(
         ["new-session", "-d", "-s", session, "-c", process.cwd(), command],
         { inherit: true },
       );
-      if (created.status !== 0) throw new StartError("tmux new-session failed.");
-      spawnSync("sleep", ["2"]);
-      if (!sessionAlive(config)) {
-        throw new StartError(
-          `Loop exited right after start: the tokens could not be read inside tmux (see ${loopLog(config)}).`,
-        );
-      }
+      confirmSessionUp(config, created.status);
     },
-    report: (claudeService) => {
-      if (dispatched) {
-        const pane = tmux(config, ["list-panes", "-t", session, "-F", "#{pane_pid}"]);
-        const pid = Number(pane.stdout.trim().split("\n")[0]);
-        printJson(
-          runReply({
-            repoRoot: process.cwd(),
-            paths: run,
-            theme: dispatched.theme,
-            account: profile,
-            pid: pane.status === 0 && Number.isInteger(pid) && pid > 0 ? pid : null,
-            harness: installedHarnessVersion(),
-            harnessUpdatePending: readUpdatePending(process.cwd()),
-          }),
-        );
-        return;
-      }
-      const where =
-        config.sandbox === "host"
-          ? `on the host (Claude config in ${CLAUDE_HOME_PATH})`
-          : `in Docker image ${config.image}`;
-      for (const line of startedLines({
-        runId: RUN_ID,
-        session,
-        branch: describeBatchBranch(config).label,
-        where,
-        profile,
-        claudeService,
-        logPath: loopLog(config),
-      }))
-        console.log(line);
-    },
+    report: (claudeService) =>
+      dispatched
+        ? reportDispatched(config, dispatched.theme, profile)
+        : reportStarted(config, profile, claudeService),
     unmark: () => removeStartMarker?.(),
   });
+}
+
+/** The session is there and its command did not end right away; it ends when the tokens cannot be read. */
+function confirmSessionUp(config: HarnessConfig, created: number | null): void {
+  if (created !== 0) throw new StartError("tmux new-session failed.");
+  spawnSync("sleep", ["2"]);
+  if (sessionAlive(config)) return;
+  throw new StartError(
+    `Loop exited right after start: the tokens could not be read inside tmux (see ${loopLog(config)}).`,
+  );
+}
+
+/** What `run` prints once the session is up: one JSON object. */
+function reportDispatched(config: HarnessConfig, theme: string, profile?: string): void {
+  const pane = tmux(config, ["list-panes", "-t", socket(config), "-F", "#{pane_pid}"]);
+  printJson(
+    runReply({
+      repoRoot: process.cwd(),
+      paths: paths(config),
+      theme,
+      account: profile,
+      pid: panePid(pane.status, pane.stdout),
+      harness: installedHarnessVersion(),
+      harnessUpdatePending: readUpdatePending(process.cwd()),
+    }),
+  );
+}
+
+/** What `start` tells the operator once the session is up. */
+function reportStarted(config: HarnessConfig, profile: string | undefined, claudeService: string) {
+  const where =
+    config.sandbox === "host"
+      ? `on the host (Claude config in ${CLAUDE_HOME_PATH})`
+      : `in Docker image ${config.image}`;
+  for (const line of startedLines({
+    runId: RUN_ID,
+    session: socket(config),
+    branch: describeBatchBranch(config).label,
+    where,
+    profile,
+    claudeService,
+    logPath: loopLog(config),
+  }))
+    console.log(line);
 }
 
 // The supervisor gets a SIGHUP from the kill and runs hostPostStop itself
@@ -1154,36 +1159,36 @@ const COMMANDS: Record<string, Command> = {
 
 /** The commands that name their run with `--run`; `--run-id` means the same there. */
 const RUN_FLAG_COMMANDS = ["status", "stop"];
-/** The commands whose stdout is one JSON object: always for `run`, with `--json` for the others. */
-const JSON_COMMANDS = ["themes", "status", "stop"];
+
+/** The run the call is about, and the arguments without the flag that named it. */
+function takeRun(argv: string[]): { runId: string; args: string[] } {
+  const taken = takeRunId(argv);
+  if (!RUN_FLAG_COMMANDS.includes(argv[0] ?? "")) return taken;
+  const flag = takeRunFlag(taken.args);
+  return flag.runId === undefined ? taken : { runId: flag.runId, args: flag.args };
+}
+
+/** Only start and check work under the update lock; a lock handed to any other command has done its job once this launcher is loaded. */
+function letGoOfHandedLock(command: string): void {
+  if (SELF_UPDATING_COMMANDS.includes(command)) return;
+  handedLock?.();
+  handedLock = undefined;
+}
 
 async function main(): Promise<void> {
   // The command first, wherever the flags were: `--json status --run r5`.
-  const { command: named, args: argv } = commandOf(process.argv.slice(2));
-  const supervisor = isSupervisorCall(argv);
-  JSON_MODE =
-    !supervisor &&
-    (named === "run" || (JSON_COMMANDS.includes(named ?? "") && argv.includes("--json")));
+  const call = invocation(process.argv.slice(2));
+  JSON_MODE = call.json;
   // In JSON mode stdout is the reply's alone (printJson writes to it directly).
   if (JSON_MODE) console.log = (...line: unknown[]) => console.error(...line);
-  let taken = takeRunId(argv);
-  if (RUN_FLAG_COMMANDS.includes(argv[0] ?? "")) {
-    const flag = takeRunFlag(taken.args);
-    if (flag.runId !== undefined) taken = { runId: flag.runId, args: flag.args };
-  }
+  const taken = takeRun(call.args);
   RUN_ID = taken.runId;
   const args = taken.args.filter((arg) => arg !== "--review-only");
   const reviewOnly = taken.args.includes("--review-only");
-  const command = supervisor ? "supervise" : args[0];
-  const run =
-    command !== undefined && Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
+  const command = call.supervisor ? "supervise" : (args[0] ?? "");
+  const run = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
   if (!run) usage();
-  // Only start and check work under the update lock; a lock handed to any
-  // other command has done its job once this launcher is loaded.
-  if (!SELF_UPDATING_COMMANDS.includes(command as string)) {
-    handedLock?.();
-    handedLock = undefined;
-  }
+  letGoOfHandedLock(command);
   // A start says so before it waits for the update lock, here or while its
   // config is read: until the start marker is written under that lock, a
   // cleanup would take a run being started again for a dead one with a
@@ -1193,17 +1198,18 @@ async function main(): Promise<void> {
   await run(loadConfigOrUpdate(command), args[1], reviewOnly, args.slice(1));
 }
 
-main().catch((e: unknown) => {
-  if (JSON_MODE) {
-    // The error is the reply: one object with a reason, and the exit code
-    // that says whether the same call can be repeated.
-    const described = describeError(e);
-    console.error(
-      described.reason === "internal" && e instanceof Error ? e.stack : described.message,
-    );
-    printJson(errorReply(described));
-    process.exit(described.exitCode);
-  }
+/** The error is the reply: one object with a reason, and the exit code that says whether the same call can be repeated. */
+function failAsJson(e: unknown): never {
+  const described = describeError(e);
+  console.error(
+    described.reason === "internal" && e instanceof Error ? e.stack : described.message,
+  );
+  printJson(errorReply(described));
+  process.exit(described.exitCode);
+}
+
+/** The error as the operator reads it. */
+function failAsText(e: unknown): never {
   if (e instanceof CommandError) {
     console.error(e.message);
     process.exit(e.exitCode);
@@ -1219,4 +1225,6 @@ main().catch((e: unknown) => {
       : message,
   );
   process.exit(code);
-});
+}
+
+main().catch((e: unknown) => (JSON_MODE ? failAsJson(e) : failAsText(e)));

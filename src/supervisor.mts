@@ -2161,6 +2161,8 @@ export async function runSupervisor(
     // Docker mode: the container wrote the clone. Nothing of it is read
     // before the run's containers are stopped, and git never runs with a
     // git dir the agent could write (wip.mts).
+    const confirm = deps.confirmAgentStopped ?? confirmAgentStopped;
+    const network = egress ? paths.network : undefined;
     const result = await (deps.pushWip ?? pushWip)({
       repo: inContainer ? runClone : repoRoot,
       hostRepo: repoRoot,
@@ -2171,10 +2173,10 @@ export async function runSupervisor(
       trustedWorktree: !inContainer,
       agentStopped: inContainer
         ? () =>
-            (deps.confirmAgentStopped ?? confirmAgentStopped)({
+            confirm({
               dirs: cloneDirs(runClone),
               recorded: readRunResources(repoRoot, config.project, paths.runId)?.containers ?? [],
-              network: egress ? paths.network : undefined,
+              network,
             })
         : undefined,
     });

@@ -7,7 +7,9 @@ import { CommandError } from "./json.mts";
 import {
   activeThemes,
   commandOf,
+  invocation,
   isSupervisorCall,
+  panePid,
   parseRunArgs,
   refuseActiveTheme,
   runReply,
@@ -148,4 +150,32 @@ test("what is being worked comes from the live runs: each numbered run's theme f
     activeThemes([], () => undefined),
     { byTheme: new Map(), loop: false },
   );
+});
+
+test("an invocation: its command, its arguments with the command first, and whether stdout is one JSON object", () => {
+  assert.deepEqual(invocation(["--json", "status", "--run", "r5"]), {
+    command: "status",
+    args: ["status", "--json", "--run", "r5"],
+    supervisor: false,
+    json: true,
+  });
+  assert.equal(invocation(["status", "--run", "r5"]).json, false);
+  assert.equal(invocation(["run", "--theme", "x", "--run-id", "r5"]).json, true);
+  assert.equal(invocation(["start", "--json"]).json, false);
+  // A bare run is the supervisor of an older launcher's session: never JSON.
+  assert.deepEqual(invocation(["run"]), {
+    command: "run",
+    args: ["run"],
+    supervisor: true,
+    json: false,
+  });
+  assert.equal(invocation([]).json, false);
+});
+
+test("the session's pid is the first pane's, when tmux gave one", () => {
+  assert.equal(panePid(0, "48211\n48300\n"), 48211);
+  assert.equal(panePid(1, "48211\n"), null);
+  assert.equal(panePid(0, ""), null);
+  assert.equal(panePid(0, "abc"), null);
+  assert.equal(panePid(0, "0"), null);
 });

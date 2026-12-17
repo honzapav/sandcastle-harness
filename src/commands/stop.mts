@@ -74,58 +74,11 @@ export function stopExitCode(reply: StopReply): number {
 }
 
 export async function stopRun(deps: StopDeps): Promise<StopReply> {
-  const log = deps.log ?? (() => {});
-  const unknown = (reason: string): CommandError =>
-    new CommandError(
-      "liveness-unknown",
-      `Run ${deps.runId} is not stopped or cleaned: ${reason}. Call stop again.`,
-      { retryable: true },
-    );
-  if (deps.sessionAlive()) {
-    deps.requestStop();
-    if (!deps.killSession() && deps.sessionAlive())
-      throw new CommandError(
-        "stop-failed",
-        `The tmux session of run ${deps.runId} could not be ended; the run goes on.`,
-      );
-    log(`Run ${deps.runId}: session ended, waiting for the supervisor to finish.`);
-  } else {
-    const first = deps.liveness();
-    if (first.state === "unknown") throw unknown(first.reason);
-    if (first.state === "alive" && first.reason.startsWith("starting"))
-      throw new CommandError(
-        "run-starting",
-        `Run ${deps.runId} is still being started (${first.reason}) and has no session to end yet; stop it again once it has one.`,
-        { retryable: true },
-      );
-  }
-  const deadline = deps.now() + deps.timeoutMs;
-  for (let live = deps.liveness(); live.state !== "dead"; live = deps.liveness()) {
-    if (live.state === "unknown") throw unknown(live.reason);
-    if (deps.now() >= deadline)
-      throw new CommandError(
-        "stop-timeout",
-        `Run ${deps.runId} is still ending after ${Math.round(deps.timeoutMs / 1000)} s (${live.reason}); nothing was cleaned up. Call stop again.`,
-        { retryable: true },
-      );
-    await deps.sleep(POLL_MS);
-  }
+  if (deps.sessionAlive()) endSession(deps);
+  else refuseWithoutSession(deps);
+  await waitUntilOver(deps);
   const status = deps.status();
-  // What is not on origin yet is pushed from here; a run nobody knows has no branch to push.
-  let wip = status.wip;
-  if (wip?.pushed !== true && status.branch !== null && deps.pushWip) {
-    try {
-      wip = await deps.pushWip(status);
-    } catch (e) {
-      wip = { pushed: false, commit: null, ref: null, reason: (e as Error).message };
-    }
-    deps.recordWip?.(wip);
-    log(
-      wip.pushed
-        ? `Run ${deps.runId}: the unfinished work is on origin${wip.ref ? ` (${wip.ref})` : ""}.`
-        : `Run ${deps.runId}: the unfinished work was not pushed: ${wip.reason}`,
-    );
-  }
+  const wip = await pushLeftWork(deps, status);
   const keep = wip?.pushed === false ? (wip.reason ?? "the push failed") : undefined;
   // A refusal (another cleanup at work, the run started again) is the caller's to repeat.
   const cleaned = await deps.cleanup(keep);
@@ -139,4 +92,66 @@ export async function stopRun(deps: StopDeps): Promise<StopReply> {
       dockerUnavailable: cleaned.left.some((line) => line.startsWith(DOCKER_LEFT)),
     },
   };
+}
+
+const livenessUnknown = (runId: string, reason: string): CommandError =>
+  new CommandError(
+    "liveness-unknown",
+    `Run ${runId} is not stopped or cleaned: ${reason}. Call stop again.`,
+    { retryable: true },
+  );
+
+/** Asks the supervisor for the unfinished work and ends the session. */
+function endSession(deps: StopDeps): void {
+  deps.requestStop();
+  if (!deps.killSession() && deps.sessionAlive())
+    throw new CommandError(
+      "stop-failed",
+      `The tmux session of run ${deps.runId} could not be ended; the run goes on.`,
+    );
+  deps.log?.(`Run ${deps.runId}: session ended, waiting for the supervisor to finish.`);
+}
+
+/** No session: a run whose state is not known, or that is still being started, is not touched. */
+function refuseWithoutSession(deps: StopDeps): void {
+  const first = deps.liveness();
+  if (first.state === "unknown") throw livenessUnknown(deps.runId, first.reason);
+  if (first.state === "alive" && first.reason.startsWith("starting"))
+    throw new CommandError(
+      "run-starting",
+      `Run ${deps.runId} is still being started (${first.reason}) and has no session to end yet; stop it again once it has one.`,
+      { retryable: true },
+    );
+}
+
+async function waitUntilOver(deps: StopDeps): Promise<void> {
+  const deadline = deps.now() + deps.timeoutMs;
+  for (let live = deps.liveness(); live.state !== "dead"; live = deps.liveness()) {
+    if (live.state === "unknown") throw livenessUnknown(deps.runId, live.reason);
+    if (deps.now() >= deadline)
+      throw new CommandError(
+        "stop-timeout",
+        `Run ${deps.runId} is still ending after ${Math.round(deps.timeoutMs / 1000)} s (${live.reason}); nothing was cleaned up. Call stop again.`,
+        { retryable: true },
+      );
+    await deps.sleep(POLL_MS);
+  }
+}
+
+/** What is not on origin yet is pushed from here; a run nobody knows has no branch to push. */
+async function pushLeftWork(deps: StopDeps, status: RunStatus): Promise<WipResult | null> {
+  if (status.wip?.pushed === true || status.branch === null || !deps.pushWip) return status.wip;
+  let wip: WipResult;
+  try {
+    wip = await deps.pushWip(status);
+  } catch (e) {
+    wip = { pushed: false, commit: null, ref: null, reason: (e as Error).message };
+  }
+  deps.recordWip?.(wip);
+  deps.log?.(
+    wip.pushed
+      ? `Run ${deps.runId}: the unfinished work is on origin${wip.ref ? ` (${wip.ref})` : ""}.`
+      : `Run ${deps.runId}: the unfinished work was not pushed: ${wip.reason}`,
+  );
+  return wip;
 }

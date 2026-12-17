@@ -6541,13 +6541,15 @@ test("docker mode: the stopped run's clone is read only after the containers tha
     ),
   );
   assert.equal(pushes.length, 1);
-  assert.equal(pushes[0]?.repo, clone);
-  assert.equal(pushes[0]?.hostRepo, root);
-  assert.equal(pushes[0]?.trustedWorktree, false);
-  assert.equal(pushes[0]?.runId, "r7");
-  assert.ok(asked[0]?.dirs.includes(clone), JSON.stringify(asked));
-  assert.deepEqual(asked[0]?.recorded, []);
-  assert.equal(asked[0]?.network, "sandcastle-egress-testproj-r7");
+  const [push] = pushes as [Record<string, unknown>];
+  assert.equal(push.repo, clone);
+  assert.equal(push.hostRepo, root);
+  assert.equal(push.trustedWorktree, false);
+  assert.equal(push.runId, "r7");
+  const [seen] = asked as [(typeof asked)[number]];
+  assert.ok(seen.dirs.includes(clone), JSON.stringify(asked));
+  assert.deepEqual(seen.recorded, []);
+  assert.equal(seen.network, "sandcastle-egress-testproj-r7");
   assert.deepEqual(runRecord(root, "r7", "result.json").wip, {
     pushed: false,
     commit: null,

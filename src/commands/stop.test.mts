@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { CleanupBusyError, type CleanupResult, RunAliveError } from "../cleanup.mts";
+import { CleanupBusyError, type CleanupResult, type Liveness, RunAliveError } from "../cleanup.mts";
 import type { RunStatus, WipResult } from "../run-result.mts";
 import { CommandError } from "./json.mts";
 import { type StopDeps, type StopReply, stopExitCode, stopRun } from "./stop.mts";
@@ -14,6 +14,12 @@ const fixture = <T extends object>(name: string): T =>
 const STOP = fixture<StopReply>("stop");
 const { cleanup: CLEANED, ...STOPPED } = STOP;
 
+function livenessOf(session: boolean, supervisor: boolean): Liveness {
+  if (session) return { state: "alive", reason: "tmux session" };
+  if (supervisor) return { state: "alive", reason: "supervisor process 48211" };
+  return { state: "dead" };
+}
+
 /** A run with a session and a supervisor that ends `endsAfter` polls after the session is killed. */
 function fakeRun(over: Partial<StopDeps> & { endsAfter?: number } = {}) {
   const log: string[] = [];
@@ -21,6 +27,7 @@ function fakeRun(over: Partial<StopDeps> & { endsAfter?: number } = {}) {
   let supervisor = true;
   let polls = 0;
   let clock = 0;
+  const endsAfter = over.endsAfter ?? 2;
   const deps: StopDeps = {
     runId: "r27",
     sessionAlive: () => session,
@@ -31,12 +38,9 @@ function fakeRun(over: Partial<StopDeps> & { endsAfter?: number } = {}) {
       return true;
     },
     liveness: () => {
-      if (!session && supervisor && ++polls > (over.endsAfter ?? 2)) supervisor = false;
-      return session
-        ? { state: "alive", reason: "tmux session" }
-        : supervisor
-          ? { state: "alive", reason: "supervisor process 48211" }
-          : { state: "dead" };
+      polls += session ? 0 : 1;
+      supervisor &&= session || polls <= endsAfter;
+      return livenessOf(session, supervisor);
     },
     sleep: async (ms) => {
       clock += ms;
@@ -260,8 +264,8 @@ test("a push by stop that throws is a push that did not happen", async () => {
   run.deps.pushWip = async () => {
     throw new Error("gh is not logged in");
   };
-  const reply = await stopRun(run.deps);
-  assert.equal(reply.wip?.pushed, false);
-  assert.match(reply.wip?.reason ?? "", /gh is not logged in/);
-  assert.match(run.kept[0] ?? "", /gh is not logged in/);
+  const wip = (await stopRun(run.deps)).wip as WipResult;
+  assert.equal(wip.pushed, false);
+  assert.match(String(wip.reason), /gh is not logged in/);
+  assert.match(String(run.kept[0]), /gh is not logged in/);
 });

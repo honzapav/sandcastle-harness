@@ -5,6 +5,7 @@ import {
   planThemes,
   type ReadyIssueDetail,
   readBacklogDetails,
+  type Theme,
 } from "../batch.mts";
 import type { HarnessConfig } from "../config.mts";
 import {
@@ -12,6 +13,7 @@ import {
   listClosingReferences,
   type PredecessorFacts,
   predecessorMap,
+  type Wait,
   workableThemes,
 } from "../predecessors.mts";
 import { CommandError, DISPATCHER_COMMANDS_SINCE, SCHEMA } from "./json.mts";
@@ -58,7 +60,7 @@ export interface ThemesReply {
 type Gh = (args: string[]) => string;
 
 /** The `wait` of a theme one of whose predecessors GitHub said nothing of. */
-export const UNKNOWN_WAIT = "predecessor state unknown";
+const UNKNOWN_WAIT = "predecessor state unknown";
 
 const GH_TIMEOUT_MS = 60_000;
 
@@ -190,32 +192,60 @@ export function readThemes(
     minHarness: DISPATCHER_COMMANDS_SINCE,
     perRunDatabase: config.perRunDatabase,
     incomplete: unknown.size > 0,
-    themes: themes.map((theme) => {
-      const waiting = waits.get(theme.branch);
-      const unread = theme.issues.some((issue) =>
-        (predecessors.get(issue) ?? []).some((predecessor) => unknown.has(predecessor)),
-      );
-      const wait = [
-        ...(waiting === undefined ? [] : waiting.map(describeWait)),
-        ...(unread ? [UNKNOWN_WAIT] : []),
-      ];
-      const dependsOn = theme.issues
-        .flatMap((issue) => predecessors.get(issue) ?? [])
-        .map((issue) => branchOf.get(issue))
-        .filter((branch): branch is string => branch !== undefined && branch !== theme.branch);
-      return {
-        branch: theme.branch,
-        issues: theme.issues
-          .map((issue) => detailOf.get(issue))
-          .filter((detail): detail is ReadyIssueDetail => detail !== undefined),
-        dependsOn: [...new Set(dependsOn)],
-        openPr: prs.find((pr) => pr.head === theme.branch)?.number ?? null,
-        workable: wait.length === 0,
-        wait: wait.length === 0 ? null : wait.join("; "),
-        activeRun: active.byTheme.get(theme.branch) ?? (active.loop ? "r0" : null),
-      };
-    }),
+    themes: themes.map((theme) =>
+      themeEntry(theme, { predecessors, unknown, waits, branchOf, detailOf, prs, active }),
+    ),
   };
+}
+
+/** What readThemes knows of all themes, for the entry of one. */
+interface ThemeFacts {
+  predecessors: Map<number, number[]>;
+  unknown: Set<number>;
+  waits: Map<string, Wait[]>;
+  branchOf: Map<number, string>;
+  detailOf: Map<number, ReadyIssueDetail>;
+  prs: { number: number; head: string }[];
+  active: ActiveThemes;
+}
+
+function themeEntry(theme: Theme, facts: ThemeFacts): ThemeEntry {
+  const wait = waitsOf(theme, facts);
+  return {
+    branch: theme.branch,
+    issues: theme.issues
+      .map((issue) => facts.detailOf.get(issue))
+      .filter((detail): detail is ReadyIssueDetail => detail !== undefined),
+    dependsOn: dependsOn(theme, facts),
+    openPr: facts.prs.find((pr) => pr.head === theme.branch)?.number ?? null,
+    workable: wait.length === 0,
+    wait: wait.length === 0 ? null : wait.join("; "),
+    activeRun: activeRunOf(theme.branch, facts.active),
+  };
+}
+
+/** What the theme waits for: its open predecessors, and any predecessor whose state is not known. */
+function waitsOf(theme: Theme, facts: ThemeFacts): string[] {
+  const waiting = (facts.waits.get(theme.branch) ?? []).map(describeWait);
+  const unread = theme.issues.some((issue) =>
+    (facts.predecessors.get(issue) ?? []).some((predecessor) => facts.unknown.has(predecessor)),
+  );
+  return unread ? [...waiting, UNKNOWN_WAIT] : waiting;
+}
+
+/** The branches of the other themes that hold a predecessor of one of the theme's issues. */
+function dependsOn(theme: Theme, facts: ThemeFacts): string[] {
+  const branches = theme.issues
+    .flatMap((issue) => facts.predecessors.get(issue) ?? [])
+    .map((issue) => facts.branchOf.get(issue))
+    .filter((branch): branch is string => branch !== undefined && branch !== theme.branch);
+  return [...new Set(branches)];
+}
+
+function activeRunOf(branch: string, active: ActiveThemes): string | null {
+  const run = active.byTheme.get(branch);
+  if (run !== undefined) return run;
+  return active.loop ? "r0" : null;
 }
 
 /** `themes` without `--json`: one line a theme. */

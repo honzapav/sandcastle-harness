@@ -253,8 +253,8 @@ test("no push while the agent's container is not confirmed stopped, and the reas
     const result = await wip(r, extra);
     assert.equal(result.pushed, false);
     assert.equal(result.commit, null);
-    assert.match(result.reason ?? "", /agent's container/);
-    assert.match(result.reason ?? "", reason);
+    assert.match(String(result.reason), /agent's container/);
+    assert.match(String(result.reason), reason);
   }
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
 });
@@ -366,7 +366,7 @@ test("a worktree path that leads out of the repo is not read", async () => {
   symlinkSync(outside, r.worktree);
   const result = await wip(r);
   assert.equal(result.pushed, false);
-  assert.match(result.reason ?? "", /not a directory of its own/);
+  assert.match(String(result.reason), /not a directory of its own/);
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
 });
 
@@ -376,18 +376,18 @@ test("more than the limits allow is not pushed at all, and the reason names the 
   for (const name of ["1.txt", "2.txt", "3.txt"]) writeFileSync(join(r.worktree, name), "12345\n");
   const many = await wip(r, { limits: { maxFiles: 2 } });
   assert.equal(many.pushed, false);
-  assert.match(many.reason ?? "", /3 changed files, more than the 2/);
+  assert.match(String(many.reason), /3 changed files, more than the 2/);
   const big = await wip(r, { limits: { maxFileBytes: 5 } });
   assert.equal(big.pushed, false);
-  assert.match(big.reason ?? "", /1\.txt is 6 bytes, more than the 5/);
+  assert.match(String(big.reason), /1\.txt is 6 bytes, more than the 5/);
   const total = await wip(r, { limits: { maxTotalBytes: 17 } });
   assert.equal(total.pushed, false);
-  assert.match(total.reason ?? "", /18 bytes in all, more than the 17/);
+  assert.match(String(total.reason), /18 bytes in all, more than the 17/);
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
   // Ignored files do not count.
   writeFileSync(join(r.worktree, "ignored.txt"), "x".repeat(100));
   const fits = await wip(r, { limits: { maxFiles: 3, maxFileBytes: 6, maxTotalBytes: 18 } });
-  assert.equal(fits.pushed, true, fits.reason ?? "");
+  assert.equal(fits.pushed, true, String(fits.reason));
 });
 
 test("without a worktree: nothing to push when the clone's branch is what origin has, no push when it is not", async () => {
@@ -399,7 +399,7 @@ test("without a worktree: nothing to push when the clone's branch is what origin
   git(r.clone, "worktree", "remove", "--force", r.worktree);
   const ahead = await wip(r);
   assert.equal(ahead.pushed, false);
-  assert.match(ahead.reason ?? "", /no worktree.*commits.*not read/);
+  assert.match(String(ahead.reason), /no worktree.*commits.*not read/);
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
   git(r.clone, "push", "--quiet", "origin", BRANCH);
   assert.deepEqual(await wip(r), { pushed: true, commit: null, ref: null, reason: null });
@@ -429,7 +429,7 @@ test("a push origin refuses leaves the branch as it was and gives the reason", a
     },
   });
   assert.equal(result.pushed, false);
-  assert.match(result.reason ?? "", /git push of backlog\/issue-4 failed/);
+  assert.match(String(result.reason), /git push of backlog\/issue-4 failed/);
   assert.equal(git(r.origin, "log", "-1", "--format=%s", BRANCH), "other");
 });
 
@@ -459,7 +459,7 @@ test("host mode without a worktree: the commits origin lacks still go", async ()
   assert.equal(git(r.origin, "rev-parse", BRANCH), local);
   const missing = await hostWip(r, { branch: "backlog/issue-99" });
   assert.equal(missing.pushed, false);
-  assert.match(missing.reason ?? "", /no local branch backlog\/issue-99/);
+  assert.match(String(missing.reason), /no local branch backlog\/issue-99/);
 });
 
 // A nested git dir in the worktree is the agent's: git inside it would run
@@ -530,7 +530,7 @@ for (const [name, config, gitlink] of [
     );
     assert.equal(result.pushed, false);
     assert.equal(result.commit, null);
-    assert.match(result.reason ?? "", /git dir of its own.*sub\/\.git/);
+    assert.match(String(result.reason), /git dir of its own.*sub\/\.git/);
     assert.equal(git(r.origin, "rev-parse", BRANCH), before);
     assert.equal(
       git(r.origin, "for-each-ref", "--format=%(refname)", "refs/heads/sandcastle-wip"),
@@ -553,7 +553,7 @@ test("a .git file that points out of the worktree, and a .git under another spel
     const result = await wip(r, { env: { ...process.env, ...SECRETS } });
     assert.equal(existsSync(marker), false);
     assert.equal(result.pushed, false);
-    assert.match(result.reason ?? "", /git dir of its own.*pkg\//);
+    assert.match(String(result.reason), /git dir of its own.*pkg\//);
   }
 });
 
@@ -568,7 +568,7 @@ test("a gitlink of the branch stays as it is and nothing under its path is added
   const result = await wip(r);
   assert.equal(result.pushed, true, result.reason ?? "");
   assert.equal(result.ref, BRANCH);
-  assert.match(result.reason ?? "", /left out.*sub/);
+  assert.match(String(result.reason), /left out.*sub/);
   const tree = git(r.origin, "ls-tree", "-r", BRANCH);
   assert.match(tree, new RegExp(`^160000 commit ${head}\\tsub$`, "m"));
   assert.doesNotMatch(tree, /sub\//);
@@ -615,35 +615,63 @@ test("git gets a minimal environment: no token where the worktree is read, the c
 
 // Nothing of the clone is read while a container that could write it runs.
 
-function fakeDocker(
-  containers: Record<string, { mounts?: string[]; running: boolean; network?: string }>,
-  networks: Record<string, string> = {},
-) {
+type FakeContainer = { mounts?: string[]; running: boolean; network?: string };
+
+const missing = (what: string): never => {
+  throw Object.assign(new Error("failed"), {
+    stderr: `Error response from daemon: No such ${what}`,
+  });
+};
+
+/** `docker ps`, filtered by network when asked. */
+function listContainers(args: string[], containers: Record<string, FakeContainer>): string {
+  const filter = args.find((arg) => arg.startsWith("network="))?.slice("network=".length);
+  return Object.entries(containers)
+    .filter(([, c]) => filter === undefined || c.network === filter)
+    .map(([id]) => id)
+    .join("\n");
+}
+
+/** What `docker container inspect` says of one container, by its format. */
+function inspectContainer(args: string[], container: FakeContainer): string {
+  const { running, network = "", mounts = [] } = container;
+  const format = args.join(" ");
+  if (format.includes("{{.State.Running}}")) return String(running);
+  return format.includes("NetworkSettings") ? `${network} ` : mounts.join("\n");
+}
+
+function stopContainer(id: string, container: FakeContainer): string {
+  container.running = false;
+  return id;
+}
+
+type Containers = Record<string, FakeContainer>;
+
+function containerOf(containers: Containers, id: string): FakeContainer {
+  return containers[id] ?? missing("container");
+}
+
+const DOCKER_ROUTES: Record<
+  string,
+  (args: string[], containers: Containers, networks: Record<string, string>) => string
+> = {
+  network: (args, _c, networks) => networks[args.at(-1) as string] ?? missing("network"),
+  ps: (args, containers) => listContainers(args, containers),
+  stop: (args, containers) =>
+    stopContainer(args.at(-1) as string, containerOf(containers, args.at(-1) as string)),
+  container: (args, containers) =>
+    inspectContainer(args, containerOf(containers, args.at(-1) as string)),
+};
+
+function fakeDocker(containers: Containers, networks: Record<string, string> = {}) {
   const calls: string[] = [];
-  const missing = (what: string): never => {
-    throw Object.assign(new Error("failed"), {
-      stderr: `Error response from daemon: No such ${what}`,
-    });
-  };
   const exec = async (args: string[]): Promise<string> => {
     calls.push(args.join(" "));
-    const last = args.at(-1) as string;
-    if (args[0] === "network") return networks[last] ?? missing("network");
-    if (args[0] === "ps") {
-      const filter = args.find((arg) => arg.startsWith("network="))?.slice("network=".length);
-      return Object.entries(containers)
-        .filter(([, c]) => filter === undefined || c.network === filter)
-        .map(([id]) => id)
-        .join("\n");
-    }
-    const container = containers[last] ?? missing("container");
-    if (args[0] === "stop") {
-      container.running = false;
-      return last;
-    }
-    if (args.includes("{{.State.Running}}")) return String(container.running);
-    if (args.join(" ").includes("NetworkSettings")) return `${container.network ?? ""} `;
-    return (container.mounts ?? []).join("\n");
+    return (DOCKER_ROUTES[args[0] as string] ?? DOCKER_ROUTES.container)(
+      args,
+      containers,
+      networks,
+    );
   };
   return { exec, calls };
 }

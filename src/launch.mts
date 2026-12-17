@@ -19,7 +19,7 @@ export class StartError extends Error {}
 export class SessionRunningError extends StartError {}
 
 /** Pins the supervisor to a branch (batch.mts, resolveBatchBranch). */
-export const BRANCH_ENV = "SANDCASTLE_BRANCH";
+const BRANCH_ENV = "SANDCASTLE_BRANCH";
 
 /** The Keychain entry of the loop's GitHub identity: the App's private key or the token. */
 export function githubService(config: HarnessConfig): string {

@@ -475,14 +475,20 @@ test("status of a run whose supervisor is gone without a result: failed, never w
   });
 });
 
+/** The lines of a log a fake tool wrote; none when it was never called. */
+function linesOf(log: string): string[] {
+  return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+}
+
 test("themes --json: one JSON object from four gh calls, and nothing written", () => {
   const root = repo(dispatched);
   const before = everything(root);
   const result = dispatch(root, ["themes", "--json"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.reply?.schema, 1);
-  assert.equal(result.reply?.perRunDatabase, false);
-  assert.deepEqual(result.reply?.themes, [
+  const reply = result.reply as Record<string, unknown>;
+  assert.equal(reply.schema, 1);
+  assert.equal(reply.perRunDatabase, false);
+  assert.deepEqual(reply.themes, [
     {
       branch: "backlog/issue-14",
       issues: [
@@ -501,14 +507,12 @@ test("themes --json: one JSON object from four gh calls, and nothing written", (
       activeRun: null,
     },
   ]);
-  assert.equal(result.reply?.incomplete, false);
+  assert.equal(reply.incomplete, false);
   const calls = readFileSync(result.tools.ghLog, "utf8").trim().split("\n");
   assert.equal(calls.length, 4, calls.join("\n"));
   // Which runs are alive is asked of tmux, and nothing else.
-  const asked = existsSync(result.tools.tmuxLog)
-    ? readFileSync(result.tools.tmuxLog, "utf8").trim().split("\n")
-    : [];
-  for (const call of asked) assert.match(call, /^-L \S+ has-session -t \S+$/);
+  for (const call of linesOf(result.tools.tmuxLog))
+    assert.match(call, /^-L \S+ has-session -t \S+$/);
   assert.deepEqual(everything(root), before);
 });
 

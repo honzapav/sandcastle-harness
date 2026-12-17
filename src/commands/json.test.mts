@@ -16,6 +16,8 @@ import {
   describeError,
   errorReply,
   handOverEnded,
+  handOverExit,
+  handOverRefusal,
   harnessTooOld,
   launcherKnowsCommands,
 } from "./json.mts";
@@ -84,4 +86,22 @@ test("a handed-over launcher that a signal ended is an error with a reply of its
   const ended = handOverEnded("SIGKILL");
   assert.deepEqual([ended.reason, ended.exitCode], ["handover-failed", 1]);
   assert.match(ended.message, /SIGKILL/);
+});
+
+test("what a hand-over comes to: refused before it for a launcher without the commands, an error after it for one a signal ended", () => {
+  const dir = mkdtempSync(join(tmpdir(), "json-handover-"));
+  mkdirSync(join(dir, "bin"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "0.33.3" }));
+  const old = join(dir, "bin", "sandcastle-loop");
+  writeFileSync(old, "#!/bin/sh\n");
+  assert.equal(handOverRefusal(false, old), undefined);
+  const refusal = handOverRefusal(true, old);
+  assert.equal(refusal?.reason, "harness-too-old");
+  assert.match(refusal?.message ?? "", /v0\.33\.3/);
+  assert.equal(handOverExit(true, { status: 3, signal: null }), 3);
+  assert.equal(handOverExit(false, { status: null, signal: "SIGKILL" }), 1);
+  assert.throws(
+    () => handOverExit(true, { status: null, signal: "SIGKILL" }),
+    (e: unknown) => e instanceof CommandError && e.reason === "handover-failed",
+  );
 });

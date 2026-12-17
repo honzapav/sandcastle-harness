@@ -77,26 +77,33 @@ const PRS = [
   },
 ];
 
+type GhAnswers = { ready?: unknown; tracking?: unknown; prs?: unknown; states?: string | Error };
+
+function graphqlAnswer(args: string[], answers: GhAnswers): string {
+  if (args.some((arg) => arg.includes("viewer"))) return "sandcastle-bot";
+  if (answers.states instanceof Error) throw answers.states;
+  return answers.states ?? "{}";
+}
+
+function issueListAnswer(args: string[], answers: GhAnswers): string {
+  const tracking = args.includes(config.labels.tracking);
+  return JSON.stringify(tracking ? (answers.tracking ?? TRACKING) : (answers.ready ?? READY));
+}
+
+const GH_ROUTES: Record<string, (args: string[], answers: GhAnswers) => string> = {
+  "api graphql": graphqlAnswer,
+  "issue list": issueListAnswer,
+  "pr list": (_args, answers) => JSON.stringify(answers.prs ?? PRS),
+};
+
 /** gh over fixed answers; every call is recorded. */
-function fakeGh(
-  answers: { ready?: unknown; tracking?: unknown; prs?: unknown; states?: string | Error } = {},
-) {
+function fakeGh(answers: GhAnswers = {}) {
   const calls: string[][] = [];
   const gh = (args: string[]): string => {
     calls.push(args);
-    if (args[0] === "api" && args[1] === "graphql") {
-      if (args.some((arg) => arg.includes("viewer"))) return "sandcastle-bot";
-      if (answers.states instanceof Error) throw answers.states;
-      return answers.states ?? "{}";
-    }
-    if (args[0] === "issue" && args[1] === "list")
-      return JSON.stringify(
-        args.includes(config.labels.tracking)
-          ? (answers.tracking ?? TRACKING)
-          : (answers.ready ?? READY),
-      );
-    if (args[0] === "pr" && args[1] === "list") return JSON.stringify(answers.prs ?? PRS);
-    throw new Error(`unexpected gh ${args.join(" ")}`);
+    const route = GH_ROUTES[`${args[0]} ${args[1]}`];
+    if (!route) throw new Error(`unexpected gh ${args.join(" ")}`);
+    return route(args, answers);
   };
   return { gh, calls };
 }

@@ -117,7 +117,7 @@ export function launcherKnowsCommands(path: string): boolean {
 }
 
 /** The version of the harness the launcher at `path` belongs to, or "unknown". */
-export function launcherVersion(path: string): string {
+function launcherVersion(path: string): string {
   try {
     const file = join(dirname(realpathSync(path)), "..", "package.json");
     const version = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version;
@@ -141,4 +141,24 @@ export function handOverEnded(signal: string | null): CommandError {
     "handover-failed",
     `The harness this call was handed over to was ended by ${signal ?? "a signal"} before it answered.`,
   );
+}
+
+/** Why a JSON command is not handed over to the launcher at `path`, or nothing. */
+export function handOverRefusal(json: boolean, path: string): CommandError | undefined {
+  if (!json || launcherKnowsCommands(path)) return undefined;
+  return harnessTooOld(launcherVersion(path));
+}
+
+/**
+ * The exit code the launcher a call was handed over to ended with. A JSON
+ * command whose launcher a signal ended before it answered is an error, so
+ * that its reply is still given.
+ */
+export function handOverExit(
+  json: boolean,
+  ended: { status: number | null; signal: string | null },
+): number {
+  if (ended.status !== null) return ended.status;
+  if (json) throw handOverEnded(ended.signal);
+  return 1;
 }
