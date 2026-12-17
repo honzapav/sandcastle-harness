@@ -6469,9 +6469,13 @@ for (const row of [
       assert.deepEqual(pushes, [
         {
           repo: root,
+          hostRepo: root,
           branch: THEME_3,
+          baseBranch: "main",
           message: "RALPH: work in progress, run r7 stopped",
           trustedWorktree: true,
+          // No container in host mode.
+          agentStopped: undefined,
         },
       ]);
       assert.deepEqual(result.wip, { pushed: true, commit: "3f9c2b7", reason: null });
@@ -6481,6 +6485,60 @@ for (const row of [
     }
   });
 }
+
+test("docker mode: the stopped run's clone is read only after the containers that mount it are stopped", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, { sandbox: "docker" });
+  const probe: SignalProbe = {};
+  const clone = join(root, ".sandcastle", "runs", "r7", "agent-repo");
+  const logs = join(root, ".sandcastle", "logs", "runs", "r7");
+  const asked: string[][] = [];
+  const pushes: Record<string, unknown>[] = [];
+  await withEnv(THEME_3_PIN, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        onStopSignal: (handler) => {
+          probe.handler = handler;
+        },
+        ghOutput: batchGhWith([], [["pr list --state open", "[]"]]),
+        backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+        prepareAgentRepo: () => {
+          mkdirSync(join(clone, ".git"), { recursive: true });
+          writeFileSync(join(clone, ".git", "HEAD"), "ref: refs/heads/main\n");
+          return clone;
+        },
+        scrubAgentRepo: () => {},
+        stopContainers: async (dirs) => {
+          asked.push(dirs);
+          return "container 3f9c2b7d1e4a is still running";
+        },
+        pushWip: async (options) => {
+          pushes.push({ ...options });
+          const reason = (await options.agentStopped?.()) ?? null;
+          return { pushed: reason === null, commit: null, reason };
+        },
+        runAgent: async () => {
+          mkdirSync(logs, { recursive: true });
+          writeFileSync(join(logs, "stop-request.json"), '{"schema":1,"runId":"r7"}\n');
+          await sendSigterm(probe);
+          return incompleteResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    ),
+  );
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0]?.repo, clone);
+  assert.equal(pushes[0]?.hostRepo, root);
+  assert.equal(pushes[0]?.trustedWorktree, false);
+  assert.ok(asked[0]?.includes(clone), JSON.stringify(asked));
+  assert.deepEqual(runRecord(root, "r7", "result.json").wip, {
+    pushed: false,
+    commit: null,
+    reason: "container 3f9c2b7d1e4a is still running",
+  });
+});
 
 test("a run whose supervisor crashes leaves a failed result with the reason", async () => {
   const root = makeRepoRoot();

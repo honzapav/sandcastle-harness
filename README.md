@@ -1054,9 +1054,27 @@ An error is a reply too:
 | Exit code | Meaning | `reason` |
 |---|---|---|
 | 0 | The reply is the command's answer. | |
-| 75 | Nothing is wrong and nothing was changed that the same call would not change again: repeat the call later. `retryable` is true. | `lock-timeout`, `lock-lost`, `run-starting`, `shared-stack`, `install-changed`, `config-unreadable`, `ports`, `github-unreadable`, `stop-timeout`, `cleanup-busy`, `run-alive`, `refused` |
+| 3 | `stop` only. The reply is the command's answer and the run is stopped, but something of it is still on the machine: `cleanup.left` says what. Call `cleanup --run <id>` until it exits 0. | |
+| 75 | Nothing is wrong and nothing was changed that the same call would not change again: repeat the call later. `retryable` is true. | see below |
 | 2 | The call itself is wrong. | `usage`, `invalid-theme`, `unknown-account` |
 | 1 | Any other error. | `config`, `start-failed`, `run-exists`, `stop-failed`, `internal` |
+
+The reasons of exit 75:
+
+| `reason` | What is in the way | From |
+|---|---|---|
+| `lock-timeout`, `lock-lost` | another start holds the update lock, or the lock was taken over | `run` |
+| `run-starting` | a launcher is starting this run id (it has begun, or holds the start marker) | `run`, `stop` |
+| `run-ending` | the supervisor of this run id's last loop is still finishing after a `stop` | `run` |
+| `shared-stack` | another run is going on and the repo's runs share one stack | `run` |
+| `install-changed` | the harness install changed during the start | `run` |
+| `config-unreadable` | the installed harness cannot read the config and runs are going on | `run` |
+| `ports` | no ports are free for the run | `run` |
+| `github-unreadable` | GitHub did not answer | `themes` |
+| `stop-timeout` | the run's supervisor has not ended in time; nothing was cleaned | `stop` |
+| `liveness-unknown` | whether the run is going on cannot be told (tmux could not be asked); nothing was signalled or cleaned | `stop` |
+| `run-alive` | the run came alive again before the cleanup | `stop` |
+| `cleanup-busy` | another cleanup of the run is at work | `stop` |
 
 **`themes --json`** lists what the repo has for a run to work on: the themes
 a start would find (see Themes), each with its ready issues, the branches of
@@ -1100,7 +1118,7 @@ cleans anything.
 | `done` | The run ended by itself: `outcome` is `pr` or `no-change`. |
 | `stopped` | The run was stopped (`outcome: "stopped"`). |
 | `failed` | The run ended on an error, or its supervisor is gone without a result (`outcome: "failed"`, `reason` says which). |
-| `unknown` | Nothing on this machine is on record for the run. Not an error. |
+| `unknown` | Nothing on this machine is on record for the run, or it cannot be told whether the run goes on (tmux could not be asked; `reason` says which). Not an error. |
 
 `outcome` is `null` while the run goes on. `pr` is `{ number, url }` of the
 run's PR. `no-change` comes with the `reason` (it starts with `Empty batch:`
@@ -1128,17 +1146,47 @@ neither.
 **`stop --run r<number> --json`** ends the run and leaves nothing of it on
 the machine. It asks the supervisor for the unfinished work, ends the tmux
 session, waits until nothing of the run is alive and then runs the cleanup
-(see Cleanup). The supervisor commits what the agent had not committed and
-pushes it, with any commit that was not pushed yet, to the run's branch
-(one commit, `<commitPrefix>: work in progress, run r27 stopped`, never
+(see Cleanup). The supervisor pushes what the agent had not pushed to the
+run's branch (one commit, `<commitPrefix>: work in progress, run r27 stopped`, never
 forced); `wip` says whether that worked (`pushed`, the `commit` made, the
 `reason` when not). The reply is the `status` reply (`state: "stopped"`,
 `outcome: "stopped"`, the `branch`) plus `cleanup` with what was `removed`,
-`left` and `skipped`. Calling it twice, or on a run that already ended, is
-safe: nothing is signalled, the cleanup finds nothing and the reply is the
-run's status. A run that is still being started is refused with exit 75
-(`run-starting`), and so is a supervisor that has not ended in time
-(`stop-timeout`); in both cases nothing was cleaned and the call is repeated.
+`left` and `skipped`, and `dockerUnavailable`: true when docker could not be
+asked what the run has, so its containers and network may still be there.
+When `cleanup.left` is not empty the run is stopped all the same and the
+exit code is 3, as for `cleanup` (`fixtures/contract/stop-left.json`);
+`cleanup --run <id>` is then called until it exits 0. Calling `stop` twice,
+or on a run that already ended, is safe: nothing is signalled, the cleanup
+finds nothing and the reply is the run's status. A run that is still being
+started is refused with exit 75 (`run-starting`), and so are a supervisor
+that has not ended in time (`stop-timeout`) and a run of which it cannot be
+told whether it goes on (`liveness-unknown`); nothing was cleaned and the
+call is repeated.
+
+The work in progress is pushed like this. In docker mode the agent's
+container could write the run's clone, its git config included, so:
+
+- the containers that mount the clone are stopped first; when that cannot
+  be confirmed (docker does not answer, a container does not stop) nothing
+  is pushed and `wip.reason` says so;
+- git never runs with the clone's git dir. The commit is built in an empty
+  git dir of the host's own, with the worktree's files as the work tree, the
+  host repo's objects as read-only alternates and no system or user git
+  config: hooks, `core.fsmonitor`, filters named in `.gitattributes`, a
+  changed `origin`, `url.*.insteadOf` and `include.path` of the clone are
+  never read;
+- the commit goes to the URL of the host repo's `origin`, and its parent is
+  the branch as origin has it (the base branch for a branch not pushed
+  yet). Commits the agent made and did not push are not read as commits:
+  their files are in the worktree and go in the one commit;
+- a link is committed as a link; more than 5,000 changed files, a file over
+  50 MiB or more than 200 MiB in all is not pushed at all, and `wip.reason`
+  says which limit;
+- a run whose worktree is gone (the agent's call had ended and the worktree
+  was clean) has nothing uncommitted: nothing is pushed.
+
+In host mode there is no container: the local branch stays the parent, so
+the agent's own commits go as they are.
 `stop` without `--json` behaves as before: it ends the session, pushes
 nothing and cleans nothing.
 

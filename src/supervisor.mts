@@ -177,7 +177,7 @@ import {
   startHeartbeat,
   takeWebhookSecret,
 } from "./webhook.mts";
-import { pushWip } from "./wip.mts";
+import { pushWip, stopContainersMounting } from "./wip.mts";
 
 // Supervisor: run() in a limit-survival loop. The loop never runs on extra
 // usage: a call that bills as extra usage or hits a Claude subscription limit
@@ -517,7 +517,9 @@ export interface SupervisorDeps {
   /** The loop's GitHub identity (token from the launcher or the App's renewed tokens); production: startGithubAuth. */
   startGithubAuth?: typeof startGithubAuth;
   /** Pushes a stopped run's unfinished work to its branch; production: wip.mts. */
-  pushWip?: typeof pushWip;
+  pushWip?: (options: Parameters<typeof pushWip>[0]) => WipResult | Promise<WipResult>;
+  /** Stops the containers that mount the directories; why that is not confirmed, or nothing (wip.mts). */
+  stopContainers?: (dirs: string[]) => Promise<string | undefined>;
 }
 
 /** Set by the loop once its notifier exists; reports nothing for the loop's own exit. */
@@ -2148,16 +2150,30 @@ export async function runSupervisor(
   // `stop --run <id> --json` leaves a request before it ends the session:
   // what the agent had not committed or pushed goes to the batch branch, so
   // the run's clone can be removed. Any other stop pushes nothing.
-  function pushStoppedWork(): WipResult {
+  async function pushStoppedWork(): Promise<WipResult> {
     const none = (reason: string): WipResult => ({ pushed: false, commit: null, reason });
     if (!summaryReady) return none("the run was stopped before it started to work");
     const repo = checkoutRepo();
     if (!repo) return none("the run has no checkout of the repo yet");
-    const result = (deps.pushWip ?? pushWip)({
+    // The container wrote the clone: it is stopped before the clone is
+    // read, and git never runs with the clone's git dir (wip.mts).
+    const cloneDirs = (): string[] => {
+      try {
+        return [...new Set([runClone, realpathSync(runClone)])];
+      } catch {
+        return [runClone];
+      }
+    };
+    const result = await (deps.pushWip ?? pushWip)({
       repo,
+      hostRepo: repoRoot,
       branch,
+      baseBranch: config.mainBranch,
       message: `${config.commitPrefix}: work in progress, run ${paths.runId} stopped`,
       trustedWorktree: !inContainer,
+      agentStopped: inContainer
+        ? () => (deps.stopContainers ?? stopContainersMounting)(cloneDirs())
+        : undefined,
     });
     log(
       result.pushed
@@ -2169,7 +2185,7 @@ export async function runSupervisor(
 
   async function endLoopBody(outcome: string, runId: string, ok: boolean): Promise<void> {
     if (report.active && outcome.startsWith("stopped by ") && stopRequested(repoRoot, paths))
-      runWip = pushStoppedWork();
+      runWip = await pushStoppedWork();
     if (summaryReady) await sendBatchSummary(outcome, runId, ok);
     // Themes left waiting for a merge: the phone's end message is a stop that
     // needs a human, not a finished backlog.
