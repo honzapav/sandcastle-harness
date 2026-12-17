@@ -5821,6 +5821,9 @@ const runConfig = (root: string, extra: Record<string, unknown> = {}) =>
     ...extra,
   });
 
+/** What a fake was called with; the test has asserted the call by then. */
+const must = <T,>(value: T | undefined): T => value as T;
+
 type EgressOptionsSeen = Parameters<NonNullable<SupervisorDeps["createEgress"]>>[0];
 
 test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to itself", async () => {
@@ -5855,11 +5858,11 @@ test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to
   );
   const run = join(root, ".sandcastle", "runs", "r7");
   assert.deepEqual(prepared, ["main .sandcastle/runs/r7/agent-repo"]);
-  assert.equal(seen?.cwd, join(run, "agent-repo"));
-  assert.equal(seen?.promptFile, join(run, "prompts", "prompt.generated.md"));
+  assert.equal(must(seen).cwd, join(run, "agent-repo"));
+  assert.equal(must(seen).promptFile, join(run, "prompts", "prompt.generated.md"));
   // The logs are outside the run's directory: they stay when it is removed.
   const logs = join(root, ".sandcastle", "logs", "runs", "r7");
-  const logging = seen?.logging as { path: string };
+  const logging = must(seen).logging as { path: string };
   assert.ok(logging.path.startsWith(logs + sep), logging.path);
   assert.equal(existsSync(join(logs, "runs.jsonl")), true);
   assert.equal(readFileSync(join(run, "host-post-stop.claim"), "utf8"), "done\n");
@@ -5869,12 +5872,12 @@ test("a numbered run keeps its clone, logs, prompts, claim, network and proxy to
   assert.equal(existsSync(join(root, ".sandcastle", "prompt.generated.md")), false);
   assert.equal(existsSync(join(root, ".sandcastle", "agent-repo")), false);
 
-  assert.equal(egressOptions?.network, "sandcastle-egress-testproj-r7");
-  assert.equal(egressOptions?.container, "sandcastle-egress-proxy-testproj-r7");
-  assert.equal(egressOptions?.logPath, ".sandcastle/logs/runs/r7/egress.log");
-  assert.deepEqual(egressOptions?.hostPorts, [21022, 21024]);
+  assert.equal(must(egressOptions).network, "sandcastle-egress-testproj-r7");
+  assert.equal(must(egressOptions).container, "sandcastle-egress-proxy-testproj-r7");
+  assert.equal(must(egressOptions).logPath, ".sandcastle/logs/runs/r7/egress.log");
+  assert.deepEqual(must(egressOptions).hostPorts, [21022, 21024]);
 
-  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  const sandbox = must(seen).sandbox as unknown as { env: Record<string, string> };
   for (const [name, value] of Object.entries(RUN_VARS))
     assert.equal(sandbox.env[name], value, name);
   assert.equal(sandbox.env.DATABASE_URL, "postgres://app@egress-proxy:21022/testproj-r7");
@@ -5934,17 +5937,17 @@ test("a start without a run id is run r0: today's paths and names, no run variab
     (e: unknown) => e instanceof ExitError && e.code === 0,
   );
   assert.deepEqual(prepared, [".sandcastle/agent-repo"]);
-  assert.equal(seen?.promptFile, join(root, ".sandcastle", "prompt.generated.md"));
+  assert.equal(must(seen).promptFile, join(root, ".sandcastle", "prompt.generated.md"));
   assert.equal(existsSync(join(root, RUNS_LOG_PATH)), true);
   assert.equal(
     readFileSync(join(root, ".sandcastle", "logs", "host-post-stop.claim"), "utf8"),
     "done\n",
   );
   assert.equal(existsSync(join(root, ".sandcastle", "runs")), false);
-  assert.equal(egressOptions?.network, "sandcastle-egress-testproj");
-  assert.equal(egressOptions?.container, "sandcastle-egress-proxy-testproj");
-  assert.equal(egressOptions?.logPath, ".sandcastle/logs/egress.log");
-  const sandbox = seen?.sandbox as unknown as { env: Record<string, string> };
+  assert.equal(must(egressOptions).network, "sandcastle-egress-testproj");
+  assert.equal(must(egressOptions).container, "sandcastle-egress-proxy-testproj");
+  assert.equal(must(egressOptions).logPath, ".sandcastle/logs/egress.log");
+  const sandbox = must(seen).sandbox as unknown as { env: Record<string, string> };
   for (const name of Object.keys(RUN_VARS)) assert.equal(name in sandbox.env, false, name);
   // sandboxEnv goes in as written.
   assert.equal(

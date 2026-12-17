@@ -23,6 +23,9 @@ import { acquireDirLock, adoptDirLock, processStartedAt } from "./update-lock.mt
 const TEMPLATE = fileURLToPath(new URL("../templates/bootstrap.sh", import.meta.url));
 const NODELESS_PATH = "/usr/bin:/bin";
 
+// What a start time looks like here: boot id and clock ticks on Linux, a date from ps elsewhere.
+const STARTED_RE = process.platform === "linux" ? /^[0-9a-f-]+:[0-9]+$/ : /\d{2}:\d{2}:\d{2}/;
+
 function executable(path: string, body: string): void {
   writeFileSync(path, body, "utf8");
   chmodSync(path, 0o755);
@@ -36,6 +39,20 @@ interface Repo {
   lock: string;
   /** Every fake npm and fake launcher call appends a line here. */
   log: string;
+}
+
+/** The installed harness source by which bootstrap.sh tells that the launcher takes a handed lock. */
+function harnessThatAdoptsLock(sandcastle: string): void {
+  const src = join(sandcastle, "node_modules", "@honzapav", "sandcastle-harness", "src");
+  mkdirSync(src, { recursive: true });
+  writeFileSync(join(src, "update-lock.mts"), "export function adoptDirLock() {}\n", "utf8");
+}
+
+/** The stub npm: an install that succeeds leaves the launcher behind, one that fails leaves nothing. */
+function npmStub(root: string, log: string, installs: boolean | undefined): string {
+  const said = `echo "npm $*$(ls "$3/logs/update-lock" | grep -v '^tmp-' | tr '\\n' ' ' | sed 's/^/ lock: /; s/ $//')" >> ${log}`;
+  if (!installs) return `#!/bin/sh\necho "npm $*" >> ${log}\nexit 0\n`;
+  return `#!/bin/sh\n${said}\nmkdir -p "$3/node_modules/.bin"\ncp ${JSON.stringify(join(root, "launcher-body"))} "$3/node_modules/.bin/sandcastle-loop"\nchmod +x "$3/node_modules/.bin/sandcastle-loop"\n`;
 }
 
 /** A fake repo with `.sandcastle/`, plus a PATH whose only npm is a stub. */
@@ -54,24 +71,14 @@ function repo(options: {
   const log = join(root, "log.txt");
   // The launcher also says which update lock it was handed, when it was.
   const launcherBody = `#!/bin/sh\necho "launcher $*\${SANDCASTLE_UPDATE_LOCK:+ lock=$SANDCASTLE_UPDATE_LOCK}" >> ${log}\n`;
-  if (options.adoptsLock) {
-    const src = join(sandcastle, "node_modules", "@honzapav", "sandcastle-harness", "src");
-    mkdirSync(src, { recursive: true });
-    writeFileSync(join(src, "update-lock.mts"), "export function adoptDirLock() {}\n", "utf8");
-  }
+  if (options.adoptsLock) harnessThatAdoptsLock(sandcastle);
 
   copyFileSync(TEMPLATE, join(sandcastle, "bootstrap.sh"));
   writeFileSync(join(sandcastle, "package.json"), "{}", "utf8");
   if (options.lockfile) writeFileSync(join(sandcastle, "package-lock.json"), "{}", "utf8");
   if (options.launcher) executable(join(binDir, "sandcastle-loop"), launcherBody);
-  // `npm ci --prefix <dir>`: $3 is the .sandcastle directory. An install that
-  // succeeds leaves the launcher behind, one that fails leaves nothing.
-  executable(
-    join(root, "bin", "npm"),
-    options.installs
-      ? `#!/bin/sh\necho "npm $*$(ls "$3/logs/update-lock" | grep -v '^tmp-' | tr '\\n' ' ' | sed 's/^/ lock: /; s/ $//')" >> ${log}\nmkdir -p "$3/node_modules/.bin"\ncp ${JSON.stringify(join(root, "launcher-body"))} "$3/node_modules/.bin/sandcastle-loop"\nchmod +x "$3/node_modules/.bin/sandcastle-loop"\n`
-      : `#!/bin/sh\necho "npm $*" >> ${log}\nexit 0\n`,
-  );
+  // `npm ci --prefix <dir>`: $3 is the .sandcastle directory.
+  executable(join(root, "bin", "npm"), npmStub(root, log, options.installs));
   writeFileSync(join(root, "launcher-body"), launcherBody, "utf8");
 
   return {
@@ -137,7 +144,7 @@ test("a launcher that can take the lock is handed it, still held, so nothing rep
   const holder = JSON.parse(readFileSync(join(fixture.lock, "1.json"), "utf8"));
   assert.ok(Number.isInteger(holder.pid) && Number.isInteger(holder.at));
   assert.equal(typeof holder.token, "string");
-  assert.match(holder.started, /\d{2}:\d{2}:\d{2}/);
+  assert.match(holder.started, STARTED_RE);
   // The stub launcher ended without letting go: its pid is gone, the lock is free.
   assert.equal(adoptDirLock(fixture.lock, 1)?.held(), true);
   acquireDirLock(fixture.lock, { timeoutMs: 0 })();

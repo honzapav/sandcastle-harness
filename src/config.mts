@@ -802,6 +802,12 @@ function hostPorts(value: unknown, enabled: boolean, perRunDatabase: boolean): H
   return value as HostPort[];
 }
 
+function booleanOr(value: unknown, fallback: boolean, name: string): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") throw new ConfigError(`${name} must be a boolean`);
+  return value;
+}
+
 function runPorts(value: unknown): PortRange {
   if (value === undefined) return { ...DEFAULT_RUN_PORTS };
   if (!isRecord(value)) throw new ConfigError("runPorts must be an object with from and to");
@@ -948,9 +954,7 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
   if (sandbox !== "docker" && sandbox !== "host")
     throw new ConfigError('sandbox must be "docker" or "host"');
 
-  const perRunDatabase = raw.perRunDatabase === undefined ? false : raw.perRunDatabase;
-  if (typeof perRunDatabase !== "boolean")
-    throw new ConfigError("perRunDatabase must be a boolean");
+  const perRunDatabase = booleanOr(raw.perRunDatabase, false, "perRunDatabase");
 
   const requireMain = raw.requireMain === undefined ? DEFAULTS.requireMain : raw.requireMain;
   if (typeof requireMain !== "boolean") throw new ConfigError("requireMain must be a boolean");

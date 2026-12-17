@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { activeRuns, sessionsIn } from "./active-runs.mts";
-import { liveStartMarker, STARTS_DIR, startingRunIds, writeStartMarker } from "./run-state.mts";
+import {
+  liveStartMarker,
+  STARTS_DIR,
+  startingRunIds,
+  startMarkerPath,
+  writeStartMarker,
+} from "./run-state.mts";
 
 const repo = (): string => mkdtempSync(join(tmpdir(), "run-state-"));
 const at = (time: string) => () => time;
@@ -15,7 +21,8 @@ test("a start marker names the run that is starting while the launcher that wrot
   const root = repo();
   assert.equal(liveStartMarker(root, "r7"), undefined);
   const remove = writeStartMarker(root, "r7");
-  assert.ok(existsSync(join(root, STARTS_DIR, "r7.json")));
+  assert.equal(startMarkerPath(root, "r7"), join(root, STARTS_DIR, "r7.json"));
+  assert.ok(existsSync(startMarkerPath(root, "r7")));
   assert.equal(liveStartMarker(root, "r7")?.pid, process.pid);
   assert.deepEqual(startingRunIds(root), ["r7"]);
   remove();

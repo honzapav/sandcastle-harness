@@ -9,7 +9,7 @@ import { EGRESS_LOG_PATH } from "./egress.mts";
 import { ghConfigDir } from "./githubapp.mts";
 import { HOST_POST_STOP_CLAIM_PATH } from "./host.mts";
 import { LOGS_DIR } from "./logs.mts";
-import { assertRunNames, listRunIds, RUNS_DIR, runPaths } from "./run-dir.mts";
+import { assertRunNames, listRunIds, RUNS_DIR, type RunPaths, runPaths } from "./run-dir.mts";
 import { RunIdError } from "./run-id.mts";
 
 const HOME = "/home/loop";
@@ -72,14 +72,18 @@ test("a numbered run shares no name and no working directory with r0", () => {
   const run = runPaths("shop", "r1", HOME);
   for (const key of ["tmux", "network", "proxy", "ghDir", "claim"] as const)
     assert.notEqual(manual[key], run[key], key);
-  for (const key of ["agentRepo", "claudeHome", "ghDir"] as const)
-    for (const mine of ["dir", "agentRepo", "logs", "prompts", "claudeHome", "ghDir"] as const)
-      assert.equal(inside(run[mine], manual[key]), false, `${mine} of r1 inside ${key} of r0`);
+  const outside = (mine: (keyof RunPaths)[], theirs: string, what: string): void => {
+    for (const key of mine)
+      assert.equal(inside(run[key], theirs), false, `${key} of r1 inside ${what} of r0`);
+  };
+  const everything = ["dir", "agentRepo", "logs", "prompts", "claudeHome", "ghDir"] as const;
+  outside([...everything], manual.agentRepo, "agentRepo");
+  outside([...everything], manual.claudeHome, "claudeHome");
+  outside([...everything], manual.ghDir, "ghDir");
   // The run's logs are a directory of their own inside the shared logs
   // directory; nothing else of the run is in there.
   assert.equal(run.logs, `${manual.logs}/runs/r1`);
-  for (const mine of ["dir", "agentRepo", "prompts", "claim", "claudeHome", "ghDir"] as const)
-    assert.equal(inside(run[mine], manual.logs), false, `${mine} of r1 inside the logs of r0`);
+  outside(["dir", "agentRepo", "prompts", "claim", "claudeHome", "ghDir"], manual.logs, "the logs");
 });
 
 test("a numbered run's logs are outside its directory, so they outlive its removal", () => {
