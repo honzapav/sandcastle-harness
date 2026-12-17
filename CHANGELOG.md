@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.34.0
+
+- Runs: `start --run-id r<number>` starts a numbered run. Several numbered runs may go on in one repo at once; each has its own directory (`.sandcastle/runs/<run>/`), agent clone, logs (`.sandcastle/logs/runs/<run>/`), tmux session, Docker network, proxy and gh config. A start without `--run-id` is run `r0` with the paths and names as before. See README -> Runs.
+- Update lock: the fast-forward of the shared clone, the harness install and the image build run one start at a time under `.sandcastle/logs/update-lock`. While any run of the repo is going on the install is not replaced; a start prints `Harness update pending:` instead. A start that can simply be repeated exits with 75.
+- `bootstrap.sh` takes the same update lock, writes the start marker before it waits, and answers the Dispatcher's commands with one JSON object on every path (npm output goes to stderr). Copy `templates/bootstrap.sh` over `.sandcastle/bootstrap.sh` in every repo once; the old copy keeps working for a single loop but installs outside the lock and breaks the JSON answers. Add `.sandcastle/runs/` to the repo `.gitignore` (`templates/gitignore`).
+- Config: `perRunDatabase` (default `false`) gives `hostPreStart`, `hostPostStop` and `sandboxEnv` the run's variables (`SANDCASTLE_RUN_ID`, `SANDCASTLE_DB_NAME`, `SANDCASTLE_DB_PORT`, `SANDCASTLE_PORT_BASE`), so every run brings up a database of its own. `runPorts` (default `21000` to `21999`) is the range the ports are reserved from. In a repo with hooks and without `perRunDatabase` a start is refused while another run is going on.
+- Dispatcher commands: `themes --json`, `run --theme --run-id [--account]`, `status --run --json` and `stop --run --json` print one JSON object with `schema: 1`; errors are JSON with a stable `reason`. `themes` names `minHarness` (0.34.0). A numbered run writes `state.json` and `result.json`, runs no plan phase and posts nothing to the webhook. `stop --json` pushes unfinished work to the run's branch (or a `sandcastle-wip/...` branch) and cleans up. See README -> Dispatcher commands and ADR-0004.
+- Cleanup: `cleanup --run <id>` and `cleanup --orphans` remove what a run left on the machine (containers, network, proxy, the `hostPreStart` stack through `hostPostStop`, port reservation, gh config, run directory); logs stay. A running run is refused. See README -> Cleanup and ADR-0003.
+- Batch PR: the harness opens the theme's draft PR whenever the branch has work, with or without a webhook.
+- A theme the agent ended on its own without a commit or a closed issue: the harness closes its own draft and labels each workable open issue of the theme `labels.blocked` with a comment giving the reason from the batch summary. A stopped or crashed batch blocks nothing.
+- Logs: every start compresses the logs of finished runs (gzip) and deletes run logs older than 12 months. `runs.jsonl`, `prompts/`, `loop.log`, `egress.log` and the starting run's logs stay.
+
 ## 0.33.3
 
 - Fix: a usage limit wait no longer stops the loop at `maxHours`. After the reset the deadline starts again from that moment, so a loop that waited for its window goes on instead of stopping with the backlog unfinished. Failure backoffs still count against the deadline; `maxRuns` and the stop after seven limit waits in a row still cap a loop.
