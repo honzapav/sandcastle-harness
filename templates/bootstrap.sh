@@ -150,8 +150,66 @@ lock_release() {
   LOCK_GENERATION=""
 }
 
+# A `start` or `run` that names its run (--run-id) says so before it waits
+# for the lock: `logs/starts/<run>.pending.json`, the file the launcher
+# writes at its own start (writePendingStart in src/cleanup.mts), with the
+# same content. Until it exists a cleanup would take a run that is being
+# started again for a dead one and remove its folder. The launcher becomes
+# this process (exec), so the pid on record stays right; it writes the file
+# again and removes it when the start is over. When this script ends by
+# itself, it removes the file.
+PENDING_FILE=""
+
+# Prints the run id of a `start` or `run` that names one; nothing otherwise.
+pending_run_id() {
+  local command="" id="" take="" arg
+  for arg; do
+    if [[ -n "$take" ]]; then
+      id="$arg"
+      take=""
+      continue
+    fi
+    case "$arg" in
+      --run-id) take=1 ;;
+      --run-id=*) id="${arg#--run-id=}" ;;
+      *) if [[ -z "$command" ]]; then command="$arg"; fi ;;
+    esac
+  done
+  if [[ "$command" != start && "$command" != run ]]; then return 0; fi
+  if [[ "$id" =~ ^r(0|[1-9][0-9]*)$ ]]; then echo "$id"; fi
+}
+
+pending_write() {
+  local id started temp
+  id="$(pending_run_id "$@")"
+  if [[ -z "$id" ]]; then return 0; fi
+  mkdir -p "$HERE/logs/starts"
+  started="$(lock_started "$$")"
+  if [[ -n "$started" ]]; then started=",\"started\":\"$started\""; fi
+  temp="$HERE/logs/starts/$id.pending.json.$$.tmp"
+  printf '{"runId":"%s","pid":%s%s,"at":"%s"}\n' \
+    "$id" "$$" "$started" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >"$temp"
+  mv -f "$temp" "$HERE/logs/starts/$id.pending.json"
+  PENDING_FILE="$HERE/logs/starts/$id.pending.json"
+}
+
+# Another launcher's file, written over this one, is left.
+pending_remove() {
+  local pid
+  if [[ -z "$PENDING_FILE" ]]; then return 0; fi
+  pid="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$PENDING_FILE" 2>/dev/null)" || pid=""
+  if [[ "$pid" == "$$" ]]; then rm -f "$PENDING_FILE"; fi
+  PENDING_FILE=""
+}
+
+on_exit() {
+  pending_remove
+  lock_release
+}
+
+trap on_exit EXIT
+if (($# > 0)); then pending_write "$@"; fi
 lock_acquire
-trap lock_release EXIT
 
 LAUNCHER="$HERE/node_modules/.bin/sandcastle-loop"
 if [[ ! -x "$LAUNCHER" ]]; then
@@ -170,6 +228,11 @@ fi
 if [[ ! -x "$LAUNCHER" ]]; then
   echo "Harness install did not produce $LAUNCHER; check .sandcastle/package.json and the git credentials for the harness repo." >&2
   exit 1
+fi
+
+# A launcher from before the pending file would never remove it.
+if ! grep -q writePendingStart "$HERE/node_modules/@honzapav/sandcastle-harness/src/cleanup.mts" 2>/dev/null; then
+  pending_remove
 fi
 
 # The launcher goes on under the lock taken here (this process becomes it, so

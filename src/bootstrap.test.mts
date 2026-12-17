@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   copyFileSync,
@@ -13,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { pendingStartPath, runLiveness } from "./cleanup.mts";
 import { acquireDirLock, adoptDirLock, processStartedAt } from "./update-lock.mts";
 
 // templates/bootstrap.sh is the one command a clean clone is driven with, so
@@ -36,6 +38,9 @@ interface Repo {
   lock: string;
   /** Every fake npm and fake launcher call appends a line here. */
   log: string;
+  root: string;
+  /** The pid the fake launcher ran as. */
+  launcherPid: string;
 }
 
 /** A fake repo with `.sandcastle/`, plus a PATH whose only npm is a stub. */
@@ -45,6 +50,8 @@ function repo(options: {
   installs?: boolean;
   /** The installed harness takes an update lock handed to it (update-lock.mts has adoptDirLock). */
   adoptsLock?: boolean;
+  /** The installed harness writes the pending marker of a start itself (cleanup.mts has writePendingStart). */
+  marksPending?: boolean;
 }): Repo {
   const root = mkdtempSync(join(tmpdir(), "bootstrap-"));
   const sandcastle = join(root, ".sandcastle");
@@ -53,7 +60,13 @@ function repo(options: {
   mkdirSync(join(root, "bin"));
   const log = join(root, "log.txt");
   // The launcher also says which update lock it was handed, when it was.
-  const launcherBody = `#!/bin/sh\necho "launcher $*\${SANDCASTLE_UPDATE_LOCK:+ lock=$SANDCASTLE_UPDATE_LOCK}" >> ${log}\n`;
+  const launcherPid = join(root, "launcher.pid");
+  const launcherBody = `#!/bin/sh\necho "launcher $*\${SANDCASTLE_UPDATE_LOCK:+ lock=$SANDCASTLE_UPDATE_LOCK}" >> ${log}\necho $$ > ${launcherPid}\n`;
+  if (options.marksPending) {
+    const src = join(sandcastle, "node_modules", "@honzapav", "sandcastle-harness", "src");
+    mkdirSync(src, { recursive: true });
+    writeFileSync(join(src, "cleanup.mts"), "export function writePendingStart() {}\n", "utf8");
+  }
   if (options.adoptsLock) {
     const src = join(sandcastle, "node_modules", "@honzapav", "sandcastle-harness", "src");
     mkdirSync(src, { recursive: true });
@@ -79,6 +92,8 @@ function repo(options: {
     lock: join(sandcastle, "logs", "update-lock"),
     env: { PATH: `${join(root, "bin")}:${NODELESS_PATH}`, HOME: root },
     log,
+    root,
+    launcherPid,
   };
 }
 
@@ -255,4 +270,101 @@ test("a lock file that cannot be created is an error after the wait, not an endl
   assert.match(result.stderr, /could not be created/);
   assert.match(result.stderr, /Operation not permitted/);
   assert.deepEqual(logLines(fixture.log), []);
+});
+
+// A start with a run id says so before it waits for the update lock: the
+// same marker the launcher writes (cleanup.mts, writePendingStart), so a
+// cleanup does not take the run being started for a dead one with a folder.
+
+const pendingOf = (fixture: Repo, runId: string): string => pendingStartPath(fixture.root, runId);
+
+async function until(what: () => boolean, ms = 5_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!what() && Date.now() < end) await new Promise((done) => setTimeout(done, 20));
+}
+
+for (const args of [
+  ["start", "--run-id", "r7"],
+  ["run", "--theme", "backlog/issue-4", "--run-id=r7"],
+  ["--run-id", "r7", "start", "--review-only"],
+]) {
+  test(`bootstrap ${args.join(" ")}: the run is marked as starting while the lock is waited for, and unmarked when the wait gives up`, async () => {
+    const fixture = repo({ launcher: true, adoptsLock: true, marksPending: true });
+    const held = acquireDirLock(fixture.lock);
+    const child = spawn("bash", [fixture.bootstrap, ...args], {
+      env: { ...fixture.env, SANDCASTLE_LOCK_WAIT_SECONDS: "2" },
+      stdio: "ignore",
+    });
+    const ended = once(child, "exit");
+    const path = pendingOf(fixture, "r7");
+    await until(() => existsSync(path));
+    const marker = JSON.parse(readFileSync(path, "utf8"));
+    // What the launcher writes: the run, the pid, when that process started, the time.
+    assert.deepEqual(Object.keys(marker).sort(), ["at", "pid", "runId", "started"]);
+    assert.equal(marker.runId, "r7");
+    assert.equal(marker.pid, child.pid);
+    assert.equal(marker.started, processStartedAt(child.pid as number));
+    assert.match(marker.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    assert.ok(Math.abs(Date.parse(marker.at) - Date.now()) < 60_000);
+    // The cleanup reads it as a run being started.
+    assert.deepEqual(
+      runLiveness("shop", "r7", {
+        repoRoot: fixture.root,
+        perRunDatabase: false,
+        runPorts: undefined as never,
+        tmuxAlive: () => false,
+      }),
+      { state: "alive", reason: `starting, launcher process ${child.pid} has begun` },
+    );
+    const [code] = await ended;
+    held();
+    assert.equal(code, 75);
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(logLines(fixture.log), []);
+  });
+}
+
+test("handed over, the marker stays for the launcher: the same process, which removes it itself", () => {
+  const fixture = repo({ launcher: true, adoptsLock: true, marksPending: true });
+  const result = run(fixture, ["start", "--run-id", "r7"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(logLines(fixture.log), ["launcher start --run-id r7 lock=1"]);
+  const marker = JSON.parse(readFileSync(pendingOf(fixture, "r7"), "utf8"));
+  assert.equal(String(marker.pid), readFileSync(fixture.launcherPid, "utf8").trim());
+});
+
+test("a launcher from before the marker would leave it behind: it is removed before the hand-over", () => {
+  const fixture = repo({ launcher: true, adoptsLock: true });
+  const result = run(fixture, ["start", "--run-id", "r7"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(logLines(fixture.log), ["launcher start --run-id r7 lock=1"]);
+  assert.equal(existsSync(pendingOf(fixture, "r7")), false);
+});
+
+test("a failed install unmarks the run", () => {
+  const fixture = repo({ lockfile: true, marksPending: true });
+  const result = run(fixture, ["start", "--run-id", "r7"]);
+  assert.equal(result.status, 1);
+  assert.equal(existsSync(pendingOf(fixture, "r7")), false);
+});
+
+test("no marker without a run id, for another command, or for a run id that is none", () => {
+  const fixture = repo({ launcher: true, adoptsLock: true, marksPending: true });
+  const starts = join(fixture.root, ".sandcastle", "logs", "starts");
+  for (const args of [
+    [],
+    ["start"],
+    ["start", "main"],
+    ["status", "--run-id", "r7"],
+    ["cleanup", "--run", "r7"],
+    ["stop", "--run", "r7", "--json"],
+    ["start", "--run-id", "../../evil"],
+    ["start", "--run-id", "r07"],
+    ["start", "--run-id"],
+  ]) {
+    const result = run(fixture, args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(starts), false, args.join(" "));
+  }
+  assert.equal(existsSync(join(fixture.root, "evil.pending.json")), false);
 });
