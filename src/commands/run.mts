@@ -58,7 +58,7 @@ export function takeRunFlag(argv: string[]): { runId: string | undefined; args: 
 
 export interface RunArgs {
   theme: string;
-  /** A key of keychain.claudeTokens: the one account the run works on. */
+  /** A key of keychain.claudeTokens: the account the run starts on; a limit moves it to the next one. */
   account: string | undefined;
 }
 
@@ -99,7 +99,7 @@ export interface RunReply {
   schema: 1;
   runId: string;
   branch: string;
-  /** The account the run works on: the one named, or `default`. */
+  /** The account the run starts on: the one named, or `default`. */
   account: string;
   /** The tmux socket and session of the run. */
   tmux: string;

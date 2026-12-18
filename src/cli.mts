@@ -682,7 +682,7 @@ function preflight(config: HarnessConfig, command: "start" | "check", profile?: 
   return claudeService;
 }
 
-/** What makes a start a dispatched run (`run --theme`): one theme, one account, a JSON reply. */
+/** What makes a start a dispatched run (`run --theme`): one theme, a JSON reply. */
 interface Dispatched {
   theme: string;
   /** Set once this start's launch record is written. */
@@ -697,11 +697,6 @@ async function start(
 ): Promise<void> {
   const run = paths(config);
   const session = socket(config);
-  // A dispatched run works on the account the Dispatcher chose and on no other.
-  const accounts = (): { name: string; service: string }[] => {
-    const order = claudeAccountOrder(config, profile);
-    return dispatched && profile !== undefined ? order.slice(0, 1) : order;
-  };
   await runStart({
     session,
     preflight: () => preflight(config, "start", profile),
@@ -753,7 +748,7 @@ async function start(
       const command = loopCommand({
         config,
         claudeService,
-        accounts: accounts(),
+        accounts: claudeAccountOrder(config, profile),
         runVars,
         profile,
         reviewOnly,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   appendFileSync,
@@ -751,6 +751,38 @@ test("a run on a theme while another run of it is in its start, before any launc
     unmark();
     unmarkReused();
   }
+});
+
+test("run --account starts on the named account and hands over the others for a limit", () => {
+  const root = repo({
+    ...dispatched,
+    keychain: { ...dispatched.keychain, claudeTokens: { osobni: "c", tempo: "c.tempo" } },
+  });
+  // A clone of an origin, on main: the start fast-forwards it.
+  const origin = mkdtempSync(join(tmpdir(), "cli-origin-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      stdio: "ignore",
+    });
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "init");
+  git("remote", "add", "origin", origin);
+  git("push", "-q", "--no-verify", "-u", "origin", "main");
+  const tools = dispatchTools();
+  const bin = dirname(tools.tmuxLog);
+  writeFileSync(join(bin, "security"), "#!/bin/sh\necho token\n");
+  const result = dispatch(
+    root,
+    ["run", "--theme", "backlog/issue-14", "--run-id", "r27", "--account", "tempo"],
+    tools,
+  );
+  assert.match(
+    readFileSync(tools.tmuxLog, "utf8"),
+    /SANDCASTLE_CLAUDE_ACCOUNTS='tempo,osobni'/,
+    result.stderr,
+  );
 });
 
 /**
