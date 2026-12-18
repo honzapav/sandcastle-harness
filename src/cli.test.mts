@@ -411,8 +411,13 @@ function dispatchTools(): { path: string; ghLog: string; tmuxLog: string } {
   return { path: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, ghLog, tmuxLog };
 }
 
-function dispatch(root: string, args: string[], tools = dispatchTools()) {
-  const result = cli(root, args, { PATH: tools.path, FAKE_GH_LOG: tools.ghLog });
+function dispatch(
+  root: string,
+  args: string[],
+  tools = dispatchTools(),
+  env: NodeJS.ProcessEnv = {},
+) {
+  const result = cli(root, args, { PATH: tools.path, FAKE_GH_LOG: tools.ghLog, ...env });
   const lines = result.stdout.split("\n").filter((line) => line !== "");
   return {
     ...result,
@@ -772,11 +777,19 @@ test("run --account starts on the named account and hands over the others for a 
   git("push", "-q", "--no-verify", "-u", "origin", "main");
   const tools = dispatchTools();
   const bin = dirname(tools.tmuxLog);
+  // macOS reads the secrets with `security`, Linux from files.
   writeFileSync(join(bin, "security"), "#!/bin/sh\necho token\n");
+  if (process.platform === "linux") {
+    const secrets = join(bin, "config/sandcastle/secrets");
+    mkdirSync(secrets, { recursive: true, mode: 0o700 });
+    for (const service of ["c", "c.tempo", "g"])
+      writeFileSync(join(secrets, service), "token\n", { mode: 0o600 });
+  }
   const result = dispatch(
     root,
     ["run", "--theme", "backlog/issue-14", "--run-id", "r27", "--account", "tempo"],
     tools,
+    { XDG_CONFIG_HOME: join(bin, "config") },
   );
   assert.match(
     readFileSync(tools.tmuxLog, "utf8"),
