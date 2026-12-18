@@ -1868,16 +1868,20 @@ export async function runSupervisor(
           : `Review after fix round ${round}/${review.maxFixRounds} starting (model=${review.model}, branch=${branch}${covered}).`;
       log(startMessage);
       await notify("review-started", startMessage);
-      // A limit the error text reports may be the review model's own: the
-      // fallback model gets a try on the same account first. A limit the
-      // stream reports is the account's, and so is one the fallback hits:
-      // onAccount sets the account aside and reviews again on the next.
+      // A limit the review model hits may be that model's own (the CLI says
+      // "You've hit your Fable limit" and the stream reports it as rejected,
+      // while the account still serves other models): the fallback model
+      // gets a try on the same account first, whether the error text or the
+      // stream reported the limit. A limit the fallback hits too is the
+      // account's: onAccount sets the account aside and reviews again on the
+      // next.
       const reviewOnAccount = (guard: LimitGuard): Promise<AgentRunResult> =>
         reviewOn(review.model, name, round, guard).catch(async (e: Error) => {
-          if (guard.tripped || !review.fallbackModel || !isLimitError(e.message)) throw e;
+          if (!review.fallbackModel || !(guard.tripped || isLimitError(e.message))) throw e;
           const fallbackMessage = `Review on ${review.model} hit a usage limit; reviewing on ${review.fallbackModel} instead.`;
           log(fallbackMessage);
           await notify("review-started", fallbackMessage);
+          guard.tripped = undefined;
           return reviewOn(review.fallbackModel, name, round, guard);
         });
       try {

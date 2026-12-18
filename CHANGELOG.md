@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.34.1
+
+- Review: a limit of the review model alone (the CLI's "You've hit your Fable limit", which the stream reports as rejected) hands the review to `review.fallbackModel` on the same account instead of setting the account aside until the reset. A limit the fallback model hits too is the account's, as before.
+
 ## 0.34.0
 
 - Runs: `start --run-id r<number>` starts a numbered run. Several numbered runs may go on in one repo at once; each has its own directory (`.sandcastle/runs/<run>/`), agent clone, logs (`.sandcastle/logs/runs/<run>/`), tmux session, Docker network, proxy and gh config. A start without `--run-id` is run `r0` with the paths and names as before. See README -> Runs.
