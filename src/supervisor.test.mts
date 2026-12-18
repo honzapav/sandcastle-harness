@@ -1827,6 +1827,48 @@ test("a usage limit on the review model hands the review to the fallback model",
   assert.ok(!lines.some((l) => l.startsWith("review-failed|")));
 });
 
+test("a limit the stream reports on the review model hands the review to the fallback model", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  const config = reviewConfig(root, "run", events, "opus");
+  const reviewModels: string[] = [];
+  const rejected = JSON.stringify({
+    type: "rate_limit_event",
+    rate_limit_info: {
+      status: "rejected",
+      resetsAt: Math.floor(Date.now() / 1000) + 6 * 3600,
+      rateLimitType: "seven_day_overage_included",
+      isUsingOverage: false,
+    },
+  });
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      runAgent: async (options) => {
+        if (!options.promptFile?.includes("review")) return okResult();
+        const model =
+          /--model '([^']+)'/.exec(
+            options.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true })
+              .command,
+          )?.[1] ?? "";
+        reviewModels.push(model);
+        if (reviewModels.length === 1) {
+          const logging = options.logging as { onAgentStreamEvent?: (e: { type: string; line?: string }) => void };
+          logging.onAgentStreamEvent?.({ type: "raw", line: rejected });
+          throw new Error("You've hit your Fable limit · resets Dec 23, 11am (UTC)");
+        }
+        return { stdout: "", completionSignal: REVIEW_DONE_SIGNAL, iterations: [{}], commits: [] };
+      },
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(reviewModels.slice(1), ["opus"]);
+  const lines = eventLines(events);
+  assert.ok(lines.some((l) => l.includes("hit a usage limit; reviewing on opus instead")));
+  assert.ok(lines.some((l) => l.startsWith("review-finished|")));
+  assert.ok(!lines.some((l) => l.startsWith("limit-wait|")), "no wait for the account's reset");
+});
+
 test("a review failure that is not a limit does not fall back", async () => {
   const root = makeRepoRoot();
   const events = join(root, "events.txt");
