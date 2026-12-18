@@ -779,6 +779,12 @@ test("run --account starts on the named account and hands over the others for a 
   const bin = dirname(tools.tmuxLog);
   // macOS reads the secrets with `security`, Linux from files.
   writeFileSync(join(bin, "security"), "#!/bin/sh\necho token\n");
+  // Host mode wants gh as git's credential helper, whatever this machine has.
+  const gitconfig = join(bin, "gitconfig");
+  writeFileSync(
+    gitconfig,
+    '[credential "https://github.com"]\n\thelper = !gh auth git-credential\n',
+  );
   if (process.platform === "linux") {
     const secrets = join(bin, "config/sandcastle/secrets");
     mkdirSync(secrets, { recursive: true, mode: 0o700 });
@@ -789,7 +795,7 @@ test("run --account starts on the named account and hands over the others for a 
     root,
     ["run", "--theme", "backlog/issue-14", "--run-id", "r27", "--account", "tempo"],
     tools,
-    { XDG_CONFIG_HOME: join(bin, "config") },
+    { XDG_CONFIG_HOME: join(bin, "config"), GIT_CONFIG_GLOBAL: gitconfig },
   );
   assert.match(
     readFileSync(tools.tmuxLog, "utf8"),
