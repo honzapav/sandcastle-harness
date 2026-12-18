@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.34.2
+
+- Fix: `run --account <name>` names the account the run starts on, not the only one. A limit moves the run to the next `keychain.claudeTokens` account, as for a loop; before, the run waited up to six hours for the reset while another account was free.
+
 ## 0.34.1
 
 - Review: a limit of the review model alone (the CLI's "You've hit your Fable limit", which the stream reports as rejected) hands the review to `review.fallbackModel` on the same account instead of setting the account aside until the reset. A limit the fallback model hits too is the account's, as before.

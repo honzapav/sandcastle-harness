@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   appendFileSync,
@@ -411,8 +411,13 @@ function dispatchTools(): { path: string; ghLog: string; tmuxLog: string } {
   return { path: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, ghLog, tmuxLog };
 }
 
-function dispatch(root: string, args: string[], tools = dispatchTools()) {
-  const result = cli(root, args, { PATH: tools.path, FAKE_GH_LOG: tools.ghLog });
+function dispatch(
+  root: string,
+  args: string[],
+  tools = dispatchTools(),
+  env: NodeJS.ProcessEnv = {},
+) {
+  const result = cli(root, args, { PATH: tools.path, FAKE_GH_LOG: tools.ghLog, ...env });
   const lines = result.stdout.split("\n").filter((line) => line !== "");
   return {
     ...result,
@@ -751,6 +756,52 @@ test("a run on a theme while another run of it is in its start, before any launc
     unmark();
     unmarkReused();
   }
+});
+
+test("run --account starts on the named account and hands over the others for a limit", () => {
+  const root = repo({
+    ...dispatched,
+    keychain: { ...dispatched.keychain, claudeTokens: { osobni: "c", tempo: "c.tempo" } },
+  });
+  // A clone of an origin, on main: the start fast-forwards it.
+  const origin = mkdtempSync(join(tmpdir(), "cli-origin-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+      stdio: "ignore",
+    });
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("commit", "-q", "--no-verify", "-m", "init");
+  git("remote", "add", "origin", origin);
+  git("push", "-q", "--no-verify", "-u", "origin", "main");
+  const tools = dispatchTools();
+  const bin = dirname(tools.tmuxLog);
+  // macOS reads the secrets with `security`, Linux from files.
+  writeFileSync(join(bin, "security"), "#!/bin/sh\necho token\n");
+  // Host mode wants gh as git's credential helper, whatever this machine has.
+  const gitconfig = join(bin, "gitconfig");
+  writeFileSync(
+    gitconfig,
+    '[credential "https://github.com"]\n\thelper = !gh auth git-credential\n',
+  );
+  if (process.platform === "linux") {
+    const secrets = join(bin, "config/sandcastle/secrets");
+    mkdirSync(secrets, { recursive: true, mode: 0o700 });
+    for (const service of ["c", "c.tempo", "g"])
+      writeFileSync(join(secrets, service), "token\n", { mode: 0o600 });
+  }
+  const result = dispatch(
+    root,
+    ["run", "--theme", "backlog/issue-14", "--run-id", "r27", "--account", "tempo"],
+    tools,
+    { XDG_CONFIG_HOME: join(bin, "config"), GIT_CONFIG_GLOBAL: gitconfig },
+  );
+  assert.match(
+    readFileSync(tools.tmuxLog, "utf8"),
+    /SANDCASTLE_CLAUDE_ACCOUNTS='tempo,osobni'/,
+    result.stderr,
+  );
 });
 
 /**

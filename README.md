@@ -1145,8 +1145,9 @@ run on one theme and returns once its tmux session is up; the run goes on
 there, whatever becomes of the caller. It is a `start` with the same checks,
 update, ports and `hostPreStart`, and it always prints JSON. The supervisor
 is pinned to the theme's branch: it works on that theme and ends.
-`--account` is a key of `keychain.claudeTokens`; the run then works on that
-account and no other. The reply names the `runId`, the `branch`, the
+`--account` is a key of `keychain.claudeTokens`: the account the run starts
+on. A limit moves it to the next account, as for a loop (see Claude accounts
+and limits); `status` names the account it is on. The reply names the `runId`, the `branch`, the
 `account`, the `tmux` socket, the `pid` of the session's process, the run's
 log directory (`logs`, absolute), the `harness` version and
 `harnessUpdatePending`. A run id whose session exists is refused
