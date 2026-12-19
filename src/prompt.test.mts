@@ -168,6 +168,12 @@ test("the core carries the conventions the loop metrics are counted from", () =>
   assert.match(prompt, /starts its body with `Regression of #<PR>`.*`Scope cut of #<PR>`/);
 });
 
+test("a workflow change GitHub refuses is handed to a human with both labels", () => {
+  const prompt = assemblePrompt(config, repoWithProjectSection("x"), TRUSTED);
+  assert.match(prompt, /gh pr edit <PR> --add-label needs-human/);
+  assert.match(prompt, /gh issue edit <N> --add-label agent-blocked/);
+});
+
 test("decisions left to a human follow one shared format in the core and the fix prompt", () => {
   const withReview = normalizeConfig({
     project: "demo",
