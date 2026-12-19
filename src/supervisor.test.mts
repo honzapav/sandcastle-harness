@@ -1407,6 +1407,38 @@ test("an issue two consecutive iterations leave open is labelled and announced",
   );
 });
 
+test("the only issue left in the theme is labelled when the second iteration names no issue", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root, 1);
+  const ghCalls: string[][] = [];
+  const open = new Set([3]);
+  let calls = 0;
+  await unpinned(() =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({ ready: [...open].map((number) => ({ number })), tracking: [] }),
+        gh: (args) => {
+          ghCalls.push(args);
+          if (args.includes("--add-label") && args.includes("agent-blocked")) open.clear();
+        },
+        runAgent: async (options) => {
+          calls++;
+          if (calls === 1)
+            emit(options, [
+              { type: "toolCall", name: "Bash", formattedArgs: "gh issue comment 3 --body x" },
+            ]);
+          return issueDoneResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    ),
+  );
+  assert.equal(calls, 2);
+  assert.ok(ghCalls.some((c) => c.join(" ") === "issue edit 3 --add-label agent-blocked"));
+});
+
 test("sandboxSecrets reach the agent environment under their names and nowhere else", async () => {
   const root = makeRepoRoot();
   const config = normalizeConfig({
@@ -1853,7 +1885,9 @@ test("a limit the stream reports on the review model hands the review to the fal
           )?.[1] ?? "";
         reviewModels.push(model);
         if (reviewModels.length === 1) {
-          const logging = options.logging as { onAgentStreamEvent?: (e: { type: string; line?: string }) => void };
+          const logging = options.logging as {
+            onAgentStreamEvent?: (e: { type: string; line?: string }) => void;
+          };
           logging.onAgentStreamEvent?.({ type: "raw", line: rejected });
           throw new Error("You've hit your Fable limit · resets Dec 23, 11am (UTC)");
         }

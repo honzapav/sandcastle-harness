@@ -1128,7 +1128,9 @@ states of all predecessors outside the ready list when there are any, and
 two more in a repo that does not set `trustedAuthors`. The title of an issue
 whose author is not trusted is `null`: text by others is never passed on.
 `harness` is the installed version, `minHarness` the first version that has
-these commands, `perRunDatabase` the repo's setting. Without `--json` it
+these commands, `perRunDatabase` the repo's setting. `sharedStack` (from
+0.35.0) is true when only one run of the repo may go on at a time: it has
+`hostPreStart` or `hostPostStop` and no `perRunDatabase`. Without `--json` it
 prints one line a theme.
 
 Before the first `run` on a clone, the caller checks that `themes --json`

@@ -16,6 +16,7 @@ import {
   type Wait,
   workableThemes,
 } from "../predecessors.mts";
+import { sharesStack } from "../start-update.mts";
 import { CommandError, DISPATCHER_COMMANDS_SINCE, SCHEMA } from "./json.mts";
 import type { ActiveThemes } from "./run.mts";
 
@@ -54,6 +55,8 @@ export interface ThemesReply {
   /** The first harness version with these commands: `run` is called only when `harness` is not lower. */
   minHarness: string;
   perRunDatabase: boolean;
+  /** True when only one run of the repo may go on at a time: its host hooks bring up one stack for all runs. */
+  sharedStack: boolean;
   /** True when something could not be read and themes are held back for it; an empty or short list is then not the whole answer. */
   incomplete: boolean;
   themes: ThemeEntry[];
@@ -221,6 +224,7 @@ export function readThemes(
     harness,
     minHarness: DISPATCHER_COMMANDS_SINCE,
     perRunDatabase: config.perRunDatabase,
+    sharedStack: sharesStack(config),
     // Trusted authors that fell back to the owner leave out the issues of everyone else.
     incomplete: unknown.size > 0 || authors.warning !== undefined,
     themes: themes.map((theme) =>

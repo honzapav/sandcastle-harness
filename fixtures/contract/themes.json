@@ -3,6 +3,7 @@
   "harness": "0.34.0",
   "minHarness": "0.34.0",
   "perRunDatabase": true,
+  "sharedStack": false,
   "incomplete": false,
   "themes": [
     {

@@ -269,6 +269,16 @@ test("the reply names the first harness version that has these commands", () => 
   assert.equal(readThemes(config, gh, "0.35.1").minHarness, "0.34.0");
 });
 
+test("sharedStack: only host hooks without perRunDatabase limit the repo to one run", () => {
+  const { gh } = fakeGh({});
+  const reply = (extra: object) => readThemes({ ...config, ...extra }, gh, "0.35.0").sharedStack;
+  const hook = ["docker compose up -d"];
+  assert.equal(reply({ perRunDatabase: false, hostPreStart: [], hostPostStop: [] }), false);
+  assert.equal(reply({ perRunDatabase: false, hostPreStart: hook, hostPostStop: [] }), true);
+  assert.equal(reply({ perRunDatabase: false, hostPreStart: [], hostPostStop: hook }), true);
+  assert.equal(reply({ perRunDatabase: true, hostPreStart: hook, hostPostStop: hook }), false);
+});
+
 test("issues or PRs that cannot be read are an error to repeat, never an empty list", () => {
   for (const broken of [{ ready: "nope" }, { tracking: "nope" }, { prs: "nope" }]) {
     const { gh } = fakeGh(broken);

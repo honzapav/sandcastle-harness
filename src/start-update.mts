@@ -97,6 +97,13 @@ function handOverIfReplaced(steps: Pick<UpdateSteps, "launcherReplaced" | "reexe
 }
 
 /** What keeps this start from becoming a run; nothing is marked or changed before it passes. */
+/** True when the repo's runs share what its host hooks bring up, so only one may go on at a time. */
+export function sharesStack(
+  config: Pick<HarnessConfig, "hostPreStart" | "hostPostStop" | "perRunDatabase">,
+): boolean {
+  return config.hostPreStart.length + config.hostPostStop.length > 0 && !config.perRunDatabase;
+}
+
 function refuseStart(steps: UpdateSteps, active: ActiveRun[]): void {
   const { config, runId } = steps;
   assertRunNames(config.project, runId);
@@ -116,10 +123,9 @@ function refuseStart(steps: UpdateSteps, active: ActiveRun[]): void {
       "run-ending",
     );
   const others = active.filter((run) => run.runId !== runId);
-  const hooks = config.hostPreStart.length + config.hostPostStop.length > 0;
   // Either way round: a start without a run id under a numbered run, or a
   // numbered one under any other.
-  if (hooks && !config.perRunDatabase && others.length > 0)
+  if (sharesStack(config) && others.length > 0)
     throw new RetryableStartError(
       `Run ${runId} is not started: this repo has hostPreStart/hostPostStop commands and perRunDatabase is false, so its runs share one stack, and the hostPostStop of one run would take it down under the other. Going on: ${describeRuns(others)}. Start again when it is over, or make the stack per run (perRunDatabase: true, see README, Runs).`,
       "shared-stack",
