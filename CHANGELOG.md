@@ -4,6 +4,8 @@
 
 - `themes --json` has `sharedStack`: true when the repo has `hostPreStart` or `hostPostStop` and no `perRunDatabase`, so only one run may go on at a time. A repo without these hooks can have several runs at once, and the Dispatcher can now tell.
 - Prompt: a push GitHub refuses because the token may not change workflow files is handed to a human. The agent pushes the rest, puts the workflow change as a patch in the PR body, labels the PR `labels.needsHuman` and the issue `labels.blocked`, and the next run does not take the issue again.
+- Fix: an issue left open by two iterations in a row gets `labels.blocked` also when an iteration named the issue in no command. Such an iteration used to reset the count, so the loop kept trying an issue it could not finish. With one issue left in the theme, an iteration that ends with ISSUE_DONE, no commit and no named issue counts for that one.
+- Fix: `loop.log`, `issue-done` and the session records name the issue from the agent's commands when the final message does not. About a third of the iterations had `issue=-`.
 
 ## 0.34.3
 

@@ -1573,7 +1573,7 @@ export async function runSupervisor(
       const facts = iterationFacts(iteration);
       const fallback: { issue?: number; durationMs?: number } =
         result.iterations.length === 1
-          ? { issue: issueNumberIn(result.stdout), durationMs: callMs }
+          ? { issue: call.outcome.issue ?? issueNumberIn(result.stdout), durationMs: callMs }
           : {};
       const issue = facts.issue ?? fallback.issue;
       const durationMs = facts.durationMs ?? fallback.durationMs;
@@ -2837,6 +2837,14 @@ export async function runSupervisor(
     return ready !== undefined && !ready.some((i) => current.issues.includes(i.number));
   };
 
+  const onlyIssueLeft = (): number | undefined => {
+    const current = theme;
+    const left = backlogNow()?.ready.filter(
+      (i) => current?.issues.includes(i.number) && !closedInBatch.has(i.number),
+    );
+    return left?.length === 1 ? left[0]?.number : undefined;
+  };
+
   let otherFailures = 0;
   let stuck: StuckState | undefined;
 
@@ -3037,7 +3045,15 @@ export async function runSupervisor(
           }),
         );
         labelClosed(watcher.outcome);
-        await trackStuck(watcher.outcome, iterationId);
+        // An iteration that only read the issue names none in a command. With
+        // one issue left in the theme, that is the one it left open.
+        const worked =
+          result.completionSignal === ISSUE_DONE_SIGNAL &&
+          watcher.outcome.issue === undefined &&
+          result.commits.length === 0
+            ? { ...watcher.outcome, issue: onlyIssueLeft() }
+            : watcher.outcome;
+        await trackStuck(worked, iterationId);
         if (result.completionSignal === COMPLETE_SIGNAL) {
           // Commits of the call that ended the theme have had no review yet.
           if (config.review?.when === "issue" && result.commits.length > 0)

@@ -65,6 +65,13 @@ test("two consecutive iterations on the same unclosed issue mean stuck", () => {
   assert.equal(isStuck(second), true);
 });
 
+test("an iteration whose issue is unknown leaves the count as it was", () => {
+  const first = nextStuckState(undefined, { issue: 14, closed: false }, "i1");
+  const unknown = nextStuckState(first, { closed: false }, "i2");
+  assert.deepEqual(unknown, first);
+  assert.equal(isStuck(nextStuckState(unknown, { issue: 14, closed: false }, "i3")), true);
+});
+
 test("a different issue starts its own count", () => {
   const first = nextStuckState(undefined, { issue: 14, closed: false }, "i1");
   const other = nextStuckState(first, { issue: 15, closed: false }, "i2");

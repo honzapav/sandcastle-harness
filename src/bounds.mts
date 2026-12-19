@@ -123,14 +123,16 @@ export interface StuckState {
  * Folds one iteration's outcome into the stuck-issue counter. Two consecutive
  * iterations that pick the same issue and end without closing it mean the
  * issue is not workable as written; the caller labels it and the prompt then
- * skips it, so one bad issue cannot eat a whole loop.
+ * skips it, so one bad issue cannot eat a whole loop. An iteration whose
+ * issue is unknown says nothing about the count and leaves it as it was.
  */
 export function nextStuckState(
   previous: StuckState | undefined,
   outcome: IterationOutcome,
   iteration: string,
 ): StuckState | undefined {
-  if (outcome.issue === undefined || outcome.closed) return undefined;
+  if (outcome.closed) return undefined;
+  if (outcome.issue === undefined) return previous;
   if (previous?.issue === outcome.issue) {
     return {
       issue: outcome.issue,
