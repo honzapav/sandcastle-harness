@@ -27,7 +27,7 @@ function command(runId: string, runVars: Record<string, string>, theme?: string)
     logPath: `${runPaths("shop", runId).logs}/loop.log`,
     path: "/usr/bin:/bin",
     bin: "/opt/harness/bin/sandcastle-loop",
-    keepAwake: "",
+    keepAwake: { setup: [], prefix: "" },
   });
 }
 

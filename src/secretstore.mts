@@ -86,15 +86,34 @@ export function secretAddHint(
   return `  security add-generic-password -U -s ${service} -a "$USER" -w`;
 }
 
+/** How the loop's session keeps the machine awake (loopCommand in launch.mts). */
+export interface KeepAwake {
+  /** Shell lines that run before the supervisor. */
+  setup: string[];
+  /** Command prefix of the supervisor. */
+  prefix: string;
+}
+
 /**
- * The command prefix that keeps the machine awake while the loop runs:
- * caffeinate on macOS, systemd-inhibit on Linux.
+ * Keeps the machine awake while the loop runs: caffeinate on macOS,
+ * systemd-inhibit on Linux. A server may deny the inhibitor to a user without
+ * a desktop session ("Failed to inhibit: Access denied"), and systemd-inhibit
+ * then never runs its command. So the session tries it first, and when it is
+ * denied the loop runs without it. The command sits in the positional
+ * parameters: empty ones leave no word behind.
  */
-export function keepAwakePrefix(platform: SecretPlatform = secretPlatform()): string {
-  if (platform === "linux") {
-    return "systemd-inhibit --what=idle:sleep --who=sandcastle-loop --why='loop running'";
-  }
-  return "caffeinate -is";
+export function keepAwake(logPath: string, platform: SecretPlatform = secretPlatform()): KeepAwake {
+  if (platform !== "linux") return { setup: [], prefix: "caffeinate -is" };
+  return {
+    setup: [
+      `set -- systemd-inhibit --what=idle:sleep --who=sandcastle-loop --why='loop running'`,
+      `if ! "$@" true; then`,
+      `  echo 'systemd-inhibit is not allowed here; the loop runs without keeping the machine awake' | tee -a ${logPath} >&2`,
+      `  set --`,
+      `fi`,
+    ],
+    prefix: `"$@"`,
+  };
 }
 
 /** Platform tools the launcher needs on PATH besides tmux, git and gh. */

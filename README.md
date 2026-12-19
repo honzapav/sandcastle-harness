@@ -1493,7 +1493,8 @@ install -d -m 700 ~/.config/sandcastle/secrets
 ```
 
 The loop keeps the machine awake with `systemd-inhibit` instead of
-`caffeinate`. Docker Engine must be reachable by the user (`docker` group).
+`caffeinate`; where the user may not take that lock, the loop logs it and runs
+without it. Docker Engine must be reachable by the user (`docker` group).
 
 ### The agent's clone
 
