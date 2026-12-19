@@ -112,7 +112,7 @@ import {
 } from "./run-result.mts";
 import { startingTheme, writeStartMarker } from "./run-state.mts";
 import {
-  keepAwakePrefix,
+  keepAwake,
   platformTools,
   secretAddHint,
   secretPlatform,
@@ -756,7 +756,7 @@ async function start(
         logPath: loopLog(config),
         path: process.env.PATH ?? "",
         bin: BIN,
-        keepAwake: keepAwakePrefix(),
+        keepAwake: keepAwake(loopLog(config)),
       });
       const created = tmux(
         config,
@@ -773,14 +773,12 @@ async function start(
   });
 }
 
-/** The session is there and its command did not end right away; it ends when the tokens cannot be read. */
+/** The session is there and its command did not end right away; it ends when, say, the tokens cannot be read. */
 function confirmSessionUp(config: HarnessConfig, created: number | null): void {
   if (created !== 0) throw new StartError("tmux new-session failed.");
   spawnSync("sleep", ["2"]);
   if (sessionAlive(config)) return;
-  throw new StartError(
-    `Loop exited right after start: the tokens could not be read inside tmux (see ${loopLog(config)}).`,
-  );
+  throw new StartError(`Loop exited right after start; the reason is in ${loopLog(config)}.`);
 }
 
 /** What `run` prints once the session is up: one JSON object. */

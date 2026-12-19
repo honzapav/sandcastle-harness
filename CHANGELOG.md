@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.34.3
+
+- Fix: on a Linux machine that denies `systemd-inhibit` to the loop's user ("Failed to inhibit: Access denied", a cloud server) the loop ended right after its start. It now notes this in `loop.log` and runs without keeping the machine awake. The start error for a loop that ends at once points to `loop.log` and no longer names the tokens as the cause.
+
 ## 0.34.2
 
 - Fix: `run --account <name>` names the account the run starts on, not the only one. A limit moves the run to the next `keychain.claudeTokens` account, as for a loop; before, the run waited up to six hours for the reset while another account was free.

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { accountExportLines } from "./accounts.mts";
 import {
-  keepAwakePrefix,
+  keepAwake,
   linuxSecretsDir,
   platformTools,
   secretPlatform,
@@ -52,8 +53,27 @@ test("secretValue on Linux: trimmed file content, missing or empty is undefined"
 });
 
 test("keep-awake and required tools per platform", () => {
-  assert.equal(keepAwakePrefix("darwin"), "caffeinate -is");
-  assert.match(keepAwakePrefix("linux"), /^systemd-inhibit --what=idle:sleep /);
+  assert.deepEqual(keepAwake("loop.log", "darwin"), { setup: [], prefix: "caffeinate -is" });
   assert.deepEqual(platformTools("darwin"), ["caffeinate", "security"]);
   assert.deepEqual(platformTools("linux"), ["systemd-inhibit"]);
+});
+
+test("on Linux the loop runs under systemd-inhibit, and without it when it is denied", () => {
+  for (const denied of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "keep-awake-"));
+    const log = join(dir, "loop.log");
+    const inhibit = denied
+      ? "#!/bin/sh\necho 'Failed to inhibit: Access denied' >&2\nexit 1\n"
+      : '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\nINHIBITED=yes exec "$@"\n';
+    writeFileSync(join(dir, "systemd-inhibit"), inhibit, { mode: 0o755 });
+    const { setup, prefix } = keepAwake(log, "linux");
+    const command = [...setup, `${prefix} 'sh' -c 'echo "ran $INHIBITED"'`].join("\n");
+    const run = spawnSync("sh", ["-c", command], {
+      encoding: "utf8",
+      env: { PATH: `${dir}:${process.env.PATH}` },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout.trim(), denied ? "ran" : "ran yes");
+    assert.equal(existsSync(log), denied);
+  }
 });

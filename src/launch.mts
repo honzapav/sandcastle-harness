@@ -4,7 +4,7 @@ import { GITHUB_APP_KEY_ENV } from "./githubapp.mts";
 import { DEFAULT_RUN_ID } from "./run-id.mts";
 import { type RunPorts, runEnv, runEnvShellLines } from "./run-ports.mts";
 import { secretExportLines, secretGuardLines } from "./secrets.mts";
-import { secretReadShell } from "./secretstore.mts";
+import { type KeepAwake, secretReadShell } from "./secretstore.mts";
 import { HEADER_ENV, PROFILE_ENV } from "./telemetry.mts";
 import { webhookExportLines } from "./webhook.mts";
 
@@ -42,8 +42,8 @@ export interface LoopCommandOptions {
   path: string;
   /** The launcher the session runs `supervise` with. */
   bin: string;
-  /** Prefix that keeps the machine awake (secretstore.mts). */
-  keepAwake: string;
+  /** Keeps the machine awake (secretstore.mts). */
+  keepAwake: KeepAwake;
 }
 
 // The loop process reads its own tokens: the Keychain is unlocked by the
@@ -92,7 +92,8 @@ export function loopCommand(o: LoopCommandOptions): string {
     // `supervise` and not `run`: `run` with arguments is the Dispatcher's
     // command (cli.mts). A bare `run` still starts the supervisor, for a
     // session opened by a launcher from before the rename.
-    `${o.keepAwake} '${o.bin}' supervise 2>&1 | tee -a ${logPath}`,
+    ...o.keepAwake.setup,
+    `${o.keepAwake.prefix} '${o.bin}' supervise 2>&1 | tee -a ${logPath}`,
   ].join("\n");
 }
 
