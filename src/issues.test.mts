@@ -13,15 +13,7 @@ test("collects distinct issue numbers from closing keywords, sorted", () => {
 });
 
 test("ignores references that do not close", () => {
-  assert.deepEqual(
-    closedIssues([
-      "see #3",
-      "part of #4",
-      "Closes: nothing",
-      "closes#5 (no space, GitHub ignores it too)",
-    ]),
-    [],
-  );
+  assert.deepEqual(closedIssues(["see #3", "part of #4", "Closes: nothing", "closes#5 (no space, GitHub ignores it too)"]), []);
   assert.deepEqual(closedIssues([]), []);
 });
 
