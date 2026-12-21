@@ -2179,7 +2179,8 @@ export async function runSupervisor(
     );
 
   // A review that asked for no fix, on record for this process and the next ones.
-  function recordCleanReview(heads: Map<number, string>): void {
+  function recordCleanReview(result: AgentRunResult, heads: Map<number, string>): void {
+    if (result.completionSignal !== REVIEW_DONE_SIGNAL) return;
     const after = headsOf([...heads.keys()]);
     for (const [pr, sha] of heads) {
       if (after.get(pr) !== sha) continue;
@@ -2230,6 +2231,13 @@ export async function runSupervisor(
       );
   }
 
+  function reviewNotNeeded(prs: OpenPullRequest[]): boolean {
+    // An explicit --review-only is asked for: it always reviews.
+    reviewSkipped = reviewOnly ? undefined : skipReview(prs);
+    if (reviewSkipped) log(`Review skipped: ${reviewSkipped}.`);
+    return reviewSkipped !== undefined;
+  }
+
   async function reviewPhase(
     runNumber: number,
     notify: (event: Parameters<typeof notifier.send>[0], message: string) => Promise<void>,
@@ -2247,14 +2255,7 @@ export async function runSupervisor(
     // prefix: a numbered run takes the PR of its own theme and no other.
     const mine = (pr: OpenPullRequest): boolean => !report.active && madeByLoop(pr);
     const prs = reviewTargets(reviewBaseline, openNow ?? [], branch, mine);
-    // An explicit --review-only is asked for: it always reviews.
-    reviewSkipped = reviewOnly
-      ? undefined
-      : skipReview((openNow ?? []).filter((pr) => prs.includes(pr.number)));
-    if (reviewSkipped) {
-      log(`Review skipped: ${reviewSkipped}.`);
-      return;
-    }
+    if (reviewNotNeeded((openNow ?? []).filter((pr) => prs.includes(pr.number)))) return;
     // What the review covers: the PRs it was given, or the batch branch's.
     const reviewed = () =>
       prs.length > 0
@@ -2396,6 +2397,8 @@ export async function runSupervisor(
     /** One fix round on the implementation model; false when the agent run failed. */
     async function fixRound(round: number, targets: number[]): Promise<boolean> {
       const name = `fix-${runNumber}-${round}`;
+      const pending = `fix round ${round}/${review.maxFixRounds} not confirmed by a review`;
+      for (const pr of targets) openFixRounds.set(pr, pending);
       const fixPromptFile = writeFixPrompt(config, repoRoot, trusted.logins, targets, round);
       const fixPromptHash = runLog.archivePrompt(fixPromptFile);
       const startMessage = `Fix round ${round}/${review.maxFixRounds} starting (model=${config.model}, branch=${branch}, PRs ${prList(targets)}).`;
@@ -2533,7 +2536,7 @@ export async function runSupervisor(
       if (result === undefined) return;
       fileFindingsOutsideDiff(result, reviewed());
       if (result.completionSignal !== FIX_NEEDED_SIGNAL) {
-        if (result.completionSignal === REVIEW_DONE_SIGNAL) recordCleanReview(reviewedHeads);
+        recordCleanReview(result, reviewedHeads);
         return openFixRounds.clear();
       }
       const targets = fixTargetsOf(result);
@@ -2550,8 +2553,6 @@ export async function runSupervisor(
         `Major review findings left after ${roundsText(round)}, none of them blocking`,
       );
       if (next.length === 0) return;
-      const pending = `fix round ${round + 1}/${review.maxFixRounds} not confirmed by a review`;
-      for (const pr of next) openFixRounds.set(pr, pending);
       if (!(await fixRound(round + 1, next)))
         return handOver(next, `Fix round ${round + 1} failed with review findings open`);
     }

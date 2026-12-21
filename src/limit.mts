@@ -59,6 +59,17 @@ export function parseResetWaitMs(text: string, now: Date = new Date()): number |
   return reset === null ? null : waitUntilMs(reset, now.getTime()) - now.getTime();
 }
 
+function clockTimeIn(text: string): { hours: number; minutes: number } | undefined {
+  const m = text.match(/resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  if (!m) return undefined;
+  let hours = parseInt(m[1], 10);
+  const minutes = m[2] ? parseInt(m[2], 10) : 0;
+  const ampm = m[3]?.toLowerCase();
+  if (ampm === "pm" && hours < 12) hours += 12;
+  if (ampm === "am" && hours === 12) hours = 0;
+  return hours > 23 || minutes > 59 ? undefined : { hours, minutes };
+}
+
 /** The reset an error text names, in epoch ms. */
 export function parseResetAt(text: string, now: Date = new Date()): number | null {
   // Format "usage limit reached|<unix timestamp>"
@@ -69,15 +80,9 @@ export function parseResetAt(text: string, now: Date = new Date()): number | nul
   }
 
   // Format "resets at 14:00" / "reset at 4pm" / "resets at 4:30pm"
-  const m = text.match(/resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
-  if (!m) return null;
-  let hours = parseInt(m[1], 10);
-  const minutes = m[2] ? parseInt(m[2], 10) : 0;
-  const ampm = m[3]?.toLowerCase();
-  if (ampm === "pm" && hours < 12) hours += 12;
-  if (ampm === "am" && hours === 12) hours = 0;
-  if (hours > 23 || minutes > 59) return null;
-
+  const clock = clockTimeIn(text);
+  if (!clock) return null;
+  const { hours, minutes } = clock;
   const target = new Date(now);
   // "resets 11:30pm (UTC)" states the time in UTC, not in the local zone;
   // computing it locally could end the wait hours before or after the reset.

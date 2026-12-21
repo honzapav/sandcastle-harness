@@ -109,7 +109,7 @@ export const TOKEN_PERMISSIONS: Readonly<Record<string, "read" | "write">> = {
 };
 
 /** A token GitHub issued with a permission no agent may hold; it was revoked. */
-export class ForbiddenTokenError extends Error {}
+class ForbiddenTokenError extends Error {}
 
 type Permissions = Record<string, unknown>;
 
