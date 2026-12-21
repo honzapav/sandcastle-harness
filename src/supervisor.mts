@@ -1274,15 +1274,23 @@ export async function runSupervisor(
   // its network, or, without a network of its own (egress off), what mounts
   // its clone: that record is how a cleanup knows the container.
   const runClone = resolve(repoRoot, paths.agentRepo);
+  const leftWorkRepo = inContainer ? runClone : repoRoot;
+  const confirmStopped = deps.confirmAgentStopped ?? confirmAgentStopped;
+  const agentNetwork = egress ? paths.network : undefined;
+  const leftWorkStopped = inContainer
+    ? () =>
+        confirmStopped({
+          dirs: cloneDirs(runClone),
+          recorded: readRunResources(repoRoot, config.project, paths.runId)?.containers ?? [],
+          network: agentNetwork,
+        })
+    : undefined;
   pushLeftWork = async () => {
-    const repo = inContainer ? runClone : repoRoot;
     // The library removes a clean worktree when an agent call ends.
-    if (!existsSync(worktreeOf(repo, branch)))
+    if (!existsSync(worktreeOf(leftWorkRepo, branch)))
       return { pushed: true, commit: null, ref: null, reason: null, leftOut: false };
-    const confirm = deps.confirmAgentStopped ?? confirmAgentStopped;
-    const network = egress ? paths.network : undefined;
     return (deps.pushWip ?? pushWip)({
-      repo,
+      repo: leftWorkRepo,
       hostRepo: repoRoot,
       branch,
       baseBranch: config.mainBranch,
@@ -1290,14 +1298,7 @@ export async function runSupervisor(
       message: leftWorkMessage(config.commitPrefix, paths.runId),
       trustedWorktree: !inContainer,
       separateRef: true,
-      agentStopped: inContainer
-        ? () =>
-            confirm({
-              dirs: cloneDirs(runClone),
-              recorded: readRunResources(repoRoot, config.project, paths.runId)?.containers ?? [],
-              network,
-            })
-        : undefined,
+      agentStopped: leftWorkStopped,
     });
   };
   const runContainers = (): Promise<string[]> => {

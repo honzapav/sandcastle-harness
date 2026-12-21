@@ -185,12 +185,19 @@ const proxyDocker =
   (gateway: string, calls: string[][], addresses: string[] = ["172.17.0.2"]) =>
   (args: string[]) => {
     calls.push(args);
-    if (args[0] === "network" && args[1] === "inspect") throw new Error("no such network");
-    if (args[0] === "logs") return "egress proxy on :3128";
-    if (args[0] === "exec") return gateway;
-    if (args[0] === "inspect" && args[2]?.includes("IPAddress")) return addresses.shift() ?? "";
-    if (args[0] === "inspect") return "false";
-    return "";
+    const answers: [RegExp, () => string][] = [
+      [
+        /^network inspect/,
+        () => {
+          throw new Error("no such network");
+        },
+      ],
+      [/^logs/, () => "egress proxy on :3128"],
+      [/^exec/, () => gateway],
+      [/^inspect .*IPAddress/, () => addresses.shift() ?? ""],
+      [/^inspect/, () => "false"],
+    ];
+    return answers.find(([pattern]) => pattern.test(args.join(" ")))?.[1]() ?? "";
   };
 
 test("with host ports the runtime relays them from the host-gateway address once, and stop ends the relay", () => {

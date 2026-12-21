@@ -804,11 +804,9 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   const made: Made = worktree
     ? commitWorktree(g, o, worktree, parent)
     : { commit: parent, leftOut: null };
-  const { commit, leftOut } = made;
-  if (commit === undefined) throw new NothingToPush();
+  const commit = worthPushing(g, o, made, parent, tip, onBranch);
+  const { leftOut } = made;
   const dirty = commit !== parent;
-  if (o.separateRef && !dirty) throw new NothingToPush(leftOut);
-  if (!dirty && addsNothing(g, o, commit, tip, onBranch)) throw new NothingToPush(leftOut);
   const target = onBranch ? { ref: o.branch, there: false } : freeWipRef(g, o, commit);
   const result: WipResult = {
     pushed: true,
@@ -818,17 +816,46 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
     leftOut: leftOut !== null,
   };
   if (target.there) return result;
-  o.beforePush?.();
-  try {
-    // A slot is taken only while origin still has nothing there: a push never goes over another's.
-    const lease = onBranch ? [] : [`--force-with-lease=refs/heads/${target.ref}:`];
-    g.remote("push", "--quiet", ...lease, g.url, `${commit}:refs/heads/${target.ref}`);
-  } catch (e) {
-    throw new WipRefused(`git push of ${target.ref} failed: ${firstLine(e)}`);
-  }
+  pushCommit(g, o, commit, target.ref, onBranch);
   if (!(dirty && worktree && o.trustedWorktree === true && onBranch)) return result;
   const behind = followPushed(g, o, worktree, commit, parent as string);
   return behind === undefined ? result : { ...result, reason: joinReasons(leftOut, behind) };
+}
+
+/**
+ * The commit to push; throws NothingToPush when it adds nothing. A separate
+ * ref (work left at the end of a run) is pushed only for uncommitted files.
+ */
+function worthPushing(
+  g: PushGit,
+  o: WipOptions,
+  made: Made,
+  parent: string | undefined,
+  tip: string | undefined,
+  onBranch: boolean,
+): string {
+  const { commit, leftOut } = made;
+  if (commit === undefined) throw new NothingToPush();
+  if (commit !== parent) return commit;
+  if (o.separateRef || addsNothing(g, o, commit, tip, onBranch)) throw new NothingToPush(leftOut);
+  return commit;
+}
+
+function pushCommit(
+  g: PushGit,
+  o: WipOptions,
+  commit: string,
+  ref: string,
+  onBranch: boolean,
+): void {
+  o.beforePush?.();
+  try {
+    // A slot is taken only while origin still has nothing there: a push never goes over another's.
+    const lease = onBranch ? [] : [`--force-with-lease=refs/heads/${ref}:`];
+    g.remote("push", "--quiet", ...lease, g.url, `${commit}:refs/heads/${ref}`);
+  } catch (e) {
+    throw new WipRefused(`git push of ${ref} failed: ${firstLine(e)}`);
+  }
 }
 
 const joinReasons = (...reasons: (string | null)[]): string =>

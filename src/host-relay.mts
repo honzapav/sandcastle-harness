@@ -45,6 +45,71 @@ function plainAddress(address: string | undefined): string | undefined {
   return address?.startsWith("::ffff:") ? address.slice("::ffff:".length) : address;
 }
 
+/** Why a connection from `from` is not passed on; undefined when it is. */
+function refusal(from: string | undefined, allowed: string | undefined): string | undefined {
+  if (from !== undefined && from === allowed) return undefined;
+  return `connection from ${from ?? "an unknown address"} closed; only the egress proxy (${allowed ?? "address not known"}) is relayed.`;
+}
+
+/** Joins the two sockets both ways; an error on either ends both. */
+function joinSockets(client: net.Socket, upstream: net.Socket): void {
+  const end = (): void => {
+    client.destroy();
+    upstream.destroy();
+  };
+  client.on("error", end);
+  upstream.on("error", end);
+  client.pipe(upstream).pipe(client);
+}
+
+/** After `verify`: passes the connection on, or closes it. */
+function afterCheck(
+  ok: boolean,
+  client: net.Socket,
+  passOn: () => void,
+  refused: () => void,
+): void {
+  if (ok && !client.destroyed) {
+    passOn();
+    return;
+  }
+  client.destroy();
+  if (!ok) refused();
+}
+
+function onConnection(
+  client: net.Socket,
+  port: number,
+  options: HostRelayOptions,
+  connect: () => net.Socket,
+): void {
+  const from = plainAddress(client.remoteAddress);
+  const refused = refusal(from, options.source());
+  if (refused !== undefined || from === undefined) {
+    client.destroy();
+    options.log(`Egress: host port ${port}: ${refused}`);
+    return;
+  }
+  const passOn = (): void => joinSockets(client, connect());
+  const verify = options.verify;
+  if (verify === undefined) {
+    passOn();
+    return;
+  }
+  // Held until the check answers; what the client sends meanwhile waits.
+  client.pause();
+  client.on("error", () => client.destroy());
+  verify(from).then(
+    (ok) =>
+      afterCheck(ok, client, passOn, () =>
+        options.log(
+          `Egress: host port ${port}: connection from ${from} closed; the address is no longer the running egress proxy's.`,
+        ),
+      ),
+    () => client.destroy(),
+  );
+}
+
 /**
  * Starts one listener per port on `bind`. A port another socket already
  * holds on every address (a service published on 0.0.0.0) is reached
@@ -55,39 +120,9 @@ export function startHostRelay(options: HostRelayOptions): HostRelay {
   const targetPort = options.targetPort ?? ((port: number) => port);
   const servers: net.Server[] = [];
   for (const port of options.ports) {
-    const server = net.createServer((client) => {
-      const from = plainAddress(client.remoteAddress);
-      const allowed = options.source();
-      if (from === undefined || allowed === undefined || from !== allowed) {
-        client.destroy();
-        options.log(
-          `Egress: host port ${port}: connection from ${from ?? "an unknown address"} closed; only the egress proxy (${allowed ?? "address not known"}) is relayed.`,
-        );
-        return;
-      }
-      const passOn = (): void => {
-        const upstream = net.connect(targetPort(port), target);
-        client.pipe(upstream);
-        upstream.pipe(client);
-        upstream.on("error", () => client.destroy());
-        client.on("error", () => upstream.destroy());
-      };
-      if (options.verify === undefined) return passOn();
-      // Held until the check answers; what the client sends meanwhile waits.
-      client.pause();
-      client.on("error", () => client.destroy());
-      options.verify(from).then(
-        (ok) => {
-          if (ok && !client.destroyed) return passOn();
-          client.destroy();
-          if (!ok)
-            options.log(
-              `Egress: host port ${port}: connection from ${from} closed; the address is no longer the running egress proxy's.`,
-            );
-        },
-        () => client.destroy(),
-      );
-    });
+    const server = net.createServer((client) =>
+      onConnection(client, port, options, () => net.connect(targetPort(port), target)),
+    );
     server.on("error", (e: NodeJS.ErrnoException) => {
       if (e.code === "EADDRINUSE")
         options.log(
