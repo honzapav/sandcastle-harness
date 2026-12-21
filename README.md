@@ -175,7 +175,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `githubApp` | unset | The loop works as a GitHub App instead of a token: `slug`, `appId`, `installationId`, `privateKeyKeychainService`, optional `repositories` (further repos of the same owner the App's token covers) — see Set up a repo, step 3 |
 | `keychain.sandboxSecrets` | `{}` | Further secrets the agent's tests or scripts need, `ENV_NAME` -> Keychain service (`{ "TURSO_TOKEN": "skill.turso.token" }`). Read like the tokens, handed to the agent as environment; `check` lists the names. Names are `[A-Z_]+`, the two token names are refused |
 | `keychain.notifySecrets` | `{}` | Secrets of the `notify` command, `ENV_NAME` -> Keychain service (`{ "NTFY_TOPIC": "sandcastle.ntfy.topic" }`). Read like the tokens, handed to the notify command's environment only, never the agent's; `check` lists the names. `SANDCASTLE_*` and the two token names are refused |
-| `model` | `claude-opus-5-5` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
+| `model` | `claude-opus-5-6` | Claude model of the implementation phase; `SANDCASTLE_MODEL` overrides |
 | `branchPrefix` | `backlog` | Theme branches `<prefix>/tracking-<n>` and `<prefix>/issue-<n>`; `SANDCASTLE_BRANCH` pins one branch (see Themes) |
 | `maxIterations` | `10` | Iterations per run; `SANDCASTLE_MAX_ITERATIONS` overrides |
 | `maxRuns` | `24` | Runs per supervisor lifetime; `SANDCASTLE_MAX_RUNS` overrides |
@@ -499,7 +499,7 @@ lines of the current loop (the run since the last `Run 1/N starting`), and the
 numbers.
 
 `cost` is an estimate: tokens times the model's list price, cache writes at
-1.25x and cache reads at 0.1x the input price unless `pricing` says otherwise.
+1.25x and cache reads at 0.1x the input price unless the built-in table or `pricing` says otherwise.
 The loop runs on a Claude subscription, so the dollars are not an invoice —
 they are the unit that makes issues, models and projects comparable. A model
 the built-in table does not know (a context window suffix such as `[1m]` is
@@ -509,7 +509,7 @@ price; `check` prints which price is in use.
 ### Review phase
 
 The loop runs in two phases, both on the account the loop is on: the
-implementation on `model` (Opus 5.5 by default), then the review as its own
+implementation on `model` (Opus 5.6 by default), then the review as its own
 session with none of the implementation's context. A config without a
 `review` key reviews on the newest Fable (the `fable` alias), falling back to Opus on a usage limit,
 after every run:

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.38.0
+
+- The implementation phase runs on `claude-opus-5-6` by default (was `claude-opus-5-5`). A repo with its own `model` keeps it.
+- Fix: Opus 5.5 was priced as Opus 5 ($5 / $25). `claude-opus-5-6`, `claude-opus-5-5` and the alias `opus` now cost $4 / $20 per million tokens and $0.20 for cache reads, so `cost` drops for the same work.
+
 ## 0.37.0
 
 - `status` and `result.json` have `fault`: on whose side a `failed` run failed. `environment` for the machine or what the run brings up on it (host ports down, egress or GitHub auth that could not be set up, a backlog GitHub did not give, agent calls that failed seven times in a row, a crashed or vanished supervisor), `theme` for a run pinned to a theme that is not in the backlog any more, `null` for any other failure (account, limit, deadline, refused push) and every other outcome. The Dispatcher counts only `environment` against a machine.

@@ -25,10 +25,12 @@ export interface TokenUsage {
 export const CACHE_WRITE_MULTIPLIER = 1.25;
 export const CACHE_READ_MULTIPLIER = 0.1;
 
-/** Anthropic first-party list prices, June 2026. */
+/** Anthropic first-party list prices, December 2026 for Opus 5.5 and 5.6, June 2026 for the rest. */
 export const DEFAULT_PRICES: Record<string, ModelPrice> = {
   "claude-fable-5-1": { input: 10, output: 50 },
   "claude-fable-5": { input: 10, output: 50 },
+  "claude-opus-5-6": { input: 4, output: 20, cacheRead: 0.2 },
+  "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2 },
   "claude-opus-5": { input: 5, output: 25 },
   "claude-opus-4-8": { input: 5, output: 25 },
   "claude-opus-4-7": { input: 5, output: 25 },
@@ -40,7 +42,7 @@ export const DEFAULT_PRICES: Record<string, ModelPrice> = {
   "claude-haiku-4-5": { input: 1, output: 5 },
   // Claude Code model aliases follow the newest model of each family.
   fable: { input: 10, output: 50 },
-  opus: { input: 5, output: 25 },
+  opus: { input: 4, output: 20, cacheRead: 0.2 },
   sonnet: { input: 2, output: 10 },
   haiku: { input: 1, output: 5 },
 };

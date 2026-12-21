@@ -50,9 +50,15 @@ test("a dated model id falls back to the longest id it extends", () => {
   assert.deepEqual(resolveModelPrice("claude-fable-5-1"), DEFAULT_PRICES["claude-fable-5-1"]);
 });
 
+test("Opus 5.5 and 5.6 have their own price, not the one of Opus 5", () => {
+  const price = { input: 4, output: 20, cacheRead: 0.2 };
+  assert.deepEqual(resolveModelPrice("claude-opus-5-5"), price);
+  assert.deepEqual(resolveModelPrice("claude-opus-5-6"), price);
+});
+
 test("a Claude Code alias resolves to its family's price", () => {
   assert.deepEqual(resolveModelPrice("fable"), DEFAULT_PRICES["claude-fable-5"]);
-  assert.deepEqual(resolveModelPrice("opus"), DEFAULT_PRICES["claude-opus-5"]);
+  assert.deepEqual(resolveModelPrice("opus"), DEFAULT_PRICES["claude-opus-5-6"]);
 });
 
 test("config overrides win over the built-in table", () => {
