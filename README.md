@@ -401,7 +401,9 @@ The harness keeps the PR of every theme, with or without `webhook`:
   rejected token) leaves its issues ready.
 - Commits the agent made that origin does not have (the draft's branch still
   equals `mainBranch`, or there is no PR and no branch) are a failed push:
-  the draft stays, nothing is labelled.
+  the draft stays, nothing is labelled. Only the batch's own commits count:
+  the agent's merge of `mainBranch` and the commits of `mainBranch` it brings
+  in are no work of the start.
 - In each of these cases the reason goes into the `batch-summary` message
   and its `duvod` field, followed by what happened to the issues: which got
   the label, which did not and why, and which gh refused to label (the theme
