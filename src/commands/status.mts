@@ -5,6 +5,7 @@ import { type Liveness, RESOURCES_FILE } from "../cleanup.mts";
 import type { RunPaths } from "../run-dir.mts";
 import { DEFAULT_RUN_ID } from "../run-id.mts";
 import {
+  faultOf,
   LAUNCH_FILE,
   type LaunchRecord,
   RESULT_FILE,
@@ -73,6 +74,7 @@ export function runStatus(deps: StatusDeps): RunStatus {
       changedFilesTruncated: result.changedFilesTruncated === true,
       harnessUpdatePending: readUpdatePending(repoRoot),
       cause: result.state === "failed" ? "error" : null,
+      fault: result.state === "failed" ? faultOf(result.fault) : null,
       // The run ended by itself: a later restart says nothing of it.
       machineRestarted: null,
     };
@@ -110,6 +112,7 @@ function emptyStatus(runId: string, harnessUpdatePending: boolean): RunStatus {
     harnessUpdatePending,
     wip: null,
     cause: null,
+    fault: null,
     machineRestarted: null,
   };
 }
@@ -138,6 +141,8 @@ function progressStatus(
     state: "failed",
     outcome: "failed",
     cause: stale ? "pid-stale" : "supervisor-gone",
+    // Killed with the machine, out of memory, or by a crash it could not report.
+    fault: "environment",
     // Its last sign of life is the last state it wrote.
     machineRestarted: lastSignBeforeBoot(
       state.pidStartedAt,
@@ -196,6 +201,7 @@ function launchStatus(
       state: "failed",
       outcome: "failed",
       cause: "launcher-gone",
+      fault: "environment",
       machineRestarted: restarted,
       reason: `Run ${runId} was started, is not going on and left no result.`,
     };

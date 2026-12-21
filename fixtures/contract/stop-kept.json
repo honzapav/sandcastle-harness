@@ -38,6 +38,7 @@
     "leftOut": false
   },
   "cause": null,
+  "fault": null,
   "machineRestarted": null,
   "cleanup": {
     "removed": [],

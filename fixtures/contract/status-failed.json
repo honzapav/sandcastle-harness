@@ -22,5 +22,6 @@
   "harnessUpdatePending": false,
   "wip": null,
   "cause": "supervisor-gone",
+  "fault": "environment",
   "machineRestarted": false
 }

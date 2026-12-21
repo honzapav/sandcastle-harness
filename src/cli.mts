@@ -186,6 +186,11 @@ let RUN_ID = DEFAULT_RUN_ID;
 // Set when stdout is the one JSON object of a Dispatcher's command.
 let JSON_MODE = false;
 
+// `check --update-only`: the clone and the harness install are brought up to
+// date and nothing else is checked (updateClone).
+const UPDATE_ONLY_FLAG = "--update-only";
+let UPDATE_ONLY = false;
+
 // The theme of a dispatched start (`run --theme`): it is refused under the
 // update lock while another run works the theme or a loop without a run id
 // is alive in the clone.
@@ -1054,7 +1059,7 @@ async function stopJson(config: HarnessConfig): Promise<void> {
 
 function usage(): never {
   console.error(
-    "usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only] [--run-id r<number>]",
+    "usage: sandcastle-loop <start|stop|watch|status|check> [profile] [--review-only] [--update-only] [--run-id r<number>]",
   );
   console.error(
     "       sandcastle-loop themes --json | run --theme <branch> --run-id r<number> [--account <name>] | status --run r<number> --json | stop --run r<number> --json",
@@ -1073,6 +1078,9 @@ function usage(): never {
   );
   console.error(
     "  --review-only: skip the implementation phase and review the current batch branch (needs a 'review' config block)",
+  );
+  console.error(
+    "  --update-only (check): bring the clone and the harness install up to date under the update lock, and check nothing else",
   );
   console.error(
     "  profile: a key of keychain.claudeTokens, picking which account's Claude token the loop runs on",
@@ -1123,6 +1131,21 @@ function loadConfigOrUpdate(command: string): HarnessConfig {
   }
 }
 
+// What `check` does under the update lock and nothing more: fast-forward the
+// clone, install the pinned or the newest release, hand over to it. No
+// Keychain, no Docker, no image build, so the Dispatcher can keep an idle
+// clone on the newest harness, also on a machine that takes no runs. A
+// harness from before the flag takes it for a profile: it updates the same
+// way and, when it has handed over to nothing newer, fails on the profile
+// before anything else is checked.
+function updateClone(config: HarnessConfig): void {
+  for (const tool of ["git", "npm"]) requireTool(tool);
+  underUpdateLock(() => syncSharedClone(config, "check"));
+  console.log(
+    `Harness v${installedHarnessVersion()} is installed${readUpdatePending(process.cwd()) ? "; a newer one waits for the repo's runs to end" : ""}.`,
+  );
+}
+
 function check(config: HarnessConfig, profile: string | undefined): void {
   const claudeService = preflight(config, "check", profile);
   const ctx = {
@@ -1160,7 +1183,7 @@ const COMMANDS: Record<string, Command> = {
   // `run` never gets here (main): it is the supervisor of a session opened
   // by a launcher from before `supervise`.
   run: (config, _profile, _reviewOnly, rest) => runTheme(config, rest),
-  check: (config, profile) => check(config, profile),
+  check: (config, profile) => (UPDATE_ONLY ? updateClone(config) : check(config, profile)),
   cleanup: (config, _profile, _reviewOnly, rest) => cleanup(config, rest),
   // Internal: the tmux command runs this in the session.
   supervise: async (config) => {
@@ -1195,7 +1218,8 @@ async function main(): Promise<void> {
   if (JSON_MODE) console.log = (...line: unknown[]) => console.error(...line);
   const taken = takeRun(call.args);
   RUN_ID = taken.runId;
-  const args = taken.args.filter((arg) => arg !== "--review-only");
+  UPDATE_ONLY = taken.args.includes(UPDATE_ONLY_FLAG);
+  const args = taken.args.filter((arg) => arg !== "--review-only" && arg !== UPDATE_ONLY_FLAG);
   const reviewOnly = taken.args.includes("--review-only");
   const command = call.supervisor ? "supervise" : (args[0] ?? "");
   const run = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;

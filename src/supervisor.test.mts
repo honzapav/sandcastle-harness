@@ -6533,10 +6533,39 @@ test("a run that ends its theme without a change says so: no-change, with the is
     /^Empty batch: backlog\/tracking-10 has no change against main\./,
   );
   assert.deepEqual(result.blocked, [11]);
+  assert.equal(result.fault, null);
   assert.deepEqual(result.blockFailed, [12]);
   // The draft was closed as empty: the run has no PR.
   assert.equal(result.pr, null);
   assert.deepEqual(result.changedFiles, []);
+});
+
+test("a numbered run pinned to a theme a tracking issue took in fails on the theme's side, not the machine's", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  let agentCalls = 0;
+  await withEnv({ SANDCASTLE_RUN_ID: "r7", SANDCASTLE_BRANCH: "backlog/issue-4" }, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({
+          ready: [{ number: 3 }, { number: 4 }],
+          tracking: [{ number: 20, body: "#4" }],
+        }),
+        runAgent: async () => {
+          agentCalls++;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    ),
+  );
+  assert.equal(agentCalls, 0);
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.outcome, "failed");
+  assert.match(String(result.reason), /is not in the backlog: issue #4 now belongs to theme/);
+  assert.equal(result.fault, "theme");
 });
 
 const downEgress = (down: () => number[]) => ({
@@ -6578,6 +6607,7 @@ test("a run whose sandbox cannot reach its host ports does not start: failed, no
   const result = runRecord(root, "r7", "result.json");
   assert.equal(result.outcome, "failed");
   assert.match(String(result.reason), /cannot reach host port 21000/);
+  assert.equal(result.fault, "environment");
 });
 
 test("a theme that ends without a change while its host ports are down is failed, not empty, and blocks nothing", async () => {
@@ -6621,6 +6651,7 @@ test("a theme that ends without a change while its host ports are down is failed
   assert.equal(result.outcome, "failed");
   assert.match(String(result.reason), /cannot reach host port 21000/);
   assert.deepEqual(result.blocked, []);
+  assert.equal(result.fault, "environment");
 });
 
 for (const down of [false, true]) {
@@ -6670,6 +6701,7 @@ for (const down of [false, true]) {
       assert.deepEqual([...labelled], []);
       assert.equal(result.outcome, "failed");
       assert.match(String(result.reason), /cannot reach host port 21000/);
+      assert.equal(result.fault, "environment");
     } else {
       assert.deepEqual([...labelled], [11]);
       assert.equal(result.outcome, "no-change");

@@ -47,6 +47,17 @@ export type RunCause =
   | "launcher-gone"
   | "no-record"
   | "liveness-unknown";
+/**
+ * Whose side a failed run failed on. `environment`: the machine or what the
+ * run brings up on it (host ports that do not answer, the egress proxy or
+ * GitHub that could not be set up or read from this machine, agent calls that
+ * kept failing, a supervisor that crashed or died); another machine may well
+ * do better. `theme`: the theme the run was given is not in the backlog any
+ * more (its issue went to another theme); the caller's theme list is out of
+ * date, not the machine. Null for every other failure (an account, a limit,
+ * a deadline, a push GitHub refused) and every other outcome.
+ */
+export type RunFault = "environment" | "theme";
 
 /**
  * How full the Claude account's windows are, as Claude Code's stream last
@@ -104,6 +115,8 @@ export interface RunStatus {
   wip: WipResult | null;
   /** Why the run is failed or unknown; null in every other state. */
   cause: RunCause | null;
+  /** Whose side a failed run failed on; null in every other state and for a failure of neither side. */
+  fault: RunFault | null;
   /** Whether the machine booted after the run's supervisor or launcher started; null when not known. */
   machineRestarted: boolean | null;
 }
@@ -183,6 +196,11 @@ export function outcomeOf(o: { end: string; ok: boolean; reason?: string; pr: Ru
   return { outcome: "no-change", reason: o.end };
 }
 
+/** A fault as result.json holds it; anything else (a result from before the field) is none. */
+export function faultOf(value: unknown): RunFault | null {
+  return value === "environment" || value === "theme" ? value : null;
+}
+
 /** The phase an agent call of this name is (`worker-1-2`, `review-1`, `fix-1-1`). */
 export function phaseOfAgent(name: string): RunPhase {
   if (name.startsWith("review-")) return "review";
@@ -249,6 +267,8 @@ export interface RunEnd {
   blockFailed: number[];
   changedFiles: string[] | null;
   wip: WipResult | null;
+  /** Whose side the run failed on, when it failed (RunFault). */
+  fault?: RunFault;
 }
 
 export interface RunReport {
@@ -342,6 +362,7 @@ export function createRunReport(
         harnessUpdatePending: readUpdatePending(repoRoot),
         wip: end.wip,
         cause: outcome === "failed" ? "error" : null,
+        fault: outcome === "failed" ? (end.fault ?? null) : null,
         // A fact of when status is asked: status reads it then.
         machineRestarted: null,
       };

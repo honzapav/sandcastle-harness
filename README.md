@@ -1209,6 +1209,16 @@ in every other state:
 | `no-record` | `unknown` | Nothing on this machine is on record for the run. |
 | `liveness-unknown` | `unknown` | There are records, but whether the run goes on cannot be told (tmux could not be asked). |
 
+`fault` says on whose side a `failed` run failed, for a caller that keeps
+machine faults apart from the rest (the Dispatcher's per-machine fuse), and
+is `null` in every other state:
+
+| `fault` | Meaning |
+|---|---|
+| `environment` | The machine or what the run brings up on it: host ports the sandbox cannot reach, the egress proxy, GitHub auth or the backlog that could not be set up or read from this machine, the main working tree on the theme's branch, agent calls that failed seven times in a row, a supervisor that crashed, died or left nothing (`supervisor-gone`, `pid-stale`, `launcher-gone`). Another machine may do better. |
+| `theme` | The theme the run was given is not in the backlog any more (its issue went to another theme). The caller's theme list is out of date; the machine is fine. |
+| `null` | Neither: an account or limit stop, `maxHours`, `maxRuns`, a push GitHub refused, and every outcome but `failed`. |
+
 `machineRestarted` says whether the machine went down under a `failed` or
 `unknown` run: true when the run's last sign of life is before the
 machine's last boot. The last sign is the last `state.json` its supervisor
@@ -1875,6 +1885,17 @@ request is skipped with a log line. When the tags cannot be listed, the tag
 cannot be checked or the install fails, the loop starts on the version it has. An install
 older than 0.13.0 does not look for releases yet: reinstall it once
 (`rm -rf .sandcastle/node_modules && ./.sandcastle/bootstrap.sh check`).
+
+`./.sandcastle/bootstrap.sh check --update-only` does only the update part
+of `check`, under the same update lock: fast-forward, install the pinned or
+newest release, hand over to it. It checks no Keychain, no Docker and builds
+no image, so a caller (the Dispatcher) can keep an idle clone on the newest
+release on a machine that takes no runs; under a run of the repo it installs
+nothing and says the update waits. It prints the installed version and exits
+0. A harness from before the flag (0.36 and older) takes it for a profile: it
+updates and hands over the same way, and when there was nothing newer to hand
+over to, it ends with `Unknown profile '--update-only'` before it checks
+anything else.
 
 To hold a repo on one version or roll back after a bad release, set
 `"harnessUpdates": "pin"` and pin the version you want: in the repo

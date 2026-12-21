@@ -136,6 +136,7 @@ import {
   NO_FACTS,
   phaseOfAgent,
   type RunFacts,
+  type RunFault,
   type RunPhase,
   stopRequested,
   type WipResult,
@@ -715,7 +716,7 @@ export async function runSupervisor(
     });
   } catch (e) {
     log(`GitHub: ${(e as Error).message}`);
-    await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
+    await finishLoop("stopped before the first run", `0/${config.maxRuns}`, false, "environment");
     exit(1);
   }
   // The directory's name is also run r0's of a project named
@@ -743,7 +744,7 @@ export async function runSupervisor(
     );
     // Before the notifier and lastRunId exist (the theme, and so the branch
     // events name, needs the trusted authors): the end logs only.
-    await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
+    await finishLoop("stopped before the first run", `0/${config.maxRuns}`, false, "environment");
     exit(1);
   }
   trusted.logLines.forEach((line) => {
@@ -990,6 +991,7 @@ export async function runSupervisor(
     report.finish(runFacts(), {
       end: `crashed: ${secretFree(reason).slice(0, 300)}`,
       ok: false,
+      fault: "environment",
       blocked: [],
       blockFailed: [],
       changedFiles: null,
@@ -1031,7 +1033,7 @@ export async function runSupervisor(
     log(
       `The main working tree has '${branch}' checked out, which the agent worktree needs. Switch elsewhere (e.g. 'git checkout ${config.mainBranch}') and start again.`,
     );
-    await finishLoop("stopped before the first run", lastRunId);
+    await finishLoop("stopped before the first run", lastRunId, false, "environment");
     exit(1);
   }
 
@@ -1240,7 +1242,7 @@ export async function runSupervisor(
       egress.ensure();
     } catch (e) {
       log(`Egress: ${(e as Error).message}`);
-      await finishLoop("stopped before the first run", `0/${config.maxRuns}`);
+      await finishLoop("stopped before the first run", `0/${config.maxRuns}`, false, "environment");
       exit(1);
     }
   }
@@ -1265,7 +1267,12 @@ export async function runSupervisor(
       const message = `Not started: ${fault}.`;
       log(message);
       await notifier.send("stopped", message, `0/${config.maxRuns}`);
-      await finishLoop(`stopped before the first run: ${fault}`, `0/${config.maxRuns}`);
+      await finishLoop(
+        `stopped before the first run: ${fault}`,
+        `0/${config.maxRuns}`,
+        false,
+        "environment",
+      );
       exit(1);
     }
   }
@@ -2176,13 +2183,18 @@ export async function runSupervisor(
   // first, so the phone sees where the batch stands before the host cleanup
   // (which may take a while) starts. A second caller gets the end already in
   // progress, so one loop sends one summary and waits for its hostPostStop.
-  function finishLoop(outcome: string, runId: string, ok = false): Promise<void> {
+  function finishLoop(outcome: string, runId: string, ok = false, fault?: RunFault): Promise<void> {
     // hostPostStop may still need the token; it goes last.
-    ending ??= endLoop(outcome, runId, ok).then(() => revokeGithub());
+    ending ??= endLoop(outcome, runId, ok, fault).then(() => revokeGithub());
     return ending;
   }
 
-  async function endLoop(end: string, runId: string, ok: boolean): Promise<void> {
+  async function endLoop(
+    end: string,
+    runId: string,
+    ok: boolean,
+    knownFault?: RunFault,
+  ): Promise<void> {
     runPhase = "hand-over";
     report.update(runPhase, runFacts());
     // A theme that ends without work while its services are down is a failed
@@ -2195,13 +2207,13 @@ export async function runSupervisor(
     try {
       await endLoopBody(outcome, runId, ok);
     } finally {
-      writeRunResult(outcome, ok);
+      writeRunResult(outcome, ok, fault ? "environment" : knownFault);
     }
   }
 
   // A numbered run's result.json: written last, after hostPostStop, so a
   // reader that finds it finds a run with nothing left to do.
-  function writeRunResult(end: string, ok: boolean): void {
+  function writeRunResult(end: string, ok: boolean, fault: RunFault | undefined): void {
     if (!report.active) return;
     const facts = runFacts();
     // An end before the batch was set up has no reason, files or blocked issues.
@@ -2217,6 +2229,7 @@ export async function runSupervisor(
         blockFailed: summaryReady ? batchBlockFailed : [],
         changedFiles: summaryReady ? changedFiles() : null,
         wip: runWip,
+        fault,
       },
     );
   }
@@ -2860,7 +2873,7 @@ export async function runSupervisor(
         "Could not read the issues and PRs from GitHub, so no theme can be chosen; stopping rather than mixing issues on one branch.";
       log(message);
       await notifier.send("stopped", message, lastRunId);
-      await finishLoop("stopped, backlog unreadable", lastRunId);
+      await finishLoop("stopped, backlog unreadable", lastRunId, false, "environment");
       exit(1);
     }
     if (waitingThemes.length > 0) {
@@ -2875,7 +2888,7 @@ export async function runSupervisor(
       const message = `Theme ${pinned} is not in the backlog: ${moved}. Nothing was worked on; start that theme instead.`;
       log(message);
       await notifier.send("stopped", message, lastRunId);
-      await finishLoop(`stopped, ${message}`, lastRunId);
+      await finishLoop(`stopped, ${message}`, lastRunId, false, "theme");
       exit(1);
     }
     const message = "No workable issue, backlog empty.";
@@ -2987,7 +3000,7 @@ export async function runSupervisor(
         const message = `Issue #${stuck.issue} left open by ${stuck.count} consecutive iterations, not labelled ${config.labels.blocked}: ${fault}. Stopping the run.`;
         log(message);
         await notify("stopped", message);
-        await finishLoop(`stopped, ${fault}`, runId);
+        await finishLoop(`stopped, ${fault}`, runId, false, "environment");
         exit(1);
       }
       const message = `Issue #${stuck.issue} left open by ${stuck.count} consecutive iterations (${stuck.iterations.join(", ")}); labelled ${config.labels.blocked}, the agent skips it from now on.`;
@@ -3310,7 +3323,12 @@ export async function runSupervisor(
           "Seventh consecutive failure without branch movement: stopping, needs manual intervention.";
         log(message);
         await notify("stopped", message);
-        await finishLoop("stopped after seven failures without branch movement", runId);
+        await finishLoop(
+          "stopped after seven failures without branch movement",
+          runId,
+          false,
+          "environment",
+        );
         exit(1);
       }
       const backoffMin = FAILURE_BACKOFFS_MIN[otherFailures - 1];

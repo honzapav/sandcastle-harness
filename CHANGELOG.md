@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.37.0
+
+- `status` and `result.json` have `fault`: on whose side a `failed` run failed. `environment` for the machine or what the run brings up on it (host ports down, egress or GitHub auth that could not be set up, a backlog GitHub did not give, agent calls that failed seven times in a row, a crashed or vanished supervisor), `theme` for a run pinned to a theme that is not in the backlog any more, `null` for any other failure (account, limit, deadline, refused push) and every other outcome. The Dispatcher counts only `environment` against a machine.
+- `check --update-only` does only what `check` does under the update lock (fast-forward, install the pinned or newest release, hand over to it) and checks no Keychain, no Docker and builds no image. The Dispatcher keeps idle clones on the newest release with it, also on a machine that takes no runs. A harness from 0.36 or older updates the same way and then fails on the flag as an unknown profile, before any other check.
+
 ## 0.36.0
 
 - Fix: `egress.hostPorts` works on Linux. The proxy forwarded to `host-gateway` (the bridge's gateway, 172.17.0.1), where a service published on `127.0.0.1` only does not listen, so every connection to the scratch database was dropped ("server closed the connection unexpectedly") on DigitalOcean and Vercel Sandbox. The supervisor now listens on the gateway address for each host port and passes the connection on to the loopback, from the egress proxy's address only, and only while that address is still the running proxy's (docker is asked for each connection): any other container on the bridge has its connection closed. Docker Desktop and OrbStack are unchanged.
