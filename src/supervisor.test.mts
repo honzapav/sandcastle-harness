@@ -2073,7 +2073,7 @@ test("blocking or major findings start a fix round on the same branch, then a ne
   assert.deepEqual(fix.branchStrategy, seen[0].branchStrategy);
   assert.match(
     fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command,
-    /--model 'claude-opus-5-5'/,
+    /--model 'claude-opus-5-6'/,
   );
   // Implementation, review and fix: no phase loads an MCP server.
   for (const call of seen)
