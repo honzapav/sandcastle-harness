@@ -25,6 +25,7 @@ import {
   PLAN_DONE_SIGNAL,
   REVIEW_DONE_SIGNAL,
 } from "./prompt.mts";
+import type { Restored } from "./restore.mts";
 import { ReviewRecords, type ReviewVerdict } from "./review-record.mts";
 import { runPaths } from "./run-dir.mts";
 import { RUNS_LOG_PATH } from "./runlog.mts";
@@ -7631,3 +7632,239 @@ test("the interactive loop waits for a far reset as before", async () => {
   );
   assert.deepEqual(sleeps, [185 * 60_000]);
 });
+
+// Work of an earlier agent call that did not reach origin (restore.mts).
+
+const BACKUP_REF = `sandcastle-wip/r6/1/${THEME_3}`;
+const restoredWork = (more: Partial<Restored> = {}): Restored => ({
+  ref: BACKUP_REF,
+  refs: [BACKUP_REF],
+  head: "h1",
+  commits: 0,
+  uncommitted: true,
+  landed: false,
+  ...more,
+});
+const COMPARE_RESTORED = `api repos/{owner}/{repo}/compare/h1...${THEME_3}`;
+const scopeOf = (options: AgentOptions): string => String(options.promptArgs?.SCOPE ?? "");
+const DOCKER = { sandbox: "docker" };
+
+/** A numbered run in docker mode whose clone holds the restored work; what it did about it. */
+async function resumedRun(
+  restored: Restored | undefined,
+  o: {
+    deps?: SupervisorDeps;
+    answers?: [string, GhAnswer][];
+    config?: Record<string, unknown>;
+  } = {},
+) {
+  const root = makeRepoRoot();
+  const ghCalls: string[][] = [];
+  const scopes: string[] = [];
+  const order: string[] = [];
+  const code = await numberedRun(
+    dispatchConfig(root, { ...DOCKER, ...o.config }),
+    root,
+    {
+      gh: (args) => void ghCalls.push(args),
+      prepareAgentRepo: () => {
+        order.push("prepare");
+        return root;
+      },
+      restoreEarlierRun: () => {
+        order.push("restore");
+        return restored;
+      },
+      runAgent: async (options) => {
+        order.push("agent");
+        scopes.push(scopeOf(options));
+        return scopes.length === 1
+          ? { ...workedResult(), completionSignal: undefined }
+          : workedResult();
+      },
+      ...o.deps,
+    },
+    [...(o.answers ?? []), [COMPARE_RESTORED, "ahead"]],
+    ghCalls,
+  );
+  const deleted = ghCalls
+    .map((call) => call.join(" "))
+    .filter((call) => call.startsWith("api -X DELETE") || call.startsWith("api --method DELETE"));
+  return { root, code, ghCalls, scopes, order, deleted };
+}
+
+test("the next run of a theme goes on with the saved work, tells the agent once and deletes the branch when it is on origin", async () => {
+  const run = await resumedRun(restoredWork());
+  assert.deepEqual(run.order.slice(0, 3), ["prepare", "restore", "agent"]);
+  assert.equal(run.order.filter((step) => step === "restore").length, 1);
+  assert.match(run.scopes[0], /uncommitted changes.*passed the gate/);
+  assert.doesNotMatch(run.scopes[1], /uncommitted changes/);
+  assert.equal(run.deleted.length, 1);
+  assert.ok(run.deleted[0].endsWith(`git/refs/heads/${BACKUP_REF}`));
+});
+
+for (const [name, restored, o] of [
+  ["is not on origin yet", restoredWork(), { answers: [[COMPARE_RESTORED, "diverged"]] }],
+  [
+    "is partly left in the worktree again",
+    restoredWork(),
+    {
+      deps: {
+        pushWip: () => ({
+          pushed: true,
+          commit: "c1",
+          ref: `sandcastle-wip/r7/1/${THEME_3}`,
+          reason: null,
+          leftOut: false,
+        }),
+      },
+      left: true,
+    },
+  ],
+  ["brought no commit of this run", restoredWork(), { deps: { runAgent: async () => okResult() } }],
+] as [string, Restored, Parameters<typeof resumedRun>[1] & { left?: boolean }][]) {
+  test(`the backup stays when the restored work ${name}`, async () => {
+    const deps: SupervisorDeps = { ...o?.deps };
+    if (o?.left) {
+      const make = deps.pushWip;
+      deps.prepareAgentRepo = (root) => {
+        const clone = join(root, runPaths("testproj", "r7").agentRepo);
+        mkdirSync(worktreeOf(clone, THEME_3), { recursive: true });
+        return root;
+      };
+      deps.pushWip = make;
+    }
+    const run = await resumedRun(restored, { ...o, deps });
+    assert.deepEqual(run.deleted, []);
+  });
+}
+
+test("a backup whose work origin's branch holds already is deleted, and the agent hears nothing of it", async () => {
+  const run = await resumedRun(restoredWork({ landed: true, uncommitted: false }));
+  assert.equal(run.deleted.length, 1);
+  assert.doesNotMatch(run.scopes[0], /earlier agent call/);
+});
+
+test("restored commits the agent only has to push are work of the start: no issue is blocked for them", async () => {
+  const run = await resumedRun(restoredWork({ commits: 2, uncommitted: false }), {
+    deps: { runAgent: async () => okResult() },
+  });
+  const result = runRecord(run.root, "r7", "result.json");
+  assert.deepEqual(result.blocked, []);
+  assert.equal(result.outcome, "pr");
+  assert.equal(run.deleted.length, 1);
+});
+
+test("a run out of accounts again names the backups its own holds", async () => {
+  const saved: (string[] | undefined)[] = [];
+  await resumedRun(restoredWork(), {
+    deps: {
+      now: () => LIMIT_CLOCK,
+      prepareAgentRepo: (root) => {
+        const clone = join(root, runPaths("testproj", "r7").agentRepo);
+        mkdirSync(worktreeOf(clone, THEME_3), { recursive: true });
+        return root;
+      },
+      runAgent: async (options) => accountOut(options, 180),
+      pushWip: (options) => {
+        saved.push(options.restored);
+        return { pushed: true, commit: "c1", ref: "x", reason: null, leftOut: false };
+      },
+    },
+  });
+  assert.deepEqual(saved, [[BACKUP_REF]]);
+});
+
+test("the backup is asked for its pushes: another account's, or none on record, is no proof", async () => {
+  for (const [activity, expected] of [
+    ["sandcastle-bot\tabc", undefined],
+    ["mallory\tabc", /mallory/],
+    ["sandcastle-bot\tabc\nmallory\t999", /mallory/],
+    ["sandcastle-bot\t999", /not .*on record/],
+    ["", /not .*on record/],
+  ] as const) {
+    const doubts: (string | undefined)[] = [];
+    await resumedRun(undefined, {
+      answers: [
+        ["api --paginate repos/{owner}/{repo}/activity", activity],
+        ["api graphql", "sandcastle-bot"],
+      ],
+      deps: {
+        restoreEarlierRun: (options) => {
+          doubts.push(options.pushedBy({ ref: BACKUP_REF, sha: "abc" }));
+          return undefined;
+        },
+      },
+    });
+    if (expected === undefined) assert.deepEqual(doubts, [undefined]);
+    else assert.match(String(doubts[0]), expected);
+  }
+});
+
+for (const [name, numbered, minutesCap] of [
+  ["a numbered run", true, false],
+  ["the interactive loop, after the time limit", false, true],
+] as const) {
+  test(`${name}: work of a failed call is saved before the clone is made anew, and laid back for the next call`, async () => {
+    const root = makeRepoRoot();
+    const order: string[] = [];
+    const scopes: string[] = [];
+    const deps: SupervisorDeps = {
+      prepareAgentRepo: () => {
+        order.push("prepare");
+        return root;
+      },
+      sleep: async () => undefined,
+      restoreEarlierRun: () => undefined,
+      pushWip: (options) => {
+        order.push(`save ${options.backup}`);
+        options.onPushed?.("sandcastle-wip/x/1/b", "s1");
+        return {
+          pushed: true,
+          commit: "s1",
+          ref: "sandcastle-wip/x/1/b",
+          reason: null,
+          leftOut: false,
+        };
+      },
+      restoreBackup: (_, backup) => {
+        order.push(`restore ${backup.ref} ${backup.sha}`);
+        return restoredWork({ ref: backup.ref, refs: [backup.ref] });
+      },
+      after: (_, run) => {
+        if (minutesCap && scopes.length === 0) setImmediate(run);
+        return () => undefined;
+      },
+      runAgent: async (options) => {
+        order.push("agent");
+        if (order.filter((step) => step === "agent").length > 1) {
+          scopes.push(scopeOf(options));
+          return numbered ? workedResult() : okResult();
+        }
+        const branch = numbered ? THEME_3 : "test/supervisor-batch";
+        const run = numbered ? "r7" : "r0";
+        const clone = join(root, runPaths("testproj", run).agentRepo);
+        mkdirSync(worktreeOf(clone, branch), { recursive: true });
+        if (minutesCap) return hangs(options);
+        throw new Error("the container went away");
+      },
+    };
+    if (numbered) await numberedRun(dispatchConfig(root, DOCKER), root, deps);
+    else {
+      const { config } = makeConfig(root, 5);
+      await assert.rejects(
+        runSupervisor({ ...config, sandbox: "docker" }, root, { ...baseDeps, ...deps }),
+        (e: unknown) => e instanceof ExitError,
+      );
+    }
+    assert.deepEqual(order.slice(0, 6), [
+      "prepare",
+      "agent",
+      "save interrupted-call",
+      "prepare",
+      "restore sandcastle-wip/x/1/b s1",
+      "agent",
+    ]);
+    assert.match(scopes[0], /uncommitted changes/);
+  });
+}

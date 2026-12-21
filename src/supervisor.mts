@@ -20,7 +20,7 @@ import {
 } from "./accounts.mts";
 import { loopAgent } from "./agent.mts";
 import { hostGitEnv, prepareAgentRepo, scrubAgentRepo } from "./agentrepo.mts";
-import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { ghAuthorLookup, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
   fixRoundTargets,
@@ -130,6 +130,14 @@ import {
   writePrompt as writePromptFile,
   writeReviewPrompt as writeReviewPromptFile,
 } from "./prompt.mts";
+import {
+  type Backup,
+  type Restored,
+  type RestoreOptions,
+  restoreBackup,
+  restoredNote,
+  restoreEarlierRun,
+} from "./restore.mts";
 import { ReviewRecords } from "./review-record.mts";
 import { runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId, RUN_ID_ENV } from "./run-id.mts";
@@ -188,6 +196,7 @@ import {
 } from "./webhook.mts";
 import {
   type AgentContainers,
+  type BackupKind,
   cloneBranch,
   cloneDirs,
   confirmAgentStopped,
@@ -562,6 +571,10 @@ export interface SupervisorDeps {
   startGithubAuth?: typeof startGithubAuth;
   /** Pushes a stopped run's unfinished work to its branch; production: wip.mts. */
   pushWip?: (options: Parameters<typeof pushWip>[0]) => WipResult | Promise<WipResult>;
+  /** Lays the work an earlier run of the branch saved at the account limit into the clone. */
+  restoreEarlierRun?: (options: RestoreOptions) => Restored | undefined;
+  /** The same for work this start saved after a failed call. */
+  restoreBackup?: (options: RestoreOptions, backup: Backup) => Restored | undefined;
   /** Stops the run's containers; why that is not confirmed, or nothing (wip.mts). */
   confirmAgentStopped?: (containers: AgentContainers) => Promise<string | undefined>;
 }
@@ -688,7 +701,7 @@ export async function runSupervisor(
   // or nothing. Set once the proxy exists; before, nothing is known.
   let environmentFault: () => Promise<string | undefined> = async () => undefined;
   // What a run leaves uncommitted when it ends; set once the run's clone is known.
-  let pushLeftWork: (() => Promise<WipResult>) | undefined;
+  let pushLeftWork: ((backup?: BackupKind) => Promise<WipResult>) | undefined;
   report.update(runPhase, runFacts());
   // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
   resetHostPostStopClaim(repoRoot, paths.claim);
@@ -1330,11 +1343,16 @@ export async function runSupervisor(
   const leftWorkRepo = inContainer ? runClone : repoRoot;
   const confirmStopped = deps.confirmAgentStopped ?? confirmAgentStopped;
   const agentNetwork = egress ? paths.network : undefined;
+  // Run r0 keeps no record; the containers seen when a call ran out of time are kept here.
+  const loopContainers = new Set<string>();
   const leftWorkStopped = inContainer
     ? () =>
         confirmStopped({
           dirs: cloneDirs(runClone),
-          recorded: readRunResources(repoRoot, config.project, paths.runId)?.containers ?? [],
+          recorded: [
+            ...(readRunResources(repoRoot, config.project, paths.runId)?.containers ?? []),
+            ...loopContainers,
+          ],
           network: agentNetwork,
         })
     : undefined;
@@ -1352,7 +1370,7 @@ export async function runSupervisor(
       return true;
     }
   };
-  pushLeftWork = async () => {
+  pushLeftWork = async (backup) => {
     if (!mayHaveLeftWork())
       return { pushed: true, commit: null, ref: null, reason: null, leftOut: false };
     return (deps.pushWip ?? pushWip)({
@@ -1364,10 +1382,147 @@ export async function runSupervisor(
       message: leftWorkMessage(config.commitPrefix, paths.runId),
       trustedWorktree: !inContainer,
       separateRef: true,
-      backup: accountResumeAt === undefined ? undefined : "account-limit",
+      backup,
+      restored: restoredWork?.refs,
+      onPushed: (ref, sha) => {
+        savedWork = { ref, sha };
+      },
       agentStopped: leftWorkStopped,
     });
   };
+
+  // ---- Work of an agent call that did not reach origin (restore.mts). ----
+
+  // The backup this start pushed last, and what was laid back into the clone.
+  let savedWork: Backup | undefined;
+  let restoredWork: (Restored & { commitsBefore: number; closedBefore: number }) | undefined;
+  // Work of a failed call that waits for the next call, and the branch it stays on when it cannot be laid back.
+  let interrupted: Backup | undefined;
+  let strandedWip: WipResult | undefined;
+  let lookedBack = false;
+  // The last agent call failed, so the clone holds what it left.
+  let callFailed = false;
+
+  // Before the clone is made anew: what a failed call left goes to the run's
+  // separate branch, for the next call to go on from.
+  async function saveInterrupted(): Promise<void> {
+    if (!inContainer || !callFailed || !pushLeftWork) return;
+    callFailed = false;
+    savedWork = undefined;
+    const result = await keepLeftWork(() => pushLeft("interrupted-call"));
+    interrupted = savedWork;
+    strandedWip = result ?? undefined;
+  }
+  const pushLeft = (backup?: BackupKind): Promise<WipResult> =>
+    (pushLeftWork as NonNullable<typeof pushLeftWork>)(backup);
+
+  // Right before an agent call: saved work back into the fresh clone. A
+  // numbered run looks once for what an earlier run of the theme saved when it
+  // ran out of accounts. Returns what the agent is told about it.
+  function layBackSavedWork(): string {
+    const own = interrupted;
+    interrupted = undefined;
+    if (!inContainer || (!own && (lookedBack || !report.active))) return "";
+    lookedBack = true;
+    const options: RestoreOptions = {
+      repo: agentRepo,
+      branch,
+      mainBranch: config.mainBranch,
+      // This start's own backup is known by its commit.
+      pushedBy: own ? () => undefined : notPushedByAgent,
+      log,
+    };
+    const restored = own
+      ? (deps.restoreBackup ?? restoreBackup)(options, own)
+      : (deps.restoreEarlierRun ?? restoreEarlierRun)(options);
+    if (!restored) return "";
+    strandedWip = undefined;
+    if (restored.landed) {
+      deleteBackups(restored.refs);
+      return "";
+    }
+    // Commits of an earlier call are work a push of this start has to bring to origin.
+    themeCommits += restored.commits;
+    restoredWork = {
+      ...restored,
+      refs: [...new Set([...restored.refs, ...(restoredWork?.refs ?? [])])],
+      uncommitted: restored.uncommitted || restoredWork?.uncommitted === true,
+      commitsBefore: themeCommits,
+      closedBefore: closedInBatch.size,
+    };
+    log(
+      `Work saved on ${restored.ref} is back in the clone: ${restored.commits} commits origin lacks, ${restored.uncommitted ? "uncommitted changes" : "nothing uncommitted"}. It has not been through the gate.`,
+    );
+    return restoredNote(restored, branch);
+  }
+
+  // Anyone who can push can make a branch of that name: every push to it on
+  // GitHub's record has to be the agent's own account's.
+  function notPushedByAgent({ ref, sha }: Backup): string | undefined {
+    const self = ghAuthorLookup(lookup).self();
+    const pushes = lookup([
+      "api",
+      "--paginate",
+      `repos/{owner}/{repo}/activity?ref=refs/heads/${ref}&per_page=100`,
+      "--jq",
+      ".[] | [.actor.login, .after] | @tsv",
+    ]);
+    const rows = (pushes ?? "")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.split("\t"));
+    if (!self || rows[0]?.[1] !== sha) return "the push of its commit is not on record at GitHub";
+    const own = loginForms(self);
+    const other = rows.find(([actor]) => !own.includes(String(actor)));
+    return other ? `${other[0] || "an unknown account"} pushed to it, not the agent's` : undefined;
+  }
+
+  function deleteBackups(refs: string[]): void {
+    for (const ref of refs) {
+      try {
+        ghBatch(["api", "--method", "DELETE", `repos/{owner}/{repo}/git/refs/heads/${ref}`]);
+        log(`The work saved on ${ref} is on origin's ${branch}; that branch is deleted.`);
+      } catch (e) {
+        log(`Could not delete ${ref}: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  // At a theme's end: the backups whose work was laid back go once origin's
+  // batch branch has it. What was uncommitted is there when nothing is left in
+  // the clone and the start brought commits of its own since.
+  function dropLandedBackups(): void {
+    const work = restoredWork;
+    if (!work) return;
+    const left = report.active
+      ? runWip !== null && !(runWip.pushed && (runWip.ref === null || runWip.ref === branch))
+      : mayHaveLeftWork();
+    const committed =
+      !work.uncommitted ||
+      themeCommits > work.commitsBefore ||
+      closedInBatch.size > work.closedBefore;
+    if (left || !committed || !headOnOrigin(work.head)) {
+      log(`The work saved on ${work.refs.join(", ")} is not all on origin's ${branch}; it stays.`);
+      return;
+    }
+    deleteBackups(work.refs);
+    restoredWork = undefined;
+  }
+
+  function headOnOrigin(head: string): boolean {
+    try {
+      const status = ghBatch([
+        "api",
+        `repos/{owner}/{repo}/compare/${head}...${branch}`,
+        "--jq",
+        ".status",
+      ]).trim();
+      return status === "ahead" || status === "identical";
+    } catch {
+      return false;
+    }
+  }
+
   const runContainers = (): Promise<string[]> => {
     let real = runClone;
     try {
@@ -1392,6 +1547,12 @@ export async function runSupervisor(
         recording = undefined;
       });
     return recording;
+  };
+  // Run r0, before a call that ran out of time is ended: the container it runs
+  // in, so that what it left can be read once that is seen to be gone.
+  const noteLoopContainers = async (): Promise<void> => {
+    if (report.active || !inContainer) return;
+    for (const id of await runContainers().catch(() => [])) loopContainers.add(id);
   };
   // A numbered run says which phase it is in when an agent call starts, and
   // keeps its state fresh from the call's stream (at most once a minute):
@@ -1418,19 +1579,24 @@ export async function runSupervisor(
   // callTimeoutMinutes, as a failed call. So does one whose GitHub identity broke.
   const boundedCall = async (options: AgentOptions): Promise<AgentRunResult> => {
     const overtime = new AbortController();
-    const cancel = after(config.callTimeoutMinutes * 60_000, () =>
+    const cancel = after(config.callTimeoutMinutes * 60_000, async () => {
+      await noteLoopContainers();
       overtime.abort(
         new Error(
           `the agent call was ended after ${config.callTimeoutMinutes} minutes (callTimeoutMinutes)`,
         ),
-      ),
-    );
+      );
+    });
     const signals = [options.signal, overtime.signal, breakCall.signal];
     try {
       return await baseRunAgent({
         ...options,
         signal: AbortSignal.any(signals.filter((signal) => signal !== undefined)),
       });
+    } catch (e) {
+      // The interactive loop goes on after any other failure as it always did.
+      callFailed = report.active || overtime.signal.aborted;
+      throw e;
     } finally {
       cancel();
     }
@@ -1454,6 +1620,7 @@ export async function runSupervisor(
     every.unref();
     const offset = egress?.mark() ?? 0;
     try {
+      callFailed = false;
       return await boundedCall(reported(options));
     } catch (e) {
       if (brokenIdentity !== undefined) await endWithoutIdentity(brokenIdentity);
@@ -2564,9 +2731,15 @@ export async function runSupervisor(
   async function endLoopBody(outcome: string, runId: string, ok: boolean): Promise<void> {
     if (report.active && outcome.startsWith("stopped by ") && stopRequested(repoRoot, paths))
       runWip = await pushStoppedWork();
-    // Whatever else ended the run, what its agent left uncommitted is not
-    // lost with the machine: it goes to the run's separate branch.
-    else if (report.active && pushLeftWork) runWip = await keepLeftWork(pushLeftWork);
+    // Whatever else ended the run, what its agent left uncommitted or did not
+    // push is not lost with the machine: it goes to the run's separate branch.
+    else if (report.active && pushLeftWork)
+      runWip =
+        (await keepLeftWork(() =>
+          pushLeft(accountResumeAt === undefined ? undefined : "account-limit"),
+        )) ??
+        strandedWip ??
+        null;
     if (summaryReady) await sendBatchSummary(outcome, runId, ok);
     // Themes left waiting for a merge: the phone's end message is a stop that
     // needs a human, not a finished backlog.
@@ -2855,6 +3028,7 @@ export async function runSupervisor(
     runLog.append({ type: "loop-end", outcome });
     // An end at the account limit says nothing about the batch: its draft and issues stay as they are.
     const idle = accountResumeAt === undefined ? endWithoutWork(ok) : undefined;
+    dropLandedBackups();
     batchReason = accountResumeAt === undefined ? idle?.reason : keptWork().trim() || undefined;
     batchBlocked = idle?.blocked ?? [];
     batchBlockFailed = idle?.blockFailed ?? [];
@@ -3214,6 +3388,7 @@ export async function runSupervisor(
     trackPr = false;
     openedDraft = false;
     themeCommits = 0;
+    restoredWork = undefined;
     log(`Next theme: ${branch}, issues ${formatIssues(next.issues)}.`);
     promptFile = writePrompt(config, repoRoot, trusted.logins, undefined, next.issues);
     promptHash = runLog.archivePrompt(promptFile);
@@ -3306,6 +3481,7 @@ export async function runSupervisor(
       // Every run starts from a clean clone: fresh config, no hooks, origin
       // fetched. A failed fetch fails the run like any other failure.
       if (inContainer) {
+        await saveInterrupted();
         agentRepo = prepare(repoRoot, config.mainBranch);
         tipBefore = branchTip(branch, agentRepo);
       }
@@ -3342,6 +3518,7 @@ export async function runSupervisor(
         const account = await ensureAccount(notify);
         // From here to the agent call nothing awaits: a signal so far stops it.
         await haltIfEnding();
+        const savedNote = layBackSavedWork();
         const guard = new LimitGuard(account, now);
         callGuard = guard;
         const limitWatch = guard.watch(controller, (reason) =>
@@ -3384,7 +3561,7 @@ export async function runSupervisor(
             promptFile,
             // Narrow the issue selection, e.g. SANDCASTLE_SCOPE="only issue #84".
             promptArgs: {
-              SCOPE: [theme ? themeNote(theme) : "", scope].filter(Boolean).join("\n\n"),
+              SCOPE: [theme ? themeNote(theme) : "", scope, savedNote].filter(Boolean).join("\n\n"),
             },
             maxIterations: budget,
             idleTimeoutSeconds: config.idleTimeoutSeconds,
@@ -3394,6 +3571,7 @@ export async function runSupervisor(
           });
         } catch (e) {
           if (!controller.signal.aborted || guard.tripped) throw e;
+          callFailed = false;
           // Everything the iteration had to produce is pushed before the
           // close, so the abort costs only the tail of the turn. Sandcastle
           // reports nothing for an aborted run, hence no usage line.
