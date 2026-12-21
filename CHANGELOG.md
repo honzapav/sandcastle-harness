@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.36.0
+
+- Fix: `egress.hostPorts` works on Linux. The proxy forwarded to `host-gateway` (the bridge's gateway, 172.17.0.1), where a service published on `127.0.0.1` only does not listen, so every connection to the scratch database was dropped ("server closed the connection unexpectedly") on DigitalOcean and Vercel Sandbox. The supervisor now listens on the gateway address for each host port and passes the connection on to the loopback. Docker Desktop and OrbStack are unchanged.
+- A numbered run tries its host ports from the proxy before the first agent call and does not start when one refuses or drops the connection: the run is failed, with the port in the reason, instead of spending the agent's time on a gate that cannot pass. A theme that ends without a change, or an issue left open twice, while a host port is down ends the run as failed: no issue is labelled `labels.blocked` for it.
+- A numbered run that ends with uncommitted work in its worktree pushes it to `sandcastle-wip/<run>/<slot>/<branch>` (never to the theme's branch, it has not passed the gate) and names the branch in `wip.ref` and in the empty-batch reason. Before, the work was lost with the cloud machine.
+- Fix: a trusted App login from `trustedAuthors` (`<slug>[bot]`) also trusts `app/<slug>` and `<slug>`, the forms gh prints. `themes` (gh of the operator) ignored a tracking issue the App had opened while the loop (gh of the App) counted it, so the Dispatcher started `backlog/issue-<n>` for an issue the loop placed under `backlog/tracking-<m>`.
+- Fix: the reason of an empty batch no longer says "No issue labelled `agent-blocked`" when this start labelled one for being left open twice; it names those issues, and `result.json` lists them under `blocked`.
+- A run pinned to a theme whose issue now belongs to another theme ends as failed ("Theme … is not in the backlog: issue #n now belongs to theme …"), not as "complete, backlog empty".
+
 ## 0.35.0
 
 - `themes --json` has `sharedStack`: true when the repo has `hostPreStart` or `hostPostStop` and no `perRunDatabase`, so only one run may go on at a time. A repo without these hooks can have several runs at once, and the Dispatcher can now tell.

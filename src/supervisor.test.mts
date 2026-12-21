@@ -124,6 +124,7 @@ const baseDeps = {
     stop: () => {},
     mark: () => 0,
     refusalsSince: () => undefined,
+    unreachableHostPorts: async () => [],
   },
   // Never the real docker: a numbered run asks which containers are its own.
   runContainers: async () => [] as string[],
@@ -742,6 +743,44 @@ test("a pin to a theme's branch works on that theme and stops there", async () =
     process.env.SANDCASTLE_BRANCH = pin;
   }
   assert.deepEqual(branches, ["backlog/issue-4"]);
+});
+
+test("a pin to a theme whose issue a tracking issue took in fails instead of an empty backlog", async () => {
+  const root = makeRepoRoot();
+  const { config } = themeConfig(root);
+  const pin = process.env.SANDCASTLE_BRANCH;
+  process.env.SANDCASTLE_BRANCH = "backlog/issue-4";
+  const lines: string[] = [];
+  let agentCalls = 0;
+  const originalLog = console.log;
+  console.log = (line: string) => lines.push(line);
+  try {
+    await assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: ghWithPrs([]),
+        backlog: () => ({
+          ready: [{ number: 3 }, { number: 4 }],
+          tracking: [{ number: 20, body: "#4" }],
+        }),
+        runAgent: async () => {
+          agentCalls++;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    );
+  } finally {
+    console.log = originalLog;
+    process.env.SANDCASTLE_BRANCH = pin;
+  }
+  assert.equal(agentCalls, 0);
+  const text = lines.join("\n");
+  assert.match(
+    text,
+    /Theme backlog\/issue-4 is not in the backlog: issue #4 now belongs to theme backlog\/tracking-20/,
+  );
+  assert.doesNotMatch(text, /backlog empty/);
 });
 
 test("with the webhook each theme opens its own draft PR and marks it ready", async () => {
@@ -3412,6 +3451,7 @@ test("docker mode starts the egress proxy before every agent run and logs what i
           stop: () => {},
           mark: () => 7,
           refusalsSince: (offset) => `Egress refused: example.com:443 (1) since ${offset}.`,
+          unreachableHostPorts: async () => [],
         },
         runAgent: async (options) => {
           order.push("run");
@@ -3453,6 +3493,7 @@ test("egress off leaves the container on Docker's default network, without a pro
         stop: () => {},
         mark: () => 0,
         refusalsSince: () => undefined,
+        unreachableHostPorts: async () => [],
       },
       runAgent: async (options) => {
         seen = options;
@@ -4332,7 +4373,7 @@ test("an empty batch names what its issues wait for", async () => {
   assert.deepEqual(blockCalls(ghCalls), []);
   assert.match(
     logged.join("\n"),
-    /Empty theme backlog\/issue-3: every open issue waits for a predecessor, none labelled agent-blocked\./,
+    /Empty theme backlog\/issue-3: No issue labelled `agent-blocked`: every open issue waits for a predecessor\./,
   );
 });
 
@@ -6496,6 +6537,203 @@ test("a run that ends its theme without a change says so: no-change, with the is
   // The draft was closed as empty: the run has no PR.
   assert.equal(result.pr, null);
   assert.deepEqual(result.changedFiles, []);
+});
+
+const downEgress = (down: () => number[]) => ({
+  ...baseDeps.egress,
+  unreachableHostPorts: async () => down(),
+});
+
+test("a run whose sandbox cannot reach its host ports does not start: failed, no agent, nothing labelled", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  let agentCalls = 0;
+  let probes = 0;
+  const edits: string[] = [];
+  const base = batchGhWith([], [["pr list --state open", "[]"]]);
+  await withEnv({ ...THEME_3_PIN, SANDCASTLE_BRANCH: "backlog/tracking-10" }, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        egress: downEgress(() => {
+          probes++;
+          return [21000];
+        }),
+        ghOutput: (args) => {
+          if (args[0] === "issue" && args[1] === "edit") edits.push(args.join(" "));
+          return base(args.map((arg) => arg.replace("backlog/tracking-10", THEME_3)));
+        },
+        backlog: () => ({ ready: [{ number: 11 }], tracking: [{ number: 10, body: "- #11" }] }),
+        runAgent: async () => {
+          agentCalls++;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError && e.code === 1,
+    ),
+  );
+  assert.equal(agentCalls, 0);
+  assert.equal(probes, 3);
+  assert.deepEqual(edits, []);
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.outcome, "failed");
+  assert.match(String(result.reason), /cannot reach host port 21000/);
+});
+
+test("a theme that ends without a change while its host ports are down is failed, not empty, and blocks nothing", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root);
+  let up = true;
+  const edits: string[] = [];
+  const base = batchGhWith(
+    [],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_FILES_3, "[]"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+  );
+  await withEnv({ ...THEME_3_PIN, SANDCASTLE_BRANCH: "backlog/tracking-10" }, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        egress: downEgress(() => (up ? [] : [21000])),
+        ghOutput: (args) => {
+          if (args[0] === "issue" && args[1] === "edit") edits.push(args.join(" "));
+          return base(args.map((arg) => arg.replace("backlog/tracking-10", THEME_3)));
+        },
+        backlog: () => ({
+          ready: [{ number: 11 }, { number: 12 }],
+          tracking: [{ number: 10, body: "- #11\n- #12" }],
+        }),
+        commitMessage: () => "",
+        runAgent: async () => {
+          // The database goes away while the agent works.
+          up = false;
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    ),
+  );
+  assert.deepEqual(edits, []);
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.outcome, "failed");
+  assert.match(String(result.reason), /cannot reach host port 21000/);
+  assert.deepEqual(result.blocked, []);
+});
+
+for (const down of [false, true]) {
+  test(`an issue left open twice ${down ? "while a host port is down is not labelled and the run fails" : "is named as labelled in the empty-batch reason"}`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root);
+    const labelled = new Set<number>();
+    const ghCalls: string[][] = [];
+    let started = false;
+    const base = batchGhWith(
+      [],
+      [
+        ["pr list --state open", "[]"],
+        [COMPARE_FILES_3, "[]"],
+        [COMPARE_ISSUE_3, "0"],
+      ],
+    );
+    await withEnv({ ...THEME_3_PIN, SANDCASTLE_BRANCH: "backlog/tracking-10" }, () =>
+      assert.rejects(
+        runSupervisor(config, root, {
+          ...baseDeps,
+          // Down once the agent has started: the database goes away mid-run.
+          egress: downEgress(() => (down && started ? [21000] : [])),
+          gh: (args) => {
+            ghCalls.push(args);
+            if (args[1] === "edit") labelled.add(Number(args[2]));
+          },
+          ghOutput: (args) => base(args.map((arg) => arg.replace("backlog/tracking-10", THEME_3))),
+          backlog: () => ({
+            ready: [11].filter((n) => !labelled.has(n)).map((number) => ({ number })),
+            tracking: [{ number: 10, body: "- #11" }],
+          }),
+          commitMessage: () => "",
+          runAgent: async (options) => {
+            started = true;
+            emit(options, [
+              { type: "toolCall", name: "Bash", formattedArgs: "gh issue view 11 --json body" },
+            ]);
+            return issueDoneResult();
+          },
+        }),
+        (e: unknown) => e instanceof ExitError,
+      ),
+    );
+    const result = runRecord(root, "r7", "result.json");
+    if (down) {
+      assert.deepEqual([...labelled], []);
+      assert.equal(result.outcome, "failed");
+      assert.match(String(result.reason), /cannot reach host port 21000/);
+    } else {
+      assert.deepEqual([...labelled], [11]);
+      assert.equal(result.outcome, "no-change");
+      assert.match(
+        String(result.reason),
+        /Labelled `agent-blocked` earlier in this start, left open by two iterations in a row: #11\./,
+      );
+      assert.doesNotMatch(String(result.reason), /No issue labelled/);
+      assert.deepEqual(result.blocked, [11]);
+    }
+  });
+}
+
+test("a run that ends with uncommitted work in its worktree keeps it on the run's separate branch", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, { sandbox: "host" });
+  const pushes: Record<string, unknown>[] = [];
+  const ref = "sandcastle-wip/r7/1/backlog/tracking-10";
+  const base = batchGhWith(
+    [],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_FILES_3, "[]"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+  );
+  await withEnv({ ...THEME_3_PIN, SANDCASTLE_BRANCH: "backlog/tracking-10" }, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: (args) => base(args.map((arg) => arg.replace("backlog/tracking-10", THEME_3))),
+        backlog: () => ({ ready: [{ number: 11 }], tracking: [{ number: 10, body: "- #11" }] }),
+        commitMessage: () => "",
+        pushWip: (options) => {
+          pushes.push({ ...options });
+          return { pushed: true, commit: "3f9c2b7", ref, reason: null, leftOut: false };
+        },
+        runAgent: async () => {
+          // The gate stayed red: the agent left its work uncommitted.
+          const worktree = join(root, ".sandcastle", "worktrees", "backlog-tracking-10");
+          mkdirSync(worktree, { recursive: true });
+          writeFileSync(join(worktree, "a.ts"), "work\n");
+          return okResult();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    ),
+  );
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0]?.separateRef, true);
+  assert.equal(pushes[0]?.branch, "backlog/tracking-10");
+  assert.match(String(pushes[0]?.message), /uncommitted work run r7 left, not through the gate/);
+  const result = runRecord(root, "r7", "result.json");
+  assert.deepEqual(result.wip, {
+    pushed: true,
+    commit: "3f9c2b7",
+    ref,
+    reason: null,
+    leftOut: false,
+  });
+  assert.match(
+    String(result.reason),
+    /uncommitted work, not through the gate, is on branch sandcastle-wip\/r7\/1\//,
+  );
 });
 
 for (const row of [

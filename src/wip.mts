@@ -109,6 +109,11 @@ export function wipMessage(commitPrefix: string, runId: string): string {
   return `${commitPrefix}: work in progress, run ${runId} stopped`;
 }
 
+/** The subject of the commit that keeps what a run left uncommitted when it ended. */
+export function leftWorkMessage(commitPrefix: string, runId: string): string {
+  return `${commitPrefix}: uncommitted work run ${runId} left, not through the gate`;
+}
+
 /** The run's clone, by the paths a container may mount it by. */
 export function cloneDirs(clone: string): string[] {
   try {
@@ -157,6 +162,13 @@ export interface WipOptions {
   agentStopped?: () => Promise<string | undefined>;
   /** Host mode: no container wrote the worktree; its branch and index are moved to the pushed commit. */
   trustedWorktree?: boolean;
+  /**
+   * Only what the worktree holds uncommitted, and only to the run's separate
+   * branch (`sandcastle-wip/...`), never to `branch`: work the gate did not
+   * pass, kept so it is not lost with the machine. Nothing when the worktree
+   * is clean or gone.
+   */
+  separateRef?: boolean;
   limits?: Partial<WipLimits>;
   env?: NodeJS.ProcessEnv;
   /** For tests: called between the commit and the push. */
@@ -783,15 +795,19 @@ function lookAtWorktree(o: WipOptions): string | undefined {
 
 function pushFrom(o: WipOptions, temp: string): WipResult {
   const worktree = lookAtWorktree(o);
+  if (o.separateRef && !worktree) throw new NothingToPush();
   const g = pushGit(o, temp);
   const tip = originTip(g, `refs/heads/${o.branch}`);
-  const { parent, onBranch } = chooseParent(g, o, workBase(g, o, worktree, tip), tip);
+  const chosen = chooseParent(g, o, workBase(g, o, worktree, tip), tip);
+  const parent = chosen.parent;
+  const onBranch = chosen.onBranch && o.separateRef !== true;
   const made: Made = worktree
     ? commitWorktree(g, o, worktree, parent)
     : { commit: parent, leftOut: null };
   const { commit, leftOut } = made;
   if (commit === undefined) throw new NothingToPush();
   const dirty = commit !== parent;
+  if (o.separateRef && !dirty) throw new NothingToPush(leftOut);
   if (!dirty && addsNothing(g, o, commit, tip, onBranch)) throw new NothingToPush(leftOut);
   const target = onBranch ? { ref: o.branch, there: false } : freeWipRef(g, o, commit);
   const result: WipResult = {

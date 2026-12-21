@@ -146,11 +146,16 @@ export function resolveTrustedAuthors(
   const fallback = configured === undefined ? defaultAuthors(lookup) : undefined;
   const base = configured ?? fallback?.base ?? [];
   const self = lookup.self();
+  // Every form of an App's login, configured or the agent's own: gh shows the
+  // same App as `app/<slug>` in one place and `<slug>[bot]` in another, and
+  // `themes` (gh of the operator) must read the backlog as the loop (gh of
+  // the App) does, or a tracking issue by the App counts in one and not in
+  // the other.
   const logins = [
     ...new Set(
-      [...base, ...(self === undefined ? [] : loginForms(self))].map((login) =>
-        login.toLowerCase(),
-      ),
+      [...base, ...(self === undefined ? [] : [self])]
+        .flatMap(loginForms)
+        .map((login) => login.toLowerCase()),
     ),
   ].filter(isLogin);
   const source = fallback?.source ?? "trustedAuthors";

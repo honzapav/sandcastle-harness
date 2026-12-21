@@ -231,3 +231,18 @@ test("logLines put the fallback warning before the description", () => {
   const fallback = resolveTrustedAuthors(undefined, lookup("org", "bot", "PRIVATE", undefined));
   assert.deepEqual(fallback.logLines, [fallback.warning, fallback.description]);
 });
+
+test("a configured App login trusts every form gh shows it in, whoever runs gh", () => {
+  // `themes` runs gh as the operator, the loop as the App: both must trust a
+  // tracking issue the App opened (gh prints its author as `app/<slug>`).
+  const configured = ["honzapav", "tempo-aiq-agent[bot]"];
+  const asOperator = resolveTrustedAuthors(configured, lookup(undefined, "honzapav"));
+  const asApp = resolveTrustedAuthors(configured, lookup(undefined, "tempo-aiq-agent[bot]"));
+  assert.deepEqual(asOperator.logins, [
+    "honzapav",
+    "tempo-aiq-agent",
+    "app/tempo-aiq-agent",
+    "tempo-aiq-agent[bot]",
+  ]);
+  assert.deepEqual([...asApp.logins].sort(), [...asOperator.logins].sort());
+});
