@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { createWorktree } from "@ai-hero/sandcastle";
 import { prepareAgentRepo } from "./agentrepo.mts";
+import { settleBackups } from "./backups.mts";
 import { type RestoreOptions, restoredNote, restoreEarlierRun } from "./restore.mts";
 import { HARNESS_IDENTITY, pushWip, type WipOptions, worktreeOf } from "./wip.mts";
 
@@ -225,13 +226,31 @@ test("the latest run's backup counts, and it names the older ones it holds", asy
   assert.equal(readFileSync(join(worktreeOf(clone, BRANCH), "a.txt"), "utf8"), "ten\n");
 });
 
-test("a backup made for any other reason is not restored", async () => {
-  for (const backup of [undefined, "interrupted-call"] as const) {
+test("the latest backup counts whatever it was made for: an older one never wins over it", async () => {
+  for (const backup of [undefined, "run-end", "interrupted-call"] as const) {
     const s = site();
-    write(worktreeFor(s.clone("r7")), { "a.txt": "two\n" });
-    await save(s, "r7", { backup });
-    assert.deepEqual(restore(s.clone("r8")), { restored: undefined, log: "" });
+    write(worktreeFor(s.clone("r6")), { "a.txt": "six\n" });
+    const older = await save(s, "r6");
+    write(worktreeFor(s.clone("r7")), { "a.txt": "seven\n" });
+    const latest = await save(s, "r7", { backup });
+    const clone = s.clone("r8");
+    const { restored, log } = restore(clone);
+    assert.equal(restored?.ref, latest, log);
+    assert.equal(readFileSync(join(worktreeOf(clone, BRANCH), "a.txt"), "utf8"), "seven\n");
+    assert.match(log, new RegExp(`${older} .*not restored`));
   }
+});
+
+test("an older backup is no second choice when the latest cannot be restored", async () => {
+  const s = site();
+  write(worktreeFor(s.clone("r6")), { "new.txt": "six\n" });
+  await save(s, "r6");
+  write(worktreeFor(s.clone("r7")), { "a.txt": "seven\n" });
+  const latest = await save(s, "r7");
+  pushOther(s, { "a.txt": "three\n" });
+  const { restored, log } = restore(s.clone("r8"));
+  assert.equal(restored, undefined);
+  assert.match(log, new RegExp(`${latest} is not restored: it collides`));
 });
 
 test("a branch not pushed by the agent's account, or not made by the harness, is left alone", async () => {
@@ -340,4 +359,67 @@ test("in a clone reached through a link the work is not restored: the library wo
   assert.match(log, /path .* holds a link/);
   assert.equal(git(clone, "for-each-ref"), refs);
   assert.equal(existsSync(worktreeOf(clone, BRANCH)), false);
+});
+
+/** Somebody's commit on origin's batch branch. */
+function pushOther(s: Site, files: Record<string, string>): void {
+  const other = realpathSync(mkdtempSync(join(tmpdir(), "restore-other-")));
+  git(other, "clone", "--quiet", "--branch", BRANCH, s.origin, "c");
+  commit(join(other, "c"), "other work", files);
+  git(join(other, "c"), "push", "--quiet", "origin", BRANCH);
+}
+
+const settle = (s: Site, refs: string[], retire = true) =>
+  settleBackups({ hostRepo: s.host, branch: BRANCH, refs, retire });
+
+/** Run r7 left a changed, a new and a removed file. */
+async function savedWork(s: Site): Promise<string> {
+  const old = worktreeFor(s.clone("r7"));
+  write(old, { "a.txt": "two\n", "new.txt": "new\n" });
+  rmSync(join(old, "b.txt"));
+  return save(s, "r7");
+}
+
+test("a backup is on origin only when the branch holds every one of its changes, at its tip or before", async () => {
+  const s = site();
+  const ref = await savedWork(s);
+  // Something else, and a part of it, are no proof.
+  pushOther(s, { "c.txt": "c\n" });
+  assert.deepEqual(settle(s, [ref], false), { landed: [], takenOver: [], kept: [ref] });
+  pushOther(s, { "a.txt": "two\n", "new.txt": "other\n" });
+  assert.deepEqual(settle(s, [ref], false).kept, [ref]);
+  const before = git(s.origin, "rev-parse", ref);
+  pushOther(s, { "new.txt": "new\n" });
+  assert.deepEqual(settle(s, [ref], false).kept, [ref], "b.txt is still there");
+  const other = realpathSync(mkdtempSync(join(tmpdir(), "restore-rm-")));
+  git(other, "clone", "--quiet", "--branch", BRANCH, s.origin, "c");
+  git(join(other, "c"), "rm", "--quiet", "b.txt");
+  git(join(other, "c"), "commit", "--quiet", "-m", "remove");
+  git(join(other, "c"), "push", "--quiet", "origin", BRANCH);
+  assert.deepEqual(settle(s, [ref], false), { landed: [ref], takenOver: [], kept: [] });
+  // A later change of the same file leaves it in the branch's history.
+  pushOther(s, { "a.txt": "three\n" });
+  assert.deepEqual(settle(s, [ref], false).landed, [ref]);
+  assert.equal(git(s.origin, "rev-parse", ref), before, "only looked at");
+});
+
+test("a backup that was laid back and is not proven on origin stays with its content, and is not laid back again", async () => {
+  const s = site();
+  const ref = await savedWork(s);
+  const before = git(s.origin, "rev-parse", ref);
+  pushOther(s, { "c.txt": "c\n" });
+  assert.deepEqual(settle(s, [ref]), { landed: [], takenOver: [ref], kept: [] });
+  assert.equal(git(s.origin, "rev-parse", `${ref}^`), before);
+  assert.equal(git(s.origin, "show", `${ref}:new.txt`), "new");
+  assert.deepEqual(restore(s.clone("r8")), { restored: undefined, log: "" });
+});
+
+test("commits origin's branch lacks, a branch origin lacks and a backup that is gone are no proof", async () => {
+  const s = site();
+  commit(worktreeFor(s.clone("r7")), "RALPH: c", { "c.txt": "c\n" });
+  const ref = await save(s, "r7");
+  const gone = `sandcastle-wip/r7/2/${BRANCH}`;
+  assert.deepEqual(settle(s, [ref, gone], false), { landed: [], takenOver: [], kept: [ref] });
+  git(s.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
+  assert.deepEqual(settle(s, [ref], false).kept, [ref]);
 });

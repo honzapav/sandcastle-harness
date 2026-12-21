@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,6 +29,7 @@ import {
 import type { Restored } from "./restore.mts";
 import { ReviewRecords, type ReviewVerdict } from "./review-record.mts";
 import { runPaths } from "./run-dir.mts";
+import type { WipResult } from "./run-result.mts";
 import { RUNS_LOG_PATH } from "./runlog.mts";
 import {
   type AgentRunResult,
@@ -126,7 +128,9 @@ const baseDeps = {
       ? "sandcastle-bot"
       : args.includes("body,labels,headRefName")
         ? '{"body":"","labels":[]}'
-        : "honzapav",
+        : args.includes("changedFiles")
+          ? "1"
+          : "honzapav",
   // Docker mode clones the repo; agentrepo.test.mts covers the clone itself.
   prepareAgentRepo: (root: string) => root,
   // Docker mode fences the container behind a proxy; egress.test.mts covers it.
@@ -3541,6 +3545,7 @@ const BATCH_GH_ANSWERS: [string, string][] = [
   ["api -X POST", "{}"],
   ["pr create", "https://github.com/honzapav/portuni/pull/9"],
   ["pr view 9 --json body --jq", "Autonomous implementation"],
+  ["pr view 9 --json changedFiles", "1"],
   [
     "pr view 9 --json isDraft,body",
     '{"isDraft":true,"body":"Autonomous implementation\\n\\nCloses #3"}',
@@ -7511,9 +7516,6 @@ for (const phase of ["implement", "review", "fix"] as const) {
     const sleeps: number[] = [];
     const saved: unknown[] = [];
     const phases: string[] = [];
-    mkdirSync(worktreeOf(join(root, runPaths("testproj", "r7").agentRepo), THEME_3), {
-      recursive: true,
-    });
     const code = await numberedRun(
       config,
       root,
@@ -7533,6 +7535,9 @@ for (const phase of ["implement", "review", "fix"] as const) {
         },
         runAgent: async (options) => {
           phases.push(phaseOf(options));
+          mkdirSync(worktreeOf(join(root, runPaths("testproj", "r7").agentRepo), THEME_3), {
+            recursive: true,
+          });
           if (phaseOf(options) === phase) accountOut(options, 180);
           return phaseOf(options) === "review" ? fixNeeded("9") : workedResult();
         },
@@ -7645,7 +7650,6 @@ const restoredWork = (more: Partial<Restored> = {}): Restored => ({
   landed: false,
   ...more,
 });
-const COMPARE_RESTORED = `api repos/{owner}/{repo}/compare/h1...${THEME_3}`;
 const scopeOf = (options: AgentOptions): string => String(options.promptArgs?.SCOPE ?? "");
 const DOCKER = { sandbox: "docker" };
 
@@ -7662,6 +7666,7 @@ async function resumedRun(
   const ghCalls: string[][] = [];
   const scopes: string[] = [];
   const order: string[] = [];
+  const settled: [string[], boolean][] = [];
   const code = await numberedRun(
     dispatchConfig(root, { ...DOCKER, ...o.config }),
     root,
@@ -7682,15 +7687,19 @@ async function resumedRun(
           ? { ...workedResult(), completionSignal: undefined }
           : workedResult();
       },
+      settleBackups: (options) => {
+        settled.push([options.refs, options.retire]);
+        return { landed: options.refs, takenOver: [], kept: [] };
+      },
       ...o.deps,
     },
-    [...(o.answers ?? []), [COMPARE_RESTORED, "ahead"]],
+    o.answers,
     ghCalls,
   );
   const deleted = ghCalls
     .map((call) => call.join(" "))
     .filter((call) => call.startsWith("api -X DELETE") || call.startsWith("api --method DELETE"));
-  return { root, code, ghCalls, scopes, order, deleted };
+  return { root, code, ghCalls, scopes, order, settled, deleted };
 }
 
 test("the next run of a theme goes on with the saved work, tells the agent once and deletes the branch when it is on origin", async () => {
@@ -7699,45 +7708,200 @@ test("the next run of a theme goes on with the saved work, tells the agent once 
   assert.equal(run.order.filter((step) => step === "restore").length, 1);
   assert.match(run.scopes[0], /uncommitted changes.*passed the gate/);
   assert.doesNotMatch(run.scopes[1], /uncommitted changes/);
+  // Nothing was left behind: what is not proven on origin has had its turn.
+  assert.deepEqual(run.settled, [[[BACKUP_REF], true]]);
   assert.equal(run.deleted.length, 1);
   assert.ok(run.deleted[0].endsWith(`git/refs/heads/${BACKUP_REF}`));
 });
 
-for (const [name, restored, o] of [
-  ["is not on origin yet", restoredWork(), { answers: [[COMPARE_RESTORED, "diverged"]] }],
-  [
-    "is partly left in the worktree again",
-    restoredWork(),
-    {
-      deps: {
-        pushWip: () => ({
-          pushed: true,
-          commit: "c1",
-          ref: `sandcastle-wip/r7/1/${THEME_3}`,
-          reason: null,
-          leftOut: false,
-        }),
-      },
-      left: true,
+/** The run's clone holds a worktree of the theme's branch from here on. */
+function leaveWorktree(root: string, run = "r7", branch = THEME_3): string {
+  const worktree = worktreeOf(join(root, runPaths("testproj", run).agentRepo), branch);
+  mkdirSync(worktree, { recursive: true });
+  return worktree;
+}
+const pushedTo = (ref: string, more: Partial<WipResult> = {}): WipResult => ({
+  pushed: true,
+  commit: "c1",
+  ref,
+  reason: null,
+  leftOut: false,
+  ...more,
+});
+const notPushed = (reason: string): WipResult => ({
+  pushed: false,
+  commit: null,
+  ref: null,
+  reason,
+  leftOut: false,
+});
+
+test("a commit of the run is no proof: a backup origin's branch does not hold is not deleted", async () => {
+  for (const settleBackups of [
+    () => ({ landed: [], takenOver: [BACKUP_REF], kept: [] }),
+    () => ({ landed: [], takenOver: [], kept: [BACKUP_REF] }),
+    () => {
+      throw new Error("origin could not be read");
     },
-  ],
-  ["brought no commit of this run", restoredWork(), { deps: { runAgent: async () => okResult() } }],
-] as [string, Restored, Parameters<typeof resumedRun>[1] & { left?: boolean }][]) {
-  test(`the backup stays when the restored work ${name}`, async () => {
-    const deps: SupervisorDeps = { ...o?.deps };
-    if (o?.left) {
-      const make = deps.pushWip;
-      deps.prepareAgentRepo = (root) => {
-        const clone = join(root, runPaths("testproj", "r7").agentRepo);
-        mkdirSync(worktreeOf(clone, THEME_3), { recursive: true });
-        return root;
-      };
-      deps.pushWip = make;
-    }
-    const run = await resumedRun(restored, { ...o, deps });
+  ] as NonNullable<SupervisorDeps["settleBackups"]>[]) {
+    const run = await resumedRun(restoredWork(), { deps: { settleBackups } });
     assert.deepEqual(run.deleted, []);
+    assert.equal(run.code, 0);
+  }
+});
+
+test("a run that leaves work behind again does not give the backup it had up", async () => {
+  const run = await resumedRun(restoredWork(), {
+    deps: {
+      pushWip: () => pushedTo(`sandcastle-wip/r7/1/${THEME_3}`),
+      runAgent: async (options) => {
+        leaveWorktree(String(options.cwd));
+        return workedResult();
+      },
+    },
+  });
+  assert.deepEqual(run.settled, [[[BACKUP_REF], false]]);
+});
+
+test("restored work the next call left uncommitted without an error is saved before the clone is made anew", async () => {
+  const order: string[] = [];
+  let calls = 0;
+  const run = await resumedRun(restoredWork(), {
+    deps: {
+      prepareAgentRepo: (root) => {
+        order.push("prepare");
+        rmSync(join(root, runPaths("testproj", "r7").agentRepo), { recursive: true, force: true });
+        return root;
+      },
+      runAgent: async (options) => {
+        order.push("agent");
+        if (++calls > 1) return workedResult();
+        leaveWorktree(String(options.cwd));
+        return { ...okResult(), completionSignal: undefined };
+      },
+      pushWip: (options) => {
+        order.push(`save ${options.backup} ${options.restored}`);
+        options.onPushed?.(`sandcastle-wip/r7/1/${THEME_3}`, "s1");
+        return pushedTo(`sandcastle-wip/r7/1/${THEME_3}`);
+      },
+      restoreBackup: (_, backup) => {
+        order.push(`restore ${backup.ref}`);
+        return restoredWork({ ref: backup.ref, refs: [backup.ref] });
+      },
+    },
+  });
+  assert.deepEqual(order, [
+    "prepare",
+    "agent",
+    `save interrupted-call ${BACKUP_REF}`,
+    "prepare",
+    `restore sandcastle-wip/r7/1/${THEME_3}`,
+    "agent",
+  ]);
+  // Both are looked at in the end, each on its own.
+  assert.deepEqual(run.settled, [[[`sandcastle-wip/r7/1/${THEME_3}`, BACKUP_REF], true]]);
+});
+
+for (const [name, result, tries] of [
+  ["cannot be pushed", notPushed("origin could not be read: timeout"), 3],
+  [
+    "can be pushed only in part",
+    pushedTo("sandcastle-wip/r7/1/x", { leftOut: true, reason: "the uncommitted files" }),
+    1,
+  ],
+] as [string, WipResult, number][]) {
+  test(`work that ${name} keeps the clone: the run ends and says where the work is`, async () => {
+    const order: string[] = [];
+    let saves = 0;
+    const run = await resumedRun(undefined, {
+      deps: {
+        prepareAgentRepo: (root) => {
+          order.push("prepare");
+          return root;
+        },
+        runAgent: async (options) => {
+          order.push("agent");
+          leaveWorktree(String(options.cwd));
+          return { ...okResult(), completionSignal: undefined };
+        },
+        pushWip: (options) => {
+          if (options.backup === "interrupted-call") saves++;
+          return result;
+        },
+      },
+    });
+    assert.deepEqual(order, ["prepare", "agent"], "the clone is not made anew");
+    assert.equal(saves, tries);
+    assert.equal(run.code, 1);
+    const record = runRecord(run.root, "r7", "result.json");
+    assert.equal(record.outcome, "failed");
+    assert.equal(record.fault, "environment");
+    assert.ok(
+      existsSync(worktreeOf(join(run.root, runPaths("testproj", "r7").agentRepo), THEME_3)),
+    );
+    assert.match(String(record.reason), /\.sandcastle\/worktrees\/backlog-issue-3/);
+    assert.match(String(record.reason), new RegExp(String(result.reason)));
   });
 }
+
+test("work a call left is named by the run's end when the account limit or a stop comes before the next call", async () => {
+  const ref = `sandcastle-wip/r7/1/${THEME_3}`;
+  for (const end of ["limit", "stop"] as const) {
+    let calls = 0;
+    const probe: SignalProbe = {};
+    let root = "";
+    const run = await resumedRun(undefined, {
+      deps: {
+        now: () => LIMIT_CLOCK,
+        prepareAgentRepo: (repo) => {
+          root = repo;
+          rmSync(join(repo, runPaths("testproj", "r7").agentRepo), {
+            recursive: true,
+            force: true,
+          });
+          return repo;
+        },
+        onStopSignal: (handler) => {
+          probe.handler = handler;
+        },
+        sleep: async () => {
+          // The wait for the account: the stop comes now.
+          if (end !== "stop" || calls === 0) return;
+          const logs = join(root, ".sandcastle", "logs", "runs", "r7");
+          writeFileSync(join(logs, "stop-request.json"), '{"schema":1,"runId":"r7"}\n');
+          await sendSigterm(probe);
+          throw new ExitError(143);
+        },
+        runAgent: async (options) => {
+          calls++;
+          leaveWorktree(String(options.cwd));
+          // The window is full once the call is over: the next one gets no account.
+          rateLimit(options, {
+            status: "allowed",
+            unifiedWindows: {
+              five_hour: {
+                utilization: 0.99,
+                resetsAt: LIMIT_CLOCK / 1000 + (end === "limit" ? 180 : 10) * 60,
+              },
+            },
+          });
+          return { ...okResult(), completionSignal: undefined };
+        },
+        pushWip: (options) => {
+          const { agentRepo } = runPaths("testproj", "r7");
+          if (!existsSync(worktreeOf(join(root, agentRepo), THEME_3)))
+            return pushedTo("", { ref: null, commit: null });
+          options.onPushed?.(ref, "s1");
+          return pushedTo(ref);
+        },
+      },
+    });
+    assert.equal(calls, 1);
+    const record = runRecord(run.root, "r7", "result.json");
+    assert.equal(record.outcome, end === "limit" ? "account-limit" : "stopped");
+    assert.equal((record.wip as WipResult | null)?.ref, ref);
+  }
+});
 
 test("a backup whose work origin's branch holds already is deleted, and the agent hears nothing of it", async () => {
   const run = await resumedRun(restoredWork({ landed: true, uncommitted: false }));
@@ -7868,3 +8032,167 @@ for (const [name, numbered, minutesCap] of [
     assert.match(scopes[0], /uncommitted changes/);
   });
 }
+
+// The account limit in a phase no later run would come back to.
+
+for (const phase of ["review", "fix"] as const) {
+  test(`out of accounts in the ${phase} phase with no issue of the theme left: the run waits and finishes the phase`, async () => {
+    const root = makeRepoRoot();
+    const sleeps: number[] = [];
+    const phases: string[] = [];
+    let open = [{ number: 3 }];
+    let limited = false;
+    await numberedRun(
+      dispatchConfig(root, REVIEW_ON),
+      root,
+      {
+        now: () => LIMIT_CLOCK,
+        sleep: async (ms) => void sleeps.push(ms),
+        backlog: () => ({ ready: open, tracking: [] }),
+        runAgent: async (options) => {
+          const now = phaseOf(options);
+          phases.push(now);
+          if (now === "implement") {
+            open = [];
+            return workedResult();
+          }
+          if (now === phase && !limited) {
+            limited = true;
+            accountOut(options, 180);
+          }
+          if (now === "fix") return fixDone();
+          return phases.includes("fix") || phase === "review" ? reviewDone() : fixNeeded("9");
+        },
+      },
+      REVIEWABLE,
+    );
+    assert.deepEqual(sleeps, [185 * 60_000]);
+    assert.equal(phases.filter((p) => p === phase).length, 2);
+    const result = runRecord(root, "r7", "result.json");
+    assert.equal(result.outcome, "pr");
+    assert.equal(result.resumeAt, null);
+  });
+}
+
+for (const message of [
+  "API Error: 529 overloaded_error: Overloaded",
+  "API Error: 429 Too Many Requests",
+  "API Error: Rate limit reached",
+]) {
+  test(`"${message}" with no word that the account is out is a short wait, not the reset of its window`, async () => {
+    const root = makeRepoRoot();
+    const sleeps: number[] = [];
+    let calls = 0;
+    await numberedRun(dispatchConfig(root, { accountWaitMinutes: 1, maxRuns: 9 }), root, {
+      now: () => LIMIT_CLOCK,
+      sleep: async (ms) => void sleeps.push(ms),
+      runAgent: async (options) => {
+        if (++calls > 3) return workedResult();
+        rateLimit(options, {
+          status: "allowed",
+          resetsAt: LIMIT_CLOCK / 1000 + 3 * 24 * 3600,
+          unifiedWindows: {
+            seven_day: { utilization: 0.4, resetsAt: LIMIT_CLOCK / 1000 + 3 * 24 * 3600 },
+          },
+        });
+        throw new Error(message);
+      },
+    });
+    assert.deepEqual(sleeps, [5 * 60_000, 10 * 60_000, 20 * 60_000]);
+    assert.equal(runRecord(root, "r7", "result.json").outcome, "pr");
+  });
+}
+
+test("an API that stays overloaded ends the run after the waits of any failure, never as account-limit", async () => {
+  const root = makeRepoRoot();
+  const sleeps: number[] = [];
+  await numberedRun(dispatchConfig(root, { maxRuns: 9 }), root, {
+    now: () => LIMIT_CLOCK,
+    sleep: async (ms) => void sleeps.push(ms),
+    runAgent: async () => {
+      throw new Error("API Error: 529 Overloaded");
+    },
+  });
+  assert.deepEqual(
+    sleeps.map((ms) => ms / 60_000),
+    [5, 10, 20, 40, 80, 160],
+  );
+  assert.equal(runRecord(root, "r7", "result.json").outcome, "failed");
+});
+
+test("the interactive loop reviews its side PRs also when the batch itself is empty", async () => {
+  const root = makeRepoRoot();
+  const events = join(root, "events.txt");
+  let branch = "";
+  let reviewPrompt = "";
+  await withEnv({ SANDCASTLE_BRANCH: THEME_3 }, () =>
+    assert.rejects(
+      runSupervisor(reviewConfig(root, "run", events), root, {
+        ...baseDeps,
+        backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+        ghOutput: batchGhWith(
+          [],
+          [
+            [COMPARE_FILES_3, "[]"],
+            [COMPARE_ISSUE_3, "0"],
+            ["pr view 12 --json labels,commits", LOOP_PR],
+            [
+              "pr list --state open",
+              () =>
+                JSON.stringify(
+                  branch === "" ? [] : [openPr(9, THEME_3), openPr(12, "agent/side-462")],
+                ),
+            ],
+          ],
+        ),
+        runAgent: async (options) => {
+          if (phaseOf(options) === "implement") {
+            branch = (options.branchStrategy as { branch: string }).branch;
+            return okResult();
+          }
+          reviewPrompt = readFileSync(options.promptFile ?? "", "utf8");
+          return reviewDone();
+        },
+      }),
+      (e: unknown) => e instanceof ExitError,
+    ),
+  );
+  assert.equal(branch, THEME_3);
+  assert.match(reviewPrompt, /for pr in 12; do gh pr view/);
+});
+
+test("a PR whose changes GitHub does not tell is not marked ready, neither at the end nor handed over", async () => {
+  for (const config of [{}, REVIEW_ON]) {
+    const root = makeRepoRoot();
+    const ghCalls: string[][] = [];
+    await numberedRun(
+      dispatchConfig(root, config),
+      root,
+      {
+        gh: (args) => void ghCalls.push(args),
+        runAgent: async (options) =>
+          phaseOf(options) === "review"
+            ? fixNeeded("9")
+            : phaseOf(options) === "fix"
+              ? fixDone()
+              : workedResult(),
+      },
+      [
+        ...REVIEWABLE,
+        [
+          "pr view 9 --json changedFiles",
+          () => {
+            throw new Error("HTTP 502");
+          },
+        ],
+        [
+          "pr view 9 --json isDraft",
+          '{"isDraft":true,"body":"Closes #3","labels":[{"name":"agent"}]}',
+        ],
+      ],
+      ghCalls,
+    );
+    assert.ok(ghCalls.some((c) => c.includes("changedFiles")));
+    assert.ok(!ghCalls.some((c) => c[1] === "ready"));
+  }
+});

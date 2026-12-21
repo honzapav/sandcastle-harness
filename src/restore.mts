@@ -4,9 +4,9 @@ import { hostGitEnv } from "./agentrepo.mts";
 import { batchOwnCommits } from "./own-commits.mts";
 import {
   BACKUP_TRAILER,
-  type BackupKind,
   HARNESS_IDENTITY,
   RESTORED_TRAILER,
+  TAKEN_OVER,
   worktreeOf,
 } from "./wip.mts";
 
@@ -167,18 +167,26 @@ function readBackup(g: CloneGit, sha: string): BackupCommit {
   };
 }
 
-const EARLIER: BackupKind = "account-limit";
-
 /**
- * Restores the work an earlier run of the branch saved when it ran out of
- * accounts: the latest such backup. Undefined when there is none, or when it
- * cannot be restored; the log says why.
+ * Restores the work an earlier run of the branch saved: the latest backup,
+ * whatever it was made for, unless a run has had it already. An older one is
+ * never taken in its place. Undefined when there is none, or when it cannot
+ * be restored; the log says why.
  */
 export function restoreEarlierRun(o: RestoreOptions): Restored | undefined {
   const g = cloneGit(o.repo);
   try {
-    const latest = backupsOf(g, o.branch).find(({ sha }) => readBackup(g, sha).kind === EARLIER);
-    return latest && restoreBackup(o, latest, g);
+    const [latest, ...older] = backupsOf(g, o.branch).filter(
+      ({ sha }) => readBackup(g, sha).kind !== TAKEN_OVER,
+    );
+    if (!latest) return undefined;
+    const held = readBackup(g, latest.sha).restored;
+    const passed = older.map(({ ref }) => ref).filter((ref) => !held.includes(ref));
+    if (passed.length > 0)
+      o.log(
+        `Older work saved on ${passed.join(", ")} is not restored, only the latest backup is. It stays on origin.`,
+      );
+    return restoreBackup(o, latest, g);
   } catch (e) {
     o.log(`The saved work of ${o.branch} could not be looked up: ${(e as Error).message}`);
     return undefined;

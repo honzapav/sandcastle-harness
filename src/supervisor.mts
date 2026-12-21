@@ -21,6 +21,7 @@ import {
 import { loopAgent } from "./agent.mts";
 import { hostGitEnv, prepareAgentRepo, scrubAgentRepo } from "./agentrepo.mts";
 import { ghAuthorLookup, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { type Settled, type SettleOptions, settleBackups } from "./backups.mts";
 import {
   type Backlog,
   fixRoundTargets,
@@ -52,7 +53,7 @@ import {
   gitRunner,
   localBranchState,
   markBatchPrReady,
-  prIsEmpty,
+  notReadyReason,
   remoteBranchSha,
   SUBPROCESS_MAX_BUFFER,
   syncCloses,
@@ -88,7 +89,7 @@ import { type GithubAuth, startGithubAuth } from "./githubapp.mts";
 import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.mts";
 import { installedHarnessVersion } from "./install.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
-import { isAuthError, isLimitError, parseResetAt } from "./limit.mts";
+import { isAuthError, isLimitError, namesAccountLimit, parseResetAt } from "./limit.mts";
 import { LOGS_DIR, pruneLogs } from "./logs.mts";
 import { createNotifier } from "./notify.mts";
 import { createNotifyGate } from "./notifygate.mts";
@@ -222,6 +223,9 @@ const LOG_PRUNE_BUDGET_MS = 30_000;
 /** Tries of the sandbox's services before a numbered run starts, and the time between them. */
 const STARTUP_PROBES = 3;
 const STARTUP_PROBE_GAP_MS = 5_000;
+/** Tries to save the work in the clone before it would be made anew, and the time between them. */
+const SAVE_TRIES = 3;
+const SAVE_GAP_MS = 60_000;
 
 function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${secretFree(message)}`);
@@ -297,8 +301,8 @@ const originRepoOf = (repoRoot: string): string => repoFromRemoteUrl(originUrlOf
 /** A sandbox or agent provider: the library gives the container the environment of both. */
 type WithEnv = { env?: Record<string, string> };
 
-/** Why an account is out and until when. */
-type Limit = Reset & { reason: string };
+/** Why an account is out and until when; `busy`: the API only turned the request away, nothing says the account is out. */
+type Limit = Reset & { reason: string; busy?: boolean };
 
 // A synchronous call that never returns stops the heartbeat, maxHours and the
 // stop signals with it, so every gh and git call here has a time limit.
@@ -571,10 +575,12 @@ export interface SupervisorDeps {
   startGithubAuth?: typeof startGithubAuth;
   /** Pushes a stopped run's unfinished work to its branch; production: wip.mts. */
   pushWip?: (options: Parameters<typeof pushWip>[0]) => WipResult | Promise<WipResult>;
-  /** Lays the work an earlier run of the branch saved at the account limit into the clone. */
+  /** Lays the work an earlier run of the branch saved into the clone. */
   restoreEarlierRun?: (options: RestoreOptions) => Restored | undefined;
-  /** The same for work this start saved after a failed call. */
+  /** The same for work this start saved between two agent calls. */
   restoreBackup?: (options: RestoreOptions, backup: Backup) => Restored | undefined;
+  /** Says which backups origin's batch branch holds. */
+  settleBackups?: (options: SettleOptions) => Settled;
   /** Stops the run's containers; why that is not confirmed, or nothing (wip.mts). */
   confirmAgentStopped?: (containers: AgentContainers) => Promise<string | undefined>;
 }
@@ -696,6 +702,8 @@ export async function runSupervisor(
   let reviewSkipped: string | undefined;
   // Set when a numbered run ends because every account is out for longer than it waits.
   let accountResumeAt: string | undefined;
+  // The run ended with work in its clone that origin's batch branch does not have.
+  let leftInClone = false;
   // What keeps the sandbox from its services (egress.hostPorts the proxy
   // cannot reach: the scratch database hostPreStart started), in a sentence,
   // or nothing. Set once the proxy exists; before, nothing is known.
@@ -1383,7 +1391,7 @@ export async function runSupervisor(
       trustedWorktree: !inContainer,
       separateRef: true,
       backup,
-      restored: restoredWork?.refs,
+      restored: laidBack,
       onPushed: (ref, sha) => {
         savedWork = { ref, sha };
       },
@@ -1395,30 +1403,51 @@ export async function runSupervisor(
 
   // The backup this start pushed last, and what was laid back into the clone.
   let savedWork: Backup | undefined;
-  let restoredWork: (Restored & { commitsBefore: number; closedBefore: number }) | undefined;
-  // Work of a failed call that waits for the next call, and the branch it stays on when it cannot be laid back.
+  let laidBack: string[] = [];
+  // Work of an earlier call that waits for the next call, and the branch it stays on until it is laid back.
   let interrupted: Backup | undefined;
   let strandedWip: WipResult | undefined;
   let lookedBack = false;
-  // The last agent call failed, so the clone holds what it left.
-  let callFailed = false;
+  // The clone may hold work no backup has. In a numbered run every agent call
+  // may leave some, and so may an earlier start of the same run id; the
+  // interactive loop looks only after a call that ran out of time.
+  let unsaved = report.active;
 
-  // Before the clone is made anew: what a failed call left goes to the run's
-  // separate branch, for the next call to go on from.
-  async function saveInterrupted(): Promise<void> {
-    if (!inContainer || !callFailed || !pushLeftWork) return;
-    callFailed = false;
+  // Before the clone is made anew: what is left in it goes to the run's
+  // separate branch, for the next call to go on from. A clone whose work is
+  // not all on origin is not touched any more.
+  async function saveCloneWork(): Promise<void> {
+    if (!inContainer || !unsaved || !pushLeftWork) return;
     savedWork = undefined;
-    const result = await keepLeftWork(() => pushLeft("interrupted-call"));
+    const save = () => keepLeftWork(() => pushLeft("interrupted-call"));
+    let result = await save();
+    for (let attempt = 1; result?.pushed === false && attempt < SAVE_TRIES; attempt++) {
+      await wait(SAVE_GAP_MS);
+      await haltIfEnding();
+      result = await save();
+    }
+    if (result && (!result.pushed || result.leftOut)) await endKeepingClone(result);
+    unsaved = false;
+    if (!savedWork) return;
     interrupted = savedWork;
     strandedWip = result ?? undefined;
+  }
+  async function endKeepingClone({ reason }: WipResult): Promise<never> {
+    const worktree = worktreeOf(runClone, branch);
+    const kept = existsSync(worktree) ? worktree : runClone;
+    const end = `stopped, the work in the run's clone could not be saved whole (${secretFree(reason ?? "no reason given")}); it is kept in ${kept}`;
+    const message = `The run ends before its clone is made anew: ${end}.`;
+    log(message);
+    await notifier.send("stopped", message, lastRunId);
+    await finishLoop(end, lastRunId, false, "environment");
+    return exit(1);
   }
   const pushLeft = (backup?: BackupKind): Promise<WipResult> =>
     (pushLeftWork as NonNullable<typeof pushLeftWork>)(backup);
 
   // Right before an agent call: saved work back into the fresh clone. A
-  // numbered run looks once for what an earlier run of the theme saved when it
-  // ran out of accounts. Returns what the agent is told about it.
+  // numbered run looks once for what an earlier run of the theme saved.
+  // Returns what the agent is told about it.
   function layBackSavedWork(): string {
     const own = interrupted;
     interrupted = undefined;
@@ -1438,18 +1467,12 @@ export async function runSupervisor(
     if (!restored) return "";
     strandedWip = undefined;
     if (restored.landed) {
-      deleteBackups(restored.refs);
+      settleWork(restored.refs, true);
       return "";
     }
     // Commits of an earlier call are work a push of this start has to bring to origin.
     themeCommits += restored.commits;
-    restoredWork = {
-      ...restored,
-      refs: [...new Set([...restored.refs, ...(restoredWork?.refs ?? [])])],
-      uncommitted: restored.uncommitted || restoredWork?.uncommitted === true,
-      commitsBefore: themeCommits,
-      closedBefore: closedInBatch.size,
-    };
+    laidBack = [...new Set([...restored.refs, ...laidBack])];
     log(
       `Work saved on ${restored.ref} is back in the clone: ${restored.commits} commits origin lacks, ${restored.uncommitted ? "uncommitted changes" : "nothing uncommitted"}. It has not been through the gate.`,
     );
@@ -1481,45 +1504,40 @@ export async function runSupervisor(
     for (const ref of refs) {
       try {
         ghBatch(["api", "--method", "DELETE", `repos/{owner}/{repo}/git/refs/heads/${ref}`]);
-        log(`The work saved on ${ref} is on origin's ${branch}; that branch is deleted.`);
+        log(`Origin's ${branch} holds the work saved on ${ref}; that branch is deleted.`);
       } catch (e) {
         log(`Could not delete ${ref}: ${(e as Error).message}`);
       }
     }
   }
 
-  // At a theme's end: the backups whose work was laid back go once origin's
-  // batch branch has it. What was uncommitted is there when nothing is left in
-  // the clone and the start brought commits of its own since.
-  function dropLandedBackups(): void {
-    const work = restoredWork;
-    if (!work) return;
-    const left = report.active
-      ? runWip !== null && !(runWip.pushed && (runWip.ref === null || runWip.ref === branch))
-      : mayHaveLeftWork();
-    const committed =
-      !work.uncommitted ||
-      themeCommits > work.commitsBefore ||
-      closedInBatch.size > work.closedBefore;
-    if (left || !committed || !headOnOrigin(work.head)) {
-      log(`The work saved on ${work.refs.join(", ")} is not all on origin's ${branch}; it stays.`);
-      return;
-    }
-    deleteBackups(work.refs);
-    restoredWork = undefined;
+  // At a theme's end: a backup whose work was laid back is deleted once
+  // origin's batch branch is seen to hold it (backups.mts). That the start made
+  // commits since is no proof. Any other stays on origin; when nothing is left
+  // in the clone it had its turn and no later run lays it back again.
+  function settleLaidBack(): void {
+    const refs = laidBack;
+    laidBack = [];
+    if (refs.length > 0) settleWork(refs, !(report.active ? leftInClone : mayHaveLeftWork()));
   }
 
-  function headOnOrigin(head: string): boolean {
+  function settleWork(refs: string[], retire: boolean): void {
     try {
-      const status = ghBatch([
-        "api",
-        `repos/{owner}/{repo}/compare/${head}...${branch}`,
-        "--jq",
-        ".status",
-      ]).trim();
-      return status === "ahead" || status === "identical";
-    } catch {
-      return false;
+      const settle = deps.settleBackups ?? settleBackups;
+      const { landed, takenOver, kept } = settle({ hostRepo: repoRoot, branch, refs, retire });
+      deleteBackups(landed);
+      const unproven = (names: string[], then: string): void => {
+        if (names.length > 0)
+          log(
+            `Origin's ${branch} does not hold all the work saved on ${names.join(", ")}: ${then}`,
+          );
+      };
+      unproven(takenOver, "it stays there for a person to look at, no later run lays it back.");
+      unproven(kept, "it stays there.");
+    } catch (e) {
+      log(
+        `Could not look at the work saved on ${refs.join(", ")}, it stays there: ${secretFree((e as Error).message)}`,
+      );
     }
   }
 
@@ -1595,7 +1613,7 @@ export async function runSupervisor(
       });
     } catch (e) {
       // The interactive loop goes on after any other failure as it always did.
-      callFailed = report.active || overtime.signal.aborted;
+      if (overtime.signal.aborted) unsaved = true;
       throw e;
     } finally {
       cancel();
@@ -1620,7 +1638,7 @@ export async function runSupervisor(
     every.unref();
     const offset = egress?.mark() ?? 0;
     try {
-      callFailed = false;
+      unsaved = report.active;
       return await boundedCall(reported(options));
     } catch (e) {
       if (brokenIdentity !== undefined) await endWithoutIdentity(brokenIdentity);
@@ -1713,16 +1731,22 @@ export async function runSupervisor(
     if (guard.tripped)
       return { reason: guard.tripped.reason, ...(guard.tripped.reset ?? textReset()) };
     if (!isLimitError(error.message)) return undefined;
+    // A busy API says nothing of the account: the waits are those of any failure.
+    const minutes = FAILURE_BACKOFFS_MIN[Math.min(limitWaits, FAILURE_BACKOFFS_MIN.length - 1)];
+    const soon = now() + minutes * 60_000;
     const line =
       error.message
         .split("\n")
         .map((part) => part.trim())
         .find((part) => part && !/exited with code/i.test(part)) ?? "usage limit";
-    return { reason: line.slice(0, 200), ...textReset() };
+    const reason = line.slice(0, 200);
+    return namesAccountLimit(error.message)
+      ? { reason, ...textReset() }
+      : { reason, until: soon, resetsAt: soon, busy: true };
   }
 
   function setAside(account: Account, limit: Limit): void {
-    pool.exhaust(account, limit.until, limit.reason, limit.resetsAt);
+    pool.exhaust(account, limit.until, limit.reason, limit.resetsAt, limit.busy);
     log(`Claude account ${account.name}: ${limit.reason}; set aside until ${at(limit.until)}.`);
   }
 
@@ -1799,14 +1823,29 @@ export async function runSupervisor(
     return exit(0);
   }
 
+  /** An account whose request the API only turned away is no account limit. */
+  const farFromReset = (): boolean =>
+    !pool.someBusy() && pool.nearestReset() - now() > config.accountWaitMinutes * 60_000;
+
+  /**
+   * Whether the theme has an issue left that a run is started for. Once the
+   * agent closed the last one, `themes` lists the theme no more: a run that
+   * ended in its review or fix round would leave the PR a draft for good.
+   */
+  const anotherRunComesBack = (): boolean => (themeState()?.workable.length ?? 0) > 0;
+
   /** Every account is out: waits for the earliest reset, after which the loop picks again. */
   async function waitForReset(pick: AccountPick & { kind: "wait" }, notify: Notify): Promise<void> {
     const out = pool.accounts
       .filter((account) => !account.disabled)
       .map((account) => `${account.name}: ${account.reason ?? "out"}`)
       .join("; ");
-    if (report.active && pool.nearestReset() - now() > config.accountWaitMinutes * 60_000)
-      await endAtAccountLimit(out, notify);
+    if (report.active && farFromReset()) {
+      if (anotherRunComesBack()) await endAtAccountLimit(out, notify);
+      log(
+        `The nearest reset is more than ${config.accountWaitMinutes} minutes away, but no issue of ${branch} is left that another run would be started for: this run waits and finishes the work itself.`,
+      );
+    }
     limitWaits++;
     if (limitWaits > 6) {
       const message =
@@ -1988,8 +2027,9 @@ export async function runSupervisor(
       log(`Could not check the closing keywords of PR #${pr}: ${(e as Error).message}`);
       return false;
     }
-    if (prIsEmpty(ghBatch, pr)) {
-      log(`PR #${pr} changes no file: not handed to the merge pass, it stays as it is.`);
+    const notReady = notReadyReason(ghBatch, pr);
+    if (notReady) {
+      log(`PR #${pr} is not handed to the merge pass, it stays as it is: ${notReady}.`);
       return false;
     }
     try {
@@ -2153,9 +2193,9 @@ export async function runSupervisor(
   // Why there is nothing to review, or undefined when the review is due: the
   // batch changes nothing yet, or every PR it would cover is at a commit a
   // completed review already read.
-  function skipReview(prs: OpenPullRequest[]): string | undefined {
-    if (trackPr && batchIsEmpty()) return `${branch} has no change against ${config.mainBranch}`;
-    if (prs.length === 0) return undefined;
+  function skipReview(prs: OpenPullRequest[], emptyBatch: boolean): string | undefined {
+    if (prs.length === 0)
+      return emptyBatch ? `${branch} has no change against ${config.mainBranch}` : undefined;
     const seen = prs.map((pr) => ({ pr, verdict: reviewRecords.verdictOf(pr.number, pr.headOid) }));
     if (seen.some(({ verdict }) => verdict === undefined)) return undefined;
     return seen
@@ -2231,11 +2271,24 @@ export async function runSupervisor(
       );
   }
 
-  function reviewNotNeeded(prs: OpenPullRequest[]): boolean {
+  function reviewNotNeeded(prs: OpenPullRequest[], emptyBatch: boolean): boolean {
     // An explicit --review-only is asked for: it always reviews.
-    reviewSkipped = reviewOnly ? undefined : skipReview(prs);
+    reviewSkipped = reviewOnly ? undefined : skipReview(prs, emptyBatch);
     if (reviewSkipped) log(`Review skipped: ${reviewSkipped}.`);
     return reviewSkipped !== undefined;
+  }
+
+  // The PRs of this start a review covers. A batch without a change is not
+  // reviewed; the loop's PRs from other branches are.
+  function reviewedPrs(
+    open: OpenPullRequest[],
+    mine: (pr: OpenPullRequest) => boolean,
+    emptyBatch: boolean,
+  ): OpenPullRequest[] {
+    const numbers = reviewTargets(reviewBaseline, open, branch, mine);
+    return numbers.flatMap((number) =>
+      open.filter((pr) => pr.number === number && !(emptyBatch && pr.head === branch)),
+    );
   }
 
   async function reviewPhase(
@@ -2254,8 +2307,10 @@ export async function runSupervisor(
     // Another run's PR is made by the same App, with the same label and
     // prefix: a numbered run takes the PR of its own theme and no other.
     const mine = (pr: OpenPullRequest): boolean => !report.active && madeByLoop(pr);
-    const prs = reviewTargets(reviewBaseline, openNow ?? [], branch, mine);
-    if (reviewNotNeeded((openNow ?? []).filter((pr) => prs.includes(pr.number)))) return;
+    const emptyBatch = trackPr && batchIsEmpty();
+    const targets = reviewedPrs(openNow ?? [], mine, emptyBatch);
+    const prs = targets.map((pr) => pr.number);
+    if (reviewNotNeeded(targets, emptyBatch)) return;
     // What the review covers: the PRs it was given, or the batch branch's.
     const reviewed = () =>
       prs.length > 0
@@ -2693,7 +2748,19 @@ export async function runSupervisor(
       return result;
     }
     if (!result.pushed) log(`Work on ${branch} may be left and was not pushed: ${result.reason}`);
-    return result.pushed ? null : result;
+    return result.pushed && !result.leftOut ? null : result;
+  }
+
+  // What the end says of the work: what the clone held, and the work of an
+  // earlier call that was saved and is not back in the clone.
+  function withStranded(left: WipResult | null): WipResult | null {
+    leftInClone =
+      left !== null &&
+      !(left.pushed && !left.leftOut && (left.ref === null || left.ref === branch));
+    if (!strandedWip) return left;
+    if (left === null || (left.pushed && !left.leftOut && left.ref === null)) return strandedWip;
+    const earlier = `work of an earlier call of the run is on ${strandedWip.ref}`;
+    return { ...left, reason: left.reason ? `${left.reason}; ${earlier}` : earlier };
   }
 
   async function pushStoppedWork(): Promise<WipResult> {
@@ -2730,17 +2797,16 @@ export async function runSupervisor(
   }
 
   async function endLoopBody(outcome: string, runId: string, ok: boolean): Promise<void> {
-    if (report.active && outcome.startsWith("stopped by ") && stopRequested(repoRoot, paths))
-      runWip = await pushStoppedWork();
+    const stopped = outcome.startsWith("stopped by ") && stopRequested(repoRoot, paths);
+    if (report.active && stopped) runWip = withStranded(await pushStoppedWork());
     // Whatever else ended the run, what its agent left uncommitted or did not
     // push is not lost with the machine: it goes to the run's separate branch.
     else if (report.active && pushLeftWork)
-      runWip =
-        (await keepLeftWork(() =>
-          pushLeft(accountResumeAt === undefined ? undefined : "account-limit"),
-        )) ??
-        strandedWip ??
-        null;
+      runWip = withStranded(
+        await keepLeftWork(() =>
+          pushLeft(accountResumeAt === undefined ? "run-end" : "account-limit"),
+        ),
+      );
     if (summaryReady) await sendBatchSummary(outcome, runId, ok);
     // Themes left waiting for a merge: the phone's end message is a stop that
     // needs a human, not a finished backlog.
@@ -3029,7 +3095,7 @@ export async function runSupervisor(
     runLog.append({ type: "loop-end", outcome });
     // An end at the account limit says nothing about the batch: its draft and issues stay as they are.
     const idle = accountResumeAt === undefined ? endWithoutWork(ok) : undefined;
-    dropLandedBackups();
+    settleLaidBack();
     batchReason = accountResumeAt === undefined ? idle?.reason : keptWork().trim() || undefined;
     batchBlocked = idle?.blocked ?? [];
     batchBlockFailed = idle?.blockFailed ?? [];
@@ -3272,6 +3338,7 @@ export async function runSupervisor(
   summaryReady = true;
 
   if (reviewOnly) {
+    await saveCloneWork();
     try {
       if (inContainer) agentRepo = prepare(repoRoot, config.mainBranch);
     } catch (e) {
@@ -3389,7 +3456,7 @@ export async function runSupervisor(
     trackPr = false;
     openedDraft = false;
     themeCommits = 0;
-    restoredWork = undefined;
+    laidBack = [];
     log(`Next theme: ${branch}, issues ${formatIssues(next.issues)}.`);
     promptFile = writePrompt(config, repoRoot, trusted.logins, undefined, next.issues);
     promptHash = runLog.archivePrompt(promptFile);
@@ -3482,7 +3549,7 @@ export async function runSupervisor(
       // Every run starts from a clean clone: fresh config, no hooks, origin
       // fetched. A failed fetch fails the run like any other failure.
       if (inContainer) {
-        await saveInterrupted();
+        await saveCloneWork();
         agentRepo = prepare(repoRoot, config.mainBranch);
         tipBefore = branchTip(branch, agentRepo);
       }
@@ -3572,7 +3639,6 @@ export async function runSupervisor(
           });
         } catch (e) {
           if (!controller.signal.aborted || guard.tripped) throw e;
-          callFailed = false;
           // Everything the iteration had to produce is pushed before the
           // close, so the abort costs only the tail of the turn. Sandcastle
           // reports nothing for an aborted run, hence no usage line.

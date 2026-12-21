@@ -32,6 +32,8 @@ function fakeGh(answers: [string, Answer][]): {
     calls.push(args);
     const joined = args.join(" ");
     const hit = answers.find(([prefix]) => joined.startsWith(prefix));
+    // A PR with changes, unless the test says otherwise.
+    if (joined.includes("--json changedFiles") && !hit?.[0].includes("changedFiles")) return "1";
     if (!hit) throw new Error(`unexpected gh ${joined}`);
     const answer = hit[1];
     if (answer instanceof Error) throw answer;
@@ -328,6 +330,19 @@ test("a PR that changes no file is never marked ready, whatever its body closes"
   ]);
   assert.throws(() => markBatchPrReady(gh, 9), /changes no file/);
   assert.ok(!calls.some((c) => c[1] === "ready"));
+});
+
+test("a PR whose changes GitHub does not tell stays a draft", () => {
+  for (const answer of ["", "null", "HTTP 502"]) {
+    const { gh, calls } = fakeGh([
+      ["pr view 9 --json changedFiles", answer],
+      ["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[]}'],
+      ["issue view 3", "CLOSED"],
+      ["pr ready 9", ""],
+    ]);
+    assert.throws(() => markBatchPrReady(gh, 9), /GitHub did not say/);
+    assert.ok(!calls.some((c) => c[1] === "ready"));
+  }
 });
 
 test("markBatchPrReady keeps the line of a closed issue and drops only the open one", () => {

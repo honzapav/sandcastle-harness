@@ -39,8 +39,8 @@ import type { WipResult } from "./run-result.mts";
 //   host's as the agent's, and its commits would go to GitHub.
 // - Git never runs with a git dir the agent could write: not the clone's,
 //   and not one nested in the worktree (a submodule, a repo the agent made,
-//   a `.git` file pointing anywhere). A worktree that holds one is not
-//   pushed at all. The commit is built in a git dir of the host's own, made
+//   a `.git` file pointing anywhere). The files of a worktree that holds one
+//   are not pushed at all. The commit is built in a git dir of the host's own, made
 //   empty for this one push; the worktree's files are only the work tree.
 // - Every git call gets an environment built here from a short list. The
 //   calls that read the worktree have no credential in it; only the calls
@@ -129,12 +129,15 @@ export function leftWorkMessage(commitPrefix: string, runId: string): string {
 }
 
 /**
- * What a backup branch was made for, as a trailer of its last commit. It only
- * says what a later run may put back into its worktree. Whoever can push can
- * write it, so nothing about the gate, a review or a PR follows from it.
+ * What a backup branch was made for, as a trailer of its last commit: the
+ * account limit, any other end of a run, or the clone being made anew between
+ * two agent calls. For the reader; whoever can push can write it, so nothing
+ * about the gate, a review or a PR follows from it.
  */
-export type BackupKind = "account-limit" | "interrupted-call";
+export type BackupKind = "account-limit" | "run-end" | "interrupted-call";
 export const BACKUP_TRAILER = "Sandcastle-Backup";
+/** The trailer's value on a backup whose work a later run had: it is not laid back again (backups.mts). */
+export const TAKEN_OVER = "taken-over";
 /** An older backup whose work this one holds too: the run had it restored. */
 export const RESTORED_TRAILER = "Sandcastle-Restored";
 
@@ -474,6 +477,9 @@ async function stopContainer(id: string, exec: AsyncDockerExec): Promise<string 
 /** Ends a push with this reason; pushWip turns it into its result. */
 class WipRefused extends Error {}
 
+/** The worktree's files cannot be taken; the commits may be. */
+class FilesRefused extends WipRefused {}
+
 /** Ends a push that has nothing to push. */
 class NothingToPush extends Error {
   readonly leftOut: string | null;
@@ -484,7 +490,7 @@ class NothingToPush extends Error {
 }
 
 /** The git calls of one push, each with its own environment (see the top of this file). */
-interface PushGit {
+export interface PushGit {
   /** git with arguments, in `cwd`, with exactly `env`. */
   exec(args: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string): string;
   /** The host's own repo, with the config the operator gave it. */
@@ -552,7 +558,7 @@ function localGitEnv(from: NodeJS.ProcessEnv, temp: string): NodeJS.ProcessEnv {
 }
 
 /** Makes the push's empty git dir in `temp`, with the host repo's objects as alternates. */
-function pushGit(o: WipOptions, temp: string): PushGit {
+export function pushGit(o: Pick<WipOptions, "env" | "hostRepo">, temp: string): PushGit {
   const from = o.env ?? process.env;
   const hostEnv = hostGitEnv({ ...pick(from, [...LOCAL_ENV, "HOME"]), GIT_TERMINAL_PROMPT: "0" });
   const host = (...args: string[]): string => runGit(args, o.hostRepo, hostEnv).trim();
@@ -613,7 +619,7 @@ async function agentNotStopped(o: WipOptions): Promise<string | undefined> {
 }
 
 /** Origin's tip of the branch, undefined when origin has no such branch. */
-function originTip(g: PushGit, ref: string): string | undefined {
+export function originTip(g: PushGit, ref: string): string | undefined {
   try {
     return g.remote("ls-remote", g.url, ref).split(/\s+/)[0] || undefined;
   } catch (e) {
@@ -640,8 +646,8 @@ function workBase(
   if (worktree) return worktreeHead(o.repo, worktree);
   const local = cloneRef(join(o.repo, ".git"), ref);
   if (local === "absent" || (local !== undefined && local === tip)) throw new NothingToPush();
-  throw new WipRefused(
-    `the run has no worktree of ${o.branch} and its clone has commits origin lacks; commits in the agent's clone are not read`,
+  throw new FilesRefused(
+    `the run has no worktree of ${o.branch} and its clone has commits origin lacks`,
   );
 }
 
@@ -774,13 +780,13 @@ function fetchOriginBranch(g: PushGit, branch: string): void {
 function refuseNestedGit(worktree: string, branch: string): void {
   const nested = nestedGitDirs(worktree);
   if (nested.over)
-    throw new WipRefused(
+    throw new FilesRefused(
       `the worktree of ${branch} has more than ${MAX_WALK} entries and was not looked through for nested git dirs`,
     );
   if (nested.found.length === 0) return;
   const more = nested.found.length > 5 ? ", ..." : "";
-  throw new WipRefused(
-    `the worktree of ${branch} holds a git dir of its own (${nested.found.slice(0, 5).join(", ")}${more}); git is not run over it and nothing was pushed`,
+  throw new FilesRefused(
+    `the worktree of ${branch} holds a git dir of its own (${nested.found.slice(0, 5).join(", ")}${more}) and git is not run over it`,
   );
 }
 
@@ -851,7 +857,7 @@ function commitWorktree(
     .split("\0")
     .filter((path) => path !== "");
   const over = overLimits(worktree, [...new Set(changed)], { ...WIP_LIMITS, ...o.limits });
-  if (over) throw new WipRefused(`the work of ${o.branch} is not pushed: ${over}`);
+  if (over) throw new FilesRefused(`the changed files of ${o.branch} are not pushed: ${over}`);
   g.inTree(worktree, ["add", "-A", "--ignore-errors"]);
   const leftOut = keepGitlinks(g, worktree, gitlinks);
   const tree = g.git("write-tree");
@@ -896,8 +902,11 @@ function isAncestor(g: PushGit, commit: string, of: string): boolean {
   }
 }
 
-/** How many separate branches one run may leave for one branch: slots 1 to 10. */
-const WIP_REF_SLOTS = 10;
+/**
+ * How many separate branches one run may leave for one branch: slots 1 to 50.
+ * Work left between two agent calls takes one each time (maxRuns is 24).
+ */
+const WIP_REF_SLOTS = 50;
 
 /**
  * The run's separate branch for `commit`: the first of its names origin has
@@ -932,35 +941,54 @@ function freeWipRef(g: PushGit, o: WipOptions, commit: string): { ref: string; t
  * `pushed: true` with no `ref` means there was nothing to push.
  */
 export async function pushWip(o: WipOptions): Promise<WipResult> {
-  const none = (reason: string): WipResult => ({
-    pushed: false,
-    commit: null,
-    ref: null,
-    reason,
-    leftOut: false,
-  });
   const running = await agentNotStopped(o);
   if (running !== undefined)
-    return none(
+    return notPushed(
       `the agent's container is not known to be stopped (${running}), so its clone was not read`,
     );
+  try {
+    return tryPush(o);
+  } catch (e) {
+    // A stop takes the files alone. When it cannot, the commits origin lacks
+    // still go, to the run's separate branch. Host mode keeps them where they are.
+    if (!(e instanceof FilesRefused) || o.separateRef || o.trustedWorktree) return endOf(o, e);
+    try {
+      return tryPush({ ...o, separateRef: true, backup: o.backup ?? "run-end" });
+    } catch (again) {
+      return endOf(o, again);
+    }
+  }
+}
+
+const notPushed = (reason: string): WipResult => ({
+  pushed: false,
+  commit: null,
+  ref: null,
+  reason,
+  leftOut: false,
+});
+
+function tryPush(o: WipOptions): WipResult {
   const temp = mkdtempSync(join(tmpdir(), "sandcastle-wip-"));
   try {
     return pushFrom(o, temp);
-  } catch (e) {
-    if (e instanceof NothingToPush)
-      return {
-        pushed: true,
-        commit: null,
-        ref: null,
-        reason: e.leftOut,
-        leftOut: e.leftOut !== null,
-      };
-    if (e instanceof WipRefused) return none(e.message);
-    return none(`could not commit the work of ${o.branch}: ${firstLine(e)}`);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+}
+
+/** The result of a push that ended with an error. */
+function endOf(o: WipOptions, e: unknown): WipResult {
+  if (e instanceof NothingToPush)
+    return {
+      pushed: true,
+      commit: null,
+      ref: null,
+      reason: e.leftOut,
+      leftOut: e.leftOut !== null,
+    };
+  if (e instanceof WipRefused) return notPushed(e.message);
+  return notPushed(`could not commit the work of ${o.branch}: ${firstLine(e)}`);
 }
 
 /** The worktree, when there is one of its own. */
@@ -987,9 +1015,7 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   const chosen = chooseParent(g, o, base, tip);
   const parent = chosen.parent;
   const onBranch = chosen.onBranch && o.separateRef !== true;
-  const made: Made = worktree
-    ? commitWorktree(g, o, worktree, parent)
-    : { commit: parent, leftOut: null };
+  const made = takeFiles(g, o, worktree, parent, unpushed);
   const worth = worthPushing(g, o, made, parent, tip, onBranch, unpushed);
   const { leftOut } = made;
   const dirty = worth !== parent;
@@ -1008,6 +1034,24 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   if (!(dirty && worktree && o.trustedWorktree === true && onBranch)) return result;
   const behind = followPushed(g, o, worktree, commit, parent as string);
   return behind === undefined ? result : { ...result, reason: joinReasons(leftOut, behind) };
+}
+
+/** The worktree's files on `parent`. Files that cannot be taken never hold the left commits back. */
+function takeFiles(
+  g: PushGit,
+  o: WipOptions,
+  worktree: string | undefined,
+  parent: string | undefined,
+  unpushed: Unpushed,
+): Made {
+  if (!worktree) return { commit: parent, leftOut: null };
+  try {
+    return commitWorktree(g, o, worktree, parent);
+  } catch (e) {
+    if (unpushed.count === 0) throw e;
+    const why = e instanceof WipRefused ? e.message : firstLine(e);
+    return { commit: parent, leftOut: `the uncommitted files are not in it: ${why}` };
+  }
 }
 
 /** The backup's own commit when nothing was uncommitted: it carries the trailer. */
@@ -1054,8 +1098,19 @@ function pushCommit(
     const lease = onBranch ? [] : [`--force-with-lease=refs/heads/${ref}:`];
     g.remote("push", "--quiet", ...lease, g.url, `${commit}:refs/heads/${ref}`);
   } catch (e) {
-    throw new WipRefused(`git push of ${ref} failed: ${firstLine(e)}`);
+    throw new WipRefused(`git push of ${ref} failed: ${pushRefusal(e)}`);
   }
+}
+
+/** Why origin refused a push. GitHub says it anywhere in what git prints. */
+function pushRefusal(e: unknown): string {
+  const said = String((e as { stderr?: unknown }).stderr ?? "");
+  const refusal = said.split("\n").find((line) => /refusing to allow/i.test(line));
+  if (!refusal) return firstLine(e);
+  const why = /workflow/i.test(refusal)
+    ? " (the work changes a workflow file, and the harness's token never may change .github/workflows)"
+    : "";
+  return `${refusal.trim()}${why}`;
 }
 
 const joinReasons = (...reasons: (string | null)[]): string =>

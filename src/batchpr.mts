@@ -300,23 +300,24 @@ export function dropFalseClosesOfBatchPr(
 
 /**
  * Whether the PR changes no file. A merge pass merges what is ready, and an
- * empty PR would close its issues with nothing done for them. False when gh
- * could not tell.
+ * empty PR would close its issues with nothing done for them. Undefined when
+ * the PR changes files; without GitHub's answer it is not marked either.
  */
-export function prIsEmpty(gh: Gh, pr: number): boolean {
+export function notReadyReason(gh: Gh, pr: number): string | undefined {
+  let files: number;
   try {
-    return (
-      gh(["pr", "view", String(pr), "--json", "changedFiles", "--jq", ".changedFiles"]).trim() ===
-      "0"
-    );
+    const view = ["pr", "view", String(pr), "--json", "changedFiles", "--jq", ".changedFiles"];
+    files = Number.parseInt(gh(view).trim(), 10);
   } catch {
-    return false;
+    files = Number.NaN;
   }
+  if (Number.isNaN(files)) return "GitHub did not say what it changes";
+  return files === 0 ? "it changes no file" : undefined;
 }
 
 /**
  * Marks a draft that closes at least one issue ready for review; true when
- * it did. Throws for a PR that changes no file. With `label`, only a draft that carries it: a resumed PR is the
+ * it did. Throws for a PR that changes no file or whose changes are not known. With `label`, only a draft that carries it: a resumed PR is the
  * batch's own only when it has the agent label. An agent explaining that it
  * left an issue open writes `Closes #<n>` in that very sentence, which made an
  * empty PR ready and closed the unfinished issue on merge, so the closing
@@ -332,7 +333,8 @@ export function markBatchPrReady(gh: Gh, pr: number, label?: string): boolean {
   if (label !== undefined && !(view.labels ?? []).some((l) => l.name === label)) return false;
   const body = dropFalseCloses(gh, pr, view.body ?? "");
   if (!view.isDraft || !/\bcloses\s+#\d+/i.test(body)) return false;
-  if (prIsEmpty(gh, pr)) throw new Error("it changes no file");
+  const reason = notReadyReason(gh, pr);
+  if (reason) throw new Error(reason);
   gh(["pr", "ready", String(pr)]);
   return true;
 }

@@ -190,7 +190,7 @@ The decision is in [ADR-0001](docs/adr/0001-repo-jen-v-interaktivni-session.md).
 | `maxHours` | unset | Wall-clock cap in hours from start; `maxRuns` caps attempts, this caps time (failure backoffs count). The loop stops with a `stopped` notification before a run or a backoff that would end past the deadline. A usage limit wait never stops it: after the reset the deadline starts again. `SANDCASTLE_MAX_HOURS` overrides |
 | `idleTimeoutSeconds` | `1800` | Agent idle timeout (long for repos whose first build is quiet for minutes) |
 | `callTimeoutMinutes` | `180` | Wall-clock cap on one agent call (an iteration, a review, a fix round, a plan), for a call that keeps talking and so never meets `idleTimeoutSeconds`. The call is ended and counts as a failed call, never as an account limit; what it left is kept (see Work an agent call left) |
-| `accountWaitMinutes` | `15` | With every account out, a numbered run waits for the nearest reset when it is at most this far away; further away it saves its work and ends with outcome `account-limit`. A loop without a run id always waits — see Claude accounts and limits |
+| `accountWaitMinutes` | `15` | With every account out, a numbered run waits for the nearest reset when it is at most this far away; further away it saves its work and ends with outcome `account-limit`, as long as the theme still has a workable issue. A loop without a run id always waits — see Claude accounts and limits |
 | `autoCompactWindow` | `750000` | Context size in tokens at which Claude Code compacts (at least 100000; the model's window when that is smaller), written into the agent's settings.json. A value of 1 to 99 from an older config is read as the percentage of a 1M window left and converted (`25` is `750000`) — see Context budget |
 | `sandboxSetup` | `[]` | Commands run in the container after `gh auth setup-git`, one after another; the first failure stops the run (dependencies, placeholders) |
 | `sandboxEnv` | `{}` | Non-secret env for the container; keys that look like secrets are refused (those go in `keychain.sandboxSecrets`) |
@@ -603,7 +603,8 @@ from another branch belongs to another run.
 
 With `when: "issue"` a finished issue starts a review only when the batch has
 a commit of its own that is not on `mainBranch`. Neither a review nor a fix
-round runs over a batch without any change.
+round runs over a batch without any change; PRs of the loop from other
+branches are reviewed all the same.
 
 A PR is not reviewed again while it has the head commit of the last finished
 review. When this holds for every PR under review, the phase is skipped: the
@@ -1229,8 +1230,9 @@ run labelled as blocked, and `blockFailed`, the ones it could not label.
 `account-limit` (from 0.40.0) means every Claude account was out and none
 came back within `accountWaitMinutes`: `resumeAt` is when the first one does
 (ISO time, `null` for every other outcome), `fault` is `null`, no issue is
-labelled as blocked and a draft PR stays an open draft. A `run` on the same
-theme after `resumeAt` goes on with the saved work
+labelled as blocked and a draft PR stays an open draft. The theme still has a
+workable issue, so `themes` lists it and a `run` on it after `resumeAt` goes
+on with the saved work
 (`fixtures/contract/status-account-limit.json`). `reviewSkipped` says why the
 run's last review phase was skipped, `null` when it was not (see Review
 phase).
@@ -1344,8 +1346,8 @@ container could write the run's clone, its git config included, so:
   never read;
 - git never enters a git dir nested in the worktree: a worktree that holds
   a `.git` file or directory anywhere below its root (a repo the agent made,
-  a submodule checkout, a `.git` file pointing elsewhere) is not pushed at
-  all and `wip.reason` names it. A gitlink the branch already has stays as
+  a submodule checkout, a `.git` file pointing elsewhere) is left out as a
+  whole and `wip.reason` names it. A gitlink the branch already has stays as
   it is and nothing under its path is added; `wip.reason` says what was
   left out and `wip.leftOut` is true;
 - every git call gets an environment built from a short list (`PATH`,
@@ -1360,19 +1362,25 @@ container could write the run's clone, its git config included, so:
   deleted, the sha is not known, or in host mode origin is not an ancestor)
   it goes to a branch of its own, `sandcastle-wip/<run id>/<slot>/<branch>`,
   and `wip.ref` names it: nothing anybody else pushed is undone and no
-  deleted branch is made again. The slot is the first of 1 to 10 that origin
+  deleted branch is made again. The slot is the first of 1 to 50 that origin
   has nothing at (or already has this commit at); it is pushed only while
   origin still has nothing there, so nothing earlier is ever replaced, and
-  when all ten are taken nothing is pushed. Commits the agent made and did not
-  push are not read as commits: their files are in the worktree and go in
+  when all of them are taken nothing is pushed. Commits the agent made and did
+  not push are not read as commits: their files are in the worktree and go in
   the one commit. It goes to the URL of the host repo's `origin`;
 - a link is committed as a link; more than 5,000 changed files, a file over
-  50 MiB or more than 200 MiB in all is not pushed at all, and `wip.reason`
-  says which limit;
+  50 MiB or more than 200 MiB in all leaves the worktree out as a whole, and
+  `wip.reason` says which limit;
+- a worktree that is left out never holds back commits origin lacks: they go
+  to `sandcastle-wip/<run id>/<slot>/<branch>` as they are, `wip.leftOut` is
+  true and `wip.reason` says what is missing. Without such commits nothing is
+  pushed;
 - a run whose worktree is gone (the agent's call had ended and the worktree
   was clean) has nothing uncommitted: nothing is pushed when the clone's
-  branch is what origin has; when the clone has commits origin lacks they
-  are not read, nothing is pushed and the folder is kept;
+  branch is what origin has; commits origin lacks go to the separate branch;
+- a push GitHub refuses because the work changes a file in
+  `.github/workflows` pushes nothing, and `wip.reason` says so: the harness's
+  token never has that permission;
 - no branch is made on origin when there is nothing to push.
 
 In host mode there is no container: the local branch stays the parent, so
@@ -1412,25 +1420,36 @@ ends as it would have.
 
 In docker mode the saved work is picked up again:
 
-- A run that ended with `account-limit` marks its backup with the trailer
-  `Sandcastle-Backup: account-limit`. The next numbered run on the theme lays
-  the latest one back into its clone before the first agent call: commits go
-  on the batch branch, everything else into the worktree, uncommitted. The
-  prompt tells the agent about it, and that it has not passed the gate.
-  Backups made for any other reason stay for a person to look at.
-- An agent call that failed in the middle of a run (`callTimeoutMinutes`, a
-  crashed container) has its work saved before the clone is made anew and
-  laid back for the next call. A loop without a run id does this after
-  `callTimeoutMinutes` alone.
+- The next numbered run on the theme lays the latest backup of the branch
+  (the highest run number, then the highest slot) back into its clone before
+  the first agent call: commits go on the batch branch, everything else into
+  the worktree, uncommitted. The prompt tells the agent about it, and that it
+  has not passed the gate. What the backup was made for makes no difference;
+  the trailer `Sandcastle-Backup` (`account-limit`, `run-end`,
+  `interrupted-call`) only tells a reader. An older backup is never laid back
+  in place of the latest one; the log names it.
+- Within a numbered run, what an agent call left in the clone, uncommitted or
+  not pushed, is saved before the clone is made anew and laid back for the
+  next call, also when the call ended without an error. A loop without a run
+  id does this after `callTimeoutMinutes` alone. When the run ends before
+  that next call, `wip.ref` or `wip.reason` names the branch.
+- When that work cannot be saved whole, the clone is not made anew: a push
+  that fails is tried three times, a minute apart, then the run ends as
+  `failed` with `fault: environment` and the path of the kept work in
+  `reason`. Files left out of the push (see above) end the run at once.
 - The backup is taken only when its last commit is the harness's and every
   push to its branch on GitHub's record is the agent's own account's. No
   hook, filter or merge driver of the machine runs over it.
 - Work that collides with what the branch has now is not laid back, nor is
   anything that cannot be checked: the log says why, the branch stays and the
   run goes on without it.
-- The harness deletes the backup branch once origin's batch branch has the
-  work: nothing is left in the clone, the restored commits are on origin, and
-  after uncommitted work was restored the run made commits of its own.
+- At the end of the run the harness deletes a backup it had laid back only
+  when origin's batch branch holds it: every file change of the backup, with
+  exactly that content, is in the branch's commits. Without that proof (the
+  agent changed the work further, or dropped it) the backup stays. When
+  nothing is left in the clone either, a commit with
+  `Sandcastle-Backup: taken-over` goes on top of it and no later run lays it
+  back; remove such a branch by hand when it is not needed.
 
 The trailer decides only that work is laid into the worktree. The gate, the
 review and marking a PR ready take no notice of it.
@@ -1445,8 +1464,11 @@ how full the account's subscription windows are and whether the call bills
 as extra usage; the supervisor reads that report from the agent's stream:
 
 - A call that bills as extra usage, or whose account is out (`rejected`), is
-  aborted at once. A run that fails with a limit message (usage, session,
-  rate or monthly spend limit) counts the same.
+  aborted at once. A run that fails with a message about the account's limit
+  (usage, session or monthly spend limit, or a reset time) counts the same.
+- A 429, "rate limit" or "overloaded" that says nothing about the account is a
+  busy API: the account is set aside for 5 minutes, then 10, 20, 40, 80 and
+  160, and the run never ends as `account-limit` for it.
 - The account is set aside until its window resets (the reset the stream or
   the message names, plus five minutes; 30 minutes when neither names one; a
   reset more than six hours away is looked at again after six hours).
@@ -1465,7 +1487,11 @@ as extra usage; the supervisor reads that report from the agent's stream:
   (15) away. Further away, in any phase, it saves its work on GitHub, ends
   with outcome `account-limit` and `resumeAt`, and frees its place on the
   machine (see Dispatcher commands and Work an agent call left). The exit
-  code is 0 and `notify` gets `stopped`.
+  code is 0 and `notify` gets `stopped`. This takes an issue of the theme
+  that is still workable. When the agent has closed the last one (as a rule
+  in the review and fix phases), or the backlog cannot be read, no other run
+  would be started for the theme and its PR would stay an unreviewed draft:
+  the run waits for the reset, holds its place and finishes the work.
 - An account whose token Claude rejects is dropped for the rest of the loop
   when another one is left; with none left the loop stops.
 - Seven waits in a row without an agent call finishing stop the loop: that

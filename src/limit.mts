@@ -23,6 +23,23 @@ export function isLimitError(text: string): boolean {
   return LIMIT_PATTERNS.some((re) => re.test(text));
 }
 
+// An error that is about the account: its subscription window or its spend
+// limit. A bare 429, "rate limit" or "overloaded" is not: the API turned one
+// request away, and the account may serve the next.
+const ACCOUNT_LIMIT_PATTERNS = [
+  /usage limit/i,
+  /(?<!rate.?)limit reached/i,
+  /limit will reset/i,
+  /session limit/i,
+  /spend(?:ing)? limit/i,
+  /resets?\s+(?:at\s+)?\d{1,2}(?::\d{2}|\s*(?:am|pm))/i,
+];
+
+/** Whether a limit error says that the account is out, not just that the API is busy. */
+export function namesAccountLimit(text: string): boolean {
+  return ACCOUNT_LIMIT_PATTERNS.some((re) => re.test(text));
+}
+
 const AUTH_PATTERNS = [
   // Bare 401 would also match a line number in a stack trace.
   /\b(?:error|status|http)[: ]+401\b/i,

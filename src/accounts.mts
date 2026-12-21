@@ -44,6 +44,8 @@ export interface Account {
   resetsAt?: number;
   /** Why it is out, for the log. */
   reason?: string;
+  /** Set aside for a short while because the API was busy; nothing said the account is out. */
+  busy?: boolean;
   /** The latest rate-limit state its stream reported. */
   info?: RateLimitInfo;
   /** Epoch ms at which `info` was read from the stream. */
@@ -223,7 +225,14 @@ export class AccountPool {
     return this.accounts.length;
   }
 
-  exhaust(account: Account, until: number, reason: string, resetsAt: number = until): void {
+  exhaust(
+    account: Account,
+    until: number,
+    reason: string,
+    resetsAt: number = until,
+    busy = false,
+  ): void {
+    account.busy = busy;
     account.exhaustedUntil = until;
     account.resetsAt = resetsAt;
     account.reason = reason;
@@ -237,6 +246,7 @@ export class AccountPool {
   /** Back in after a wait for its reset: the clock alone is not trusted to say so. */
   release(account: Account): void {
     account.exhaustedUntil = 0;
+    account.busy = undefined;
     account.resetsAt = undefined;
     account.reason = undefined;
     account.info = undefined;
@@ -247,6 +257,11 @@ export class AccountPool {
   nearestReset(): number {
     const live = this.accounts.filter((account) => !account.disabled);
     return Math.min(...live.map((account) => account.resetsAt ?? account.exhaustedUntil));
+  }
+
+  /** Whether one of the accounts is only set aside because the API was busy. */
+  someBusy(): boolean {
+    return this.accounts.some((account) => !account.disabled && account.busy === true);
   }
 
   /**
