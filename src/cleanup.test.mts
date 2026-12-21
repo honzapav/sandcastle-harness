@@ -646,6 +646,51 @@ test("cleanup --orphans after a reboot clears every numbered run of the repo and
   assert.deepEqual(await cleanupOrphans("shop", s.deps), { runs: [], dockerUnavailable: false });
 });
 
+test("cleanup --orphans keeps the clone of a run whose work is not all on origin, out of the run's folder", async () => {
+  for (const [name, wip, kept] of [
+    ["not pushed", { pushed: false, ref: null, leftOut: false }, true],
+    ["pushed in part", { pushed: true, ref: "sandcastle-wip/r7/1/b", leftOut: true }, true],
+    ["pushed", { pushed: true, ref: "sandcastle-wip/r7/1/b", leftOut: false }, false],
+    ["nothing left", null, false],
+  ] as const) {
+    const s = setup();
+    await leaveRun(s, "shop", "r7");
+    const clone = join(s.root, ".sandcastle", "runs", "r7", "agent-repo");
+    mkdirSync(clone, { recursive: true });
+    writeFileSync(join(clone, "work.txt"), "work\n");
+    const records = join(s.root, ".sandcastle", "logs", "runs", "r7");
+    mkdirSync(records, { recursive: true });
+    writeFileSync(join(records, "result.json"), JSON.stringify({ schema: 1, runId: "r7", wip }));
+
+    const [result] = (await cleanupOrphans("shop", s.deps)).runs;
+
+    // The run itself is clean: the Dispatcher starts the next one.
+    assert.deepEqual(result?.left, [], name);
+    assert.deepEqual(result?.skipped, [], name);
+    assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r7")), false, name);
+    const moved = join(s.root, ".sandcastle", "runs", "kept", "r7", "work.txt");
+    assert.equal(existsSync(moved), kept, name);
+    assert.equal(
+      result?.removed.some((line) => line.includes(".sandcastle/runs/kept/r7")),
+      kept,
+      name,
+    );
+    assert.deepEqual((await cleanupOrphans("shop", s.deps)).runs, [], name);
+  }
+});
+
+test("cleanup --run removes the folder also when the run's work is not on origin", async () => {
+  const s = setup();
+  await leaveRun(s, "shop", "r7");
+  mkdirSync(join(s.root, ".sandcastle", "runs", "r7", "agent-repo"), { recursive: true });
+  const records = join(s.root, ".sandcastle", "logs", "runs", "r7");
+  mkdirSync(records, { recursive: true });
+  writeFileSync(join(records, "result.json"), JSON.stringify({ wip: { pushed: false } }));
+  await cleanupRun("shop", "r7", s.deps);
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "kept")), false);
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r7")), false);
+});
+
 test("cleanup of r0 on request removes its labelled network and proxy and never the .sandcastle directory", async () => {
   const s = setup({ perRunDatabase: false });
   const run = await leaveRun(s, "shop", "r0");

@@ -86,7 +86,7 @@ export interface WipResult {
   /** True also when there was nothing to push (`ref` is null then). */
   pushed: boolean;
   commit: string | null;
-  /** The branch on origin that took the work: the run's branch, or `sandcastle-wip/<run>/<slot>/<branch>` (slots 1 to 10, the first free one) when origin's branch had moved or is gone, or the work's base is not known. */
+  /** The branch on origin that took the work: the run's branch, or `sandcastle-wip/<run>/<slot>/<branch>` (slots 1 to 50, the first free one) when origin's branch had moved or is gone, or the work's base is not known. */
   ref: string | null;
   /** Why nothing was pushed; with `pushed`, what was left out or what went wrong after the push. */
   reason: string | null;

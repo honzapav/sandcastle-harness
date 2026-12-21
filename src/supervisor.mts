@@ -140,7 +140,7 @@ import {
   restoreEarlierRun,
 } from "./restore.mts";
 import { ReviewRecords } from "./review-record.mts";
-import { runPaths } from "./run-dir.mts";
+import { KEPT_DIR, runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId, RUN_ID_ENV } from "./run-id.mts";
 import { DB_NAME_ENV, DB_PORT_ENV, expandRunEnv, runEnvFrom } from "./run-ports.mts";
 import {
@@ -1435,7 +1435,7 @@ export async function runSupervisor(
   async function endKeepingClone({ reason }: WipResult): Promise<never> {
     const worktree = worktreeOf(runClone, branch);
     const kept = existsSync(worktree) ? worktree : runClone;
-    const end = `stopped, the work in the run's clone could not be saved whole (${secretFree(reason ?? "no reason given")}); it is kept in ${kept}`;
+    const end = `stopped, the work in the run's clone could not be saved whole (${secretFree(reason ?? "no reason given")}); it is kept in ${kept}${report.active ? `, and in ${KEPT_DIR}/${paths.runId} once \`cleanup --orphans\` ran` : ""}`;
     const message = `The run ends before its clone is made anew: ${end}.`;
     log(message);
     await notifier.send("stopped", message, lastRunId);

@@ -21,6 +21,8 @@ import { DEFAULT_RUN_ID, parseRunId, RunIdError } from "./run-id.mts";
 
 /** Directory of the numbered runs, relative to the shared clone. */
 export const RUNS_DIR = `${SANDCASTLE_DIR}/runs`;
+/** Clones the orphans' cleanup kept because work in them is not on origin, one folder per run id. */
+export const KEPT_DIR = `${RUNS_DIR}/kept`;
 
 export interface RunPaths {
   runId: string;

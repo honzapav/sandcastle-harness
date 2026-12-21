@@ -1047,6 +1047,13 @@ not reachable, a failed `hostPostStop`; the folder then stays and the next
 call tries again) and what was `skipped`. A second call on a clean run
 removes nothing and succeeds.
 
+`cleanup --orphans` does not delete work that is on this machine alone: when
+`result.json` says that the run's work did not get to origin, or not all of
+it (`wip.pushed: false` or `wip.leftOut: true`), the run's clone is moved to
+`.sandcastle/runs/kept/<run id>` and named in `removed`. Nothing removes that
+folder; delete it once the work was looked at. `cleanup --run <id>` deletes
+the clone with the run's folder.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | nothing of the run or runs is left and nothing was refused |
@@ -1436,7 +1443,7 @@ In docker mode the saved work is picked up again:
 - When that work cannot be saved whole, the clone is not made anew: a push
   that fails is tried three times, a minute apart, then the run ends as
   `failed` with `fault: environment` and the path of the kept work in
-  `reason`. Files left out of the push (see above) end the run at once.
+  `reason` (`cleanup --orphans` keeps it, see Cleanup). Files left out of the push (see above) end the run at once.
 - The backup is taken only when its last commit is the harness's and every
   push to its branch on GitHub's record is the agent's own account's. No
   hook, filter or merge driver of the machine runs over it.
