@@ -312,7 +312,9 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
   const relayLog = options.log ?? ((line: string) => console.error(line));
   let relay: HostRelay | undefined;
   // The proxy's address on the bridge: the only source the relay passes on.
-  // A replaced proxy container may get another one, so it is read on each start.
+  // Cleared before the proxy is removed and while it is not running, so a
+  // container that gets the address after it is never let through; read again
+  // once a new proxy is running.
   let proxyAddress: string | undefined;
   const readProxyAddress = (): void => {
     const address = attempt([
@@ -342,6 +344,17 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
       bind: gateway,
       ports: hostPorts,
       source: () => proxyAddress,
+      // The proxy may have ended since it was last seen, and another
+      // container got its address: each connection asks docker again.
+      verify: async (address) => {
+        const seen = await (options.dockerAsync ?? defaultDockerAsync)([
+          "inspect",
+          "--format",
+          "{{.State.Running}} {{.NetworkSettings.Networks.bridge.IPAddress}}",
+          container,
+        ]).catch(() => "");
+        return seen.trim() === `true ${address}`;
+      },
       log: relayLog,
     });
   };
@@ -356,6 +369,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
       else if (options.requireLabels) assertOwnNetwork(existing);
       if (started && attempt(["inspect", "--format", "{{.State.Running}}", container]) === "true")
         return;
+      proxyAddress = undefined;
       attempt(["rm", "-f", container]);
       mkdirSync(dirname(logPath), { recursive: true });
       // Docker Desktop names the host host.docker.internal on its own; Linux
@@ -411,6 +425,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
       throw new Error(`egress proxy ${container} did not start; see docker logs ${container}`);
     },
     stop() {
+      proxyAddress = undefined;
       relay?.stop();
       relay = undefined;
       attempt(["rm", "-f", container]);

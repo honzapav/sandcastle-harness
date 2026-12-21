@@ -31,6 +31,12 @@ export interface HostRelayOptions {
    * the bridge, read again whenever the proxy starts. Undefined: none.
    */
   source: () => string | undefined;
+  /**
+   * Checked for each connection from `source` before it is passed on: is the
+   * address still the running proxy's? False closes the connection. Default:
+   * no check.
+   */
+  verify?: (address: string) => Promise<boolean>;
   log: (line: string) => void;
 }
 
@@ -59,11 +65,28 @@ export function startHostRelay(options: HostRelayOptions): HostRelay {
         );
         return;
       }
-      const upstream = net.connect(targetPort(port), target);
-      client.pipe(upstream);
-      upstream.pipe(client);
-      upstream.on("error", () => client.destroy());
-      client.on("error", () => upstream.destroy());
+      const passOn = (): void => {
+        const upstream = net.connect(targetPort(port), target);
+        client.pipe(upstream);
+        upstream.pipe(client);
+        upstream.on("error", () => client.destroy());
+        client.on("error", () => upstream.destroy());
+      };
+      if (options.verify === undefined) return passOn();
+      // Held until the check answers; what the client sends meanwhile waits.
+      client.pause();
+      client.on("error", () => client.destroy());
+      options.verify(from).then(
+        (ok) => {
+          if (ok && !client.destroyed) return passOn();
+          client.destroy();
+          if (!ok)
+            options.log(
+              `Egress: host port ${port}: connection from ${from} closed; the address is no longer the running egress proxy's.`,
+            );
+        },
+        () => client.destroy(),
+      );
     });
     server.on("error", (e: NodeJS.ErrnoException) => {
       if (e.code === "EADDRINUSE")

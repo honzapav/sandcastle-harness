@@ -87,6 +87,49 @@ test("a connection from any address but the egress proxy's is closed and not pas
   assert.match(lines[1] ?? "", /only the egress proxy \(address not known\)/);
 });
 
+test("a connection from the proxy's address waits for the check that it is still the running proxy's", async () => {
+  let passedOn = 0;
+  const echo = net.createServer((socket) => {
+    passedOn++;
+    socket.pipe(socket);
+  });
+  const target = await listen(echo);
+  const port = await freePort();
+  const lines: string[] = [];
+  for (const ok of [false, true]) {
+    const relay = startHostRelay({
+      bind: "127.0.0.1",
+      ports: [port],
+      targetPort: () => target,
+      source: () => "127.0.0.1",
+      verify: async (address) => {
+        assert.equal(address, "127.0.0.1");
+        await new Promise((r) => setTimeout(r, 20));
+        return ok;
+      },
+      log: (l) => lines.push(l),
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 50));
+      const client = net.connect(port, "127.0.0.1");
+      client.on("error", () => {});
+      await once(client, "connect");
+      // Sent before the check answers: passed on after it, or never.
+      client.write("ping");
+      if (ok) {
+        const [data] = await once(client, "data");
+        assert.equal(String(data), "ping");
+        client.destroy();
+      } else await once(client, "close");
+    } finally {
+      relay.stop();
+    }
+  }
+  echo.close();
+  assert.equal(passedOn, 1);
+  assert.match(lines.join("\n"), /no longer the running egress proxy's/);
+});
+
 test("a port already open on the address is left alone and said so", async () => {
   const taken = net.createServer();
   const port = await listen(taken);
@@ -180,6 +223,49 @@ test("with host ports the runtime relays them from the host-gateway address once
   assert.ok(calls.some((c) => c[0] === "exec" && c[1] === "sandcastle-egress-proxy-p"));
   runtime.stop();
   assert.equal(stopped, 1);
+});
+
+test("the proxy's address admits nothing from before the proxy is removed until a new one runs, and each connection asks docker", async () => {
+  let source: () => string | undefined = () => "unset";
+  let verify: ((address: string) => Promise<boolean>) | undefined;
+  const atRemoval: (string | undefined)[] = [];
+  const base = proxyDocker("172.17.0.1", [], ["172.17.0.2", "172.17.0.5"]);
+  let running = "true 172.17.0.2";
+  const runtime = createEgressRuntime({
+    project: "p",
+    image: "i",
+    repoRoot: mkdtempSync(join(tmpdir(), "relay-")),
+    allow: [],
+    hostPorts: [21000],
+    relay: true,
+    docker: (args) => {
+      if (args[0] === "rm") atRemoval.push(source());
+      return base(args);
+    },
+    dockerAsync: async (args) => {
+      assert.deepEqual(args.slice(0, 2), ["inspect", "--format"]);
+      return running;
+    },
+    startRelay: (o) => {
+      source = o.source;
+      verify = o.verify;
+      return { stop: () => {} };
+    },
+    pause: () => {},
+  });
+  runtime.ensure();
+  assert.equal(await verify?.("172.17.0.2"), true);
+  // The proxy ended and another container holds its address.
+  running = "false 172.17.0.2";
+  assert.equal(await verify?.("172.17.0.2"), false);
+  running = "true 172.17.0.9";
+  assert.equal(await verify?.("172.17.0.2"), false);
+  runtime.ensure();
+  assert.equal(source(), "172.17.0.5");
+  runtime.stop();
+  assert.equal(source(), undefined);
+  // First start: no relay yet. Restart and stop: the address was cleared first.
+  assert.deepEqual(atRemoval, ["unset", undefined, undefined]);
 });
 
 test("without a readable gateway, or with the relay off, nothing is relayed", () => {
