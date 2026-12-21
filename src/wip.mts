@@ -19,6 +19,7 @@ import {
   dockerExec,
   networkContainers,
 } from "./cleanup.mts";
+import { batchOwnCommits } from "./own-commits.mts";
 import type { WipResult } from "./run-result.mts";
 
 // A run that is stopped (`stop --run <id> --json`) leaves no work behind on
@@ -44,6 +45,10 @@ import type { WipResult } from "./run-result.mts";
 //   files. Only when that commit is still origin's tip does the work go to
 //   the branch itself; otherwise it goes to a branch of its own
 //   (`sandcastle-wip/<run>/<slot>/<branch>`), so nothing anybody pushed is undone.
+// - Commits of the clone that origin lacks are taken over only at a run's end
+//   (`separateRef`), as objects: the clone's object files, with no link and no
+//   alternates among them, are read by a git dir of the host's own, and git
+//   checks each commit, tree and file it fetches from there.
 
 const GIT_TIMEOUT_MS = 120_000;
 
@@ -114,6 +119,14 @@ export function leftWorkMessage(commitPrefix: string, runId: string): string {
   return `${commitPrefix}: uncommitted work run ${runId} left, not through the gate`;
 }
 
+/**
+ * What a backup branch was made for, as a trailer of its last commit. It only
+ * says what a later run may put back into its worktree. Whoever can push can
+ * write it, so nothing about the gate, a review or a PR follows from it.
+ */
+export type BackupKind = "account-limit" | "interrupted-call";
+export const BACKUP_TRAILER = "Sandcastle-Backup";
+
 /** The run's clone, by the paths a container may mount it by. */
 export function cloneDirs(clone: string): string[] {
   try {
@@ -163,12 +176,18 @@ export interface WipOptions {
   /** Host mode: no container wrote the worktree; its branch and index are moved to the pushed commit. */
   trustedWorktree?: boolean;
   /**
-   * Only what the worktree holds uncommitted, and only to the run's separate
-   * branch (`sandcastle-wip/...`), never to `branch`: work the gate did not
-   * pass, kept so it is not lost with the machine. Nothing when the worktree
-   * is clean or gone.
+   * Only to the run's separate branch (`sandcastle-wip/...`), never to
+   * `branch`: what the worktree holds uncommitted, not passed by the gate,
+   * and the batch's own commits that `branch` on origin lacks, kept so they
+   * are not lost with the machine. Nothing when there is neither.
    */
   separateRef?: boolean;
+  /**
+   * With `separateRef`: why the backup is made. The branch then always ends
+   * with a commit of the harness that says so (BACKUP_TRAILER), an empty one
+   * when nothing was uncommitted.
+   */
+  backup?: BackupKind;
   limits?: Partial<WipLimits>;
   env?: NodeJS.ProcessEnv;
   /** For tests: called between the commit and the push. */
@@ -409,6 +428,8 @@ interface PushGit {
   hostEnv: NodeJS.ProcessEnv;
   gitDir: string;
   url: string;
+  /** An empty git dir next to the push's own that reads the objects in `dirs` too. */
+  reader(dirs: string[]): string;
 }
 
 /** Whether the push's git dir has the commit (its own objects or the host's). */
@@ -474,13 +495,17 @@ function pushGit(o: WipOptions, temp: string): PushGit {
   mkdirSync(join(temp, "home"));
   const localEnv = localGitEnv(from, temp);
   const remoteEnv: NodeJS.ProcessEnv = { ...localEnv, ...pick(from, REMOTE_ENV) };
-  runGit(
-    ["init", "--quiet", "--bare", `--object-format=${format}`, "--initial-branch=wip", gitDir],
-    temp,
-    localEnv,
-  );
-  mkdirSync(join(gitDir, "objects", "info"), { recursive: true });
-  writeFileSync(join(gitDir, "objects", "info", "alternates"), `${hostObjects}\n`);
+  const emptyGitDir = (dir: string, alternates: string[]): string => {
+    runGit(
+      ["init", "--quiet", "--bare", `--object-format=${format}`, "--initial-branch=wip", dir],
+      temp,
+      localEnv,
+    );
+    mkdirSync(join(dir, "objects", "info"), { recursive: true });
+    writeFileSync(join(dir, "objects", "info", "alternates"), `${alternates.join("\n")}\n`);
+    return dir;
+  };
+  emptyGitDir(gitDir, [hostObjects]);
   return {
     exec: runGit,
     host,
@@ -501,6 +526,8 @@ function pushGit(o: WipOptions, temp: string): PushGit {
     hostEnv,
     gitDir,
     url,
+    reader: (dirs) =>
+      emptyGitDir(join(temp, "reader"), [hostObjects, join(gitDir, "objects"), ...dirs]),
   };
 }
 
@@ -546,6 +573,102 @@ function workBase(
   throw new WipRefused(
     `the run has no worktree of ${o.branch} and its clone has commits origin lacks; commits in the agent's clone are not read`,
   );
+}
+
+// ---- Commits origin lacks (separateRef). ----
+
+/** Commits of the batch's own that origin's branch lacks, and why they could not be taken over. */
+interface Unpushed {
+  count: number;
+  unread?: string;
+}
+
+/** Where a run's left work stands on: like workBase, but commits without a worktree are kept too. */
+function leftBase(
+  g: PushGit,
+  o: WipOptions,
+  worktree: string | undefined,
+  tip: string | undefined,
+): string | undefined {
+  if (o.trustedWorktree === true || worktree) return workBase(g, o, worktree, tip);
+  const local = cloneRef(join(o.repo, ".git"), `refs/heads/${o.branch}`);
+  if (local === "absent" || (local !== undefined && local === tip)) throw new NothingToPush();
+  if (local === undefined)
+    throw new WipRefused(`branch ${o.branch} of the run's clone could not be read`);
+  return local;
+}
+
+/** Brings the left commits into the push's git dir and counts the batch's own among them. */
+function takeUnpushed(
+  g: PushGit,
+  o: WipOptions,
+  worktree: string | undefined,
+  base: string | undefined,
+  tip: string | undefined,
+): Unpushed {
+  if (base === undefined || base === tip) return { count: 0 };
+  fetchOriginTips(g, o, tip);
+  try {
+    if (!have(g, base)) adoptFromClone(g, o, base);
+  } catch (e) {
+    const unread = `commits of the run's clone could not be read: ${firstLine(e)}`;
+    // The files of a worktree are kept all the same, on top of what origin has.
+    if (worktree) return { count: 0, unread };
+    throw new WipRefused(unread);
+  }
+  const not = [`^refs/remotes/origin/${o.baseBranch}`, ...(tip === undefined ? [] : [`^${tip}`])];
+  // The path leaves out commits that change no file (`open batch`).
+  const listed = g.git("rev-list", "--full-history", base, ...not, "--", ".");
+  const shas = listed.split("\n").filter((sha) => sha !== "");
+  return { count: batchOwnCommits((args) => g.git(...args), shas, o.baseBranch).length };
+}
+
+/** What origin has of the branch and of its base branch, so that only what it lacks is counted. */
+function fetchOriginTips(g: PushGit, o: WipOptions, tip: string | undefined): void {
+  const refs = [`+refs/heads/${o.baseBranch}:refs/remotes/origin/${o.baseBranch}`];
+  if (tip !== undefined) refs.push(`+refs/heads/${o.branch}:refs/wip/origin`);
+  try {
+    g.remote("fetch", "--quiet", "--no-tags", g.url, ...refs);
+  } catch (e) {
+    throw new WipRefused(`origin could not be read: ${firstLine(e)}`);
+  }
+}
+
+/**
+ * Fetches `sha` from the clone's object files. Git runs only with git dirs
+ * the host made; it reads the object files, whose content it checks against
+ * their names and for well-formedness.
+ */
+function adoptFromClone(g: PushGit, o: WipOptions, sha: string): void {
+  const objects = join(realpathSync(o.repo), ".git", "objects");
+  refuseOddObjects(objects);
+  const reader = g.reader([objects]);
+  const read = (...args: string[]): string => g.git(`--git-dir=${reader}`, ...args);
+  const known = g
+    .git("for-each-ref", "--format=^%(objectname)", "refs/remotes/origin", "refs/wip")
+    .split("\n")
+    .filter((ref) => ref !== "");
+  const size = Number(read("rev-list", "--objects", "--disk-usage", sha, ...known));
+  const limit = o.limits?.maxTotalBytes ?? WIP_LIMITS.maxTotalBytes;
+  if (!(size <= limit)) throw new Error(`they are ${size} bytes, more than the ${limit} allowed`);
+  read("update-ref", "refs/heads/left", sha);
+  const checked = ["-c", "fetch.fsckObjects=true", "-c", "fetch.unpackLimit=1"];
+  g.git(...checked, "fetch", "--quiet", "--no-tags", reader, "+refs/heads/left:refs/wip/left");
+}
+
+/** Only regular files in directories of the clone's own: a link or an alternates file leads git elsewhere. */
+function refuseOddObjects(objects: string): void {
+  if (!isDir(objects)) throw new Error("the clone's objects are not a directory of its own");
+  const dirs = [objects];
+  while (dirs.length > 0) {
+    const dir = dirs.pop() as string;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) dirs.push(path);
+      else if (!entry.isFile() || /^(?:http-)?alternates$/i.test(entry.name))
+        throw new Error(`the clone's objects lead elsewhere (${path.slice(objects.length + 1)})`);
+    }
+  }
 }
 
 interface Parent {
@@ -679,10 +802,14 @@ function commitWorktree(
   g.inTree(worktree, ["add", "-A", "--ignore-errors"]);
   const leftOut = keepGitlinks(g, worktree, gitlinks);
   const tree = g.git("write-tree");
-  if (parent === undefined) return { commit: g.git("commit-tree", tree, "-m", o.message), leftOut };
+  const message = commitMessage(o);
+  if (parent === undefined) return { commit: g.git("commit-tree", tree, "-m", message), leftOut };
   if (tree === g.git("rev-parse", `${parent}^{tree}`)) return { commit: parent, leftOut };
-  return { commit: g.git("commit-tree", tree, "-p", parent, "-m", o.message), leftOut };
+  return { commit: g.git("commit-tree", tree, "-p", parent, "-m", message), leftOut };
 }
+
+const commitMessage = (o: WipOptions): string =>
+  o.backup ? `${o.message}\n\n${BACKUP_TRAILER}: ${o.backup}` : o.message;
 
 /** A commit that adds nothing: already origin's, or a branch origin does not have and nothing on it. */
 function addsNothing(
@@ -795,24 +922,26 @@ function lookAtWorktree(o: WipOptions): string | undefined {
 
 function pushFrom(o: WipOptions, temp: string): WipResult {
   const worktree = lookAtWorktree(o);
-  if (o.separateRef && !worktree) throw new NothingToPush();
   const g = pushGit(o, temp);
   const tip = originTip(g, `refs/heads/${o.branch}`);
-  const chosen = chooseParent(g, o, workBase(g, o, worktree, tip), tip);
+  const base = (o.separateRef ? leftBase : workBase)(g, o, worktree, tip);
+  const unpushed: Unpushed = o.separateRef ? takeUnpushed(g, o, worktree, base, tip) : { count: 0 };
+  const chosen = chooseParent(g, o, base, tip);
   const parent = chosen.parent;
   const onBranch = chosen.onBranch && o.separateRef !== true;
   const made: Made = worktree
     ? commitWorktree(g, o, worktree, parent)
     : { commit: parent, leftOut: null };
-  const commit = worthPushing(g, o, made, parent, tip, onBranch);
+  const worth = worthPushing(g, o, made, parent, tip, onBranch, unpushed);
   const { leftOut } = made;
-  const dirty = commit !== parent;
+  const dirty = worth !== parent;
+  const commit = dirty || !o.backup ? worth : emptyBackup(g, o, worth);
   const target = onBranch ? { ref: o.branch, there: false } : freeWipRef(g, o, commit);
   const result: WipResult = {
     pushed: true,
     commit: dirty ? commit : null,
     ref: target.ref,
-    reason: leftOut,
+    reason: joinReasons(leftOut, unpushedReason(o, unpushed)) || null,
     leftOut: leftOut !== null,
   };
   if (target.there) return result;
@@ -822,9 +951,19 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   return behind === undefined ? result : { ...result, reason: joinReasons(leftOut, behind) };
 }
 
+/** The backup's own commit when nothing was uncommitted: it carries the trailer. */
+const emptyBackup = (g: PushGit, o: WipOptions, on: string): string =>
+  g.git("commit-tree", `${on}^{tree}`, "-p", on, "-m", commitMessage(o));
+
+const unpushedReason = (o: WipOptions, { count, unread }: Unpushed): string | null =>
+  count > 0
+    ? `it holds ${count} ${count === 1 ? "commit" : "commits"} of the run that ${o.branch} on origin lacks`
+    : (unread ?? null);
+
 /**
  * The commit to push; throws NothingToPush when it adds nothing. A separate
- * ref (work left at the end of a run) is pushed only for uncommitted files.
+ * ref (work left at the end of a run) is pushed for uncommitted files and for
+ * commits of the batch's own that origin's branch lacks.
  */
 function worthPushing(
   g: PushGit,
@@ -833,11 +972,13 @@ function worthPushing(
   parent: string | undefined,
   tip: string | undefined,
   onBranch: boolean,
+  unpushed: Unpushed,
 ): string {
   const { commit, leftOut } = made;
   if (commit === undefined) throw new NothingToPush();
   if (commit !== parent) return commit;
-  if (o.separateRef || addsNothing(g, o, commit, tip, onBranch)) throw new NothingToPush(leftOut);
+  const nothing = o.separateRef ? unpushed.count === 0 : addsNothing(g, o, commit, tip, onBranch);
+  if (nothing) throw new NothingToPush(leftOut);
   return commit;
 }
 

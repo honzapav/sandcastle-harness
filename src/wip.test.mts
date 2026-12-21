@@ -881,3 +881,103 @@ test("separateRef: a clean worktree, or none, pushes nothing and makes no branch
   assert.deepEqual([gone.pushed, gone.ref, gone.commit], [true, null, null]);
   assert.equal(git(r.origin, "for-each-ref", "refs/heads/sandcastle-wip"), "");
 });
+
+/** The agent commits in its worktree and does not push. */
+function unpushedCommit(r: Repos, name: string): string {
+  writeFileSync(join(r.worktree, name), `${name}\n`);
+  git(r.worktree, "add", "-A");
+  git(r.worktree, "commit", "--quiet", "-m", `RALPH: ${name}`);
+  return git(r.worktree, "rev-parse", "HEAD");
+}
+
+for (const worktree of ["clean", "removed by the library"] as const) {
+  test(`separateRef: commits origin's branch lacks are kept, worktree ${worktree}`, async () => {
+    const r = setup();
+    const before = git(r.origin, "rev-parse", BRANCH);
+    unpushedCommit(r, "b.txt");
+    const tip = unpushedCommit(r, "c.txt");
+    if (worktree !== "clean") git(r.clone, "worktree", "remove", "--force", r.worktree);
+    const result = await wip(r, { separateRef: true });
+    assert.equal(result.pushed, true, String(result.reason));
+    assert.equal(result.ref, wipRef("r7", BRANCH));
+    assert.equal(result.commit, null);
+    assert.match(String(result.reason), /2 commits .*backlog\/issue-4 on origin lacks/);
+    assert.equal(git(r.origin, "rev-parse", result.ref as string), tip);
+    assert.equal(git(r.origin, "rev-parse", BRANCH), before);
+    // A second end finds the same work there already.
+    assert.equal((await wip(r, { separateRef: true })).ref, result.ref);
+  });
+}
+
+test("separateRef: uncommitted work goes on top of the commits origin lacks", async () => {
+  const r = setup();
+  const tip = unpushedCommit(r, "b.txt");
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(git(r.origin, "rev-parse", `${result.ref}^`), tip);
+  assert.equal(result.commit, git(r.origin, "rev-parse", result.ref as string));
+  assert.match(String(result.reason), /1 commit .*on origin lacks/);
+});
+
+test("separateRef: a branch that never reached origin is kept with its commits", async () => {
+  const r = setup();
+  git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
+  const tip = unpushedCommit(r, "b.txt");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.pushed, true, String(result.reason));
+  assert.equal(git(r.origin, "rev-parse", result.ref as string), tip);
+});
+
+test("separateRef: only main merged in, or an empty commit, is no work to keep", async () => {
+  const r = setup();
+  git(r.worktree, "commit", "--quiet", "--allow-empty", "-m", "RALPH: open batch");
+  assert.equal((await wip(r, { separateRef: true })).ref, null);
+  writeFileSync(join(r.host, "main.txt"), "main\n");
+  git(r.host, "add", "main.txt");
+  git(r.host, "commit", "--quiet", "-m", "main moves on");
+  git(r.host, "push", "--quiet", "origin", "main");
+  git(r.clone, "fetch", "--quiet", "origin");
+  // The host's repo has not fetched main: origin says what is main's.
+  git(r.host, "update-ref", "refs/remotes/origin/main", "HEAD^");
+  git(r.worktree, "merge", "--quiet", "--no-ff", "--no-edit", "origin/main");
+  const merged = await wip(r, { separateRef: true });
+  assert.deepEqual([merged.pushed, merged.ref, merged.reason], [true, null, null]);
+});
+
+test("separateRef: commits of a clone whose objects lead elsewhere are not read, and the reason says so", async () => {
+  const lead: [string, (r: Repos) => void][] = [
+    [
+      "alternates",
+      (r) => {
+        mkdirSync(join(r.clone, ".git/objects/info"), { recursive: true });
+        writeFileSync(join(r.clone, ".git/objects/info/alternates"), `${r.origin}/objects\n`);
+      },
+    ],
+    [
+      "a linked directory",
+      (r) => symlinkSync(join(r.origin, "objects"), join(r.clone, ".git/objects/zz")),
+    ],
+  ];
+  for (const [name, plant] of lead) {
+    const r = setup();
+    unpushedCommit(r, "b.txt");
+    plant(r);
+    // With a worktree its files are kept at least, on what origin has.
+    const kept = await wip(r, { separateRef: true });
+    assert.equal(kept.pushed, true, `${name}: ${kept.reason}`);
+    assert.equal(git(r.origin, "show", `${kept.ref}:b.txt`), "b.txt");
+    assert.match(String(kept.reason), /commits .*could not be read/, name);
+    git(r.clone, "worktree", "remove", "--force", r.worktree);
+    const lost = await wip(r, { separateRef: true });
+    assert.equal(lost.pushed, false, name);
+    assert.match(String(lost.reason), /commits .*could not be read/, name);
+  }
+});
+
+test("separateRef, host mode: commits of the local branch origin lacks are kept", async () => {
+  const r = hostSetup();
+  const tip = unpushedCommit(r, "b.txt");
+  const result = await hostWip(r, { separateRef: true });
+  assert.equal(git(r.origin, "rev-parse", result.ref as string), tip);
+  assert.notEqual(git(r.origin, "rev-parse", BRANCH), tip);
+});

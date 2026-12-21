@@ -90,6 +90,7 @@ import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
 import { LOGS_DIR, pruneLogs } from "./logs.mts";
 import { createNotifier } from "./notify.mts";
 import { createNotifyGate } from "./notifygate.mts";
+import { batchOwnCommits } from "./own-commits.mts";
 import {
   formatPlan,
   openChoice,
@@ -306,34 +307,6 @@ function branchTip(branch: string, cwd: string): string {
   }
 }
 
-/**
- * Of the commits an agent call reports, the batch's own. Sandcastle lists
- * every commit between the branch's tip before the call and after it, so the
- * agent's merge of mainBranch brings the merge commit and each commit of
- * mainBranch it takes in. None of them is work of the batch or needs a push
- * for the batch to be whole. When git cannot tell, every commit counts.
- */
-export function batchOwnCommits(
-  run: (args: string[]) => string,
-  shas: string[],
-  mainBranch: string,
-): string[] {
-  if (shas.length === 0) return [];
-  try {
-    const listed = run([
-      "rev-list",
-      "--no-merges",
-      ...shas,
-      "--not",
-      `refs/remotes/origin/${mainBranch}`,
-    ]);
-    const own = new Set(listed.split("\n").map((line) => line.trim()));
-    return shas.filter((sha) => own.has(sha));
-  } catch {
-    return shas;
-  }
-}
-
 // Sandcastle names its log file after the branch and the run name; the
 // supervisor has to build the same path itself because passing `logging` (for
 // the stream events) means passing the path too. Run numbers restart at every
@@ -528,6 +501,8 @@ function unrefAfter(ms: number, fn: () => void): () => void {
 }
 
 /** Injection points for tests; production uses the defaults. */
+export { batchOwnCommits };
+
 export interface SupervisorDeps {
   runAgent?: (options: Parameters<typeof run>[0]) => Promise<AgentRunResult>;
   exit?: (code: number) => never;
