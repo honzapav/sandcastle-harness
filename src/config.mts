@@ -282,7 +282,7 @@ export class ConfigError extends Error {}
 const DEFAULTS = {
   sandbox: "docker" as const,
   dockerContext: ".sandcastle",
-  model: "claude-opus-5-6",
+  model: "opus",
   branchPrefix: "backlog",
   maxIterations: 10,
   maxRuns: 24,

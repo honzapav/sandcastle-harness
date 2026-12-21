@@ -2084,7 +2084,7 @@ test("blocking or major findings start a fix round on the same branch, then a ne
   assert.deepEqual(fix.branchStrategy, seen[0].branchStrategy);
   assert.match(
     fix.agent.buildPrintCommand({ prompt: "", dangerouslySkipPermissions: true }).command,
-    /--model 'claude-opus-5-6'/,
+    /--model '?opus'?( |$)/,
   );
   // Implementation, review and fix: no phase loads an MCP server.
   for (const call of seen)
@@ -7034,7 +7034,7 @@ test("a run whose supervisor crashes leaves a failed result with the reason", as
   assert.equal(result.branch, THEME_3);
 });
 
-// The end of an agent call, the loop's token and the PRs a numbered run may touch (0.39.0).
+// The end of an agent call, the loop's token and the PRs a numbered run may touch (0.40.0).
 
 /** A numbered run on THEME_3 to its end; `deps` over the defaults. Returns the root and the exit code. */
 async function numberedRun(
