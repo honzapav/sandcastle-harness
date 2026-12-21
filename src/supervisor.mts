@@ -13,6 +13,8 @@ import {
   accountsFromEnv,
   LimitGuard,
   nearLimit,
+  type Reset,
+  resetAt,
   resetOf,
   switchPercentFor,
 } from "./accounts.mts";
@@ -86,7 +88,7 @@ import { type GithubAuth, startGithubAuth } from "./githubapp.mts";
 import { hostCommandEnv, resetHostPostStopClaim, runHostPostStop } from "./host.mts";
 import { installedHarnessVersion } from "./install.mts";
 import { closedIssues, formatIssues } from "./issues.mts";
-import { isAuthError, isLimitError, parseResetWaitMs } from "./limit.mts";
+import { isAuthError, isLimitError, parseResetAt } from "./limit.mts";
 import { LOGS_DIR, pruneLogs } from "./logs.mts";
 import { createNotifier } from "./notify.mts";
 import { createNotifyGate } from "./notifygate.mts";
@@ -186,6 +188,7 @@ import {
 } from "./webhook.mts";
 import {
   type AgentContainers,
+  cloneBranch,
   cloneDirs,
   confirmAgentStopped,
   leftWorkMessage,
@@ -284,6 +287,9 @@ const originRepoOf = (repoRoot: string): string => repoFromRemoteUrl(originUrlOf
 
 /** A sandbox or agent provider: the library gives the container the environment of both. */
 type WithEnv = { env?: Record<string, string> };
+
+/** Why an account is out and until when. */
+type Limit = Reset & { reason: string };
 
 // A synchronous call that never returns stops the heartbeat, maxHours and the
 // stop signals with it, so every gh and git call here has a time limit.
@@ -675,6 +681,8 @@ export async function runSupervisor(
   let runWip: WipResult | null = null;
   // Why the last review phase was skipped.
   let reviewSkipped: string | undefined;
+  // Set when a numbered run ends because every account is out for longer than it waits.
+  let accountResumeAt: string | undefined;
   // What keeps the sandbox from its services (egress.hostPorts the proxy
   // cannot reach: the scratch database hostPreStart started), in a sentence,
   // or nothing. Set once the proxy exists; before, nothing is known.
@@ -1330,9 +1338,22 @@ export async function runSupervisor(
           network: agentNetwork,
         })
     : undefined;
+  // Whether the clone may hold work origin lacks. The library removes a clean
+  // worktree when an agent call ends; its commits stay on the clone's branch.
+  const mayHaveLeftWork = (): boolean => {
+    if (existsSync(worktreeOf(leftWorkRepo, branch))) return true;
+    if (!existsSync(leftWorkRepo)) return false;
+    try {
+      const local = inContainer
+        ? cloneBranch(runClone, branch)
+        : branchTip(`refs/heads/${branch}`, repoRoot) || "absent";
+      return local !== "absent" && local !== remoteBranchSha(ghBatch, branch);
+    } catch {
+      return true;
+    }
+  };
   pushLeftWork = async () => {
-    // The library removes a clean worktree when an agent call ends.
-    if (!existsSync(worktreeOf(leftWorkRepo, branch)))
+    if (!mayHaveLeftWork())
       return { pushed: true, commit: null, ref: null, reason: null, leftOut: false };
     return (deps.pushWip ?? pushWip)({
       repo: leftWorkRepo,
@@ -1343,6 +1364,7 @@ export async function runSupervisor(
       message: leftWorkMessage(config.commitPrefix, paths.runId),
       trustedWorktree: !inContainer,
       separateRef: true,
+      backup: accountResumeAt === undefined ? undefined : "account-limit",
       agentStopped: leftWorkStopped,
     });
   };
@@ -1513,26 +1535,27 @@ export async function runSupervisor(
    * (the guard) wins; the error text is the fallback, then the account's last
    * reported reset, then 30 minutes.
    */
-  function limitOf(error: Error, guard: LimitGuard): { reason: string; until: number } | undefined {
-    const textUntil = (): number => {
-      const waitMs = parseResetWaitMs(error.message, new Date(now()));
-      if (waitMs !== null) return now() + waitMs;
+  function limitOf(error: Error, guard: LimitGuard): Limit | undefined {
+    const textReset = (): Reset => {
+      const named = parseResetAt(error.message, new Date(now()));
+      if (named !== null) return resetAt(named, now());
+      const again = now() + LIMIT_FALLBACK_MS;
       const info = guard.account.info;
-      return (info && resetOf(info, now())) ?? now() + LIMIT_FALLBACK_MS;
+      return (info && resetOf(info, now())) ?? { until: again, resetsAt: again };
     };
     if (guard.tripped)
-      return { reason: guard.tripped.reason, until: guard.tripped.until ?? textUntil() };
+      return { reason: guard.tripped.reason, ...(guard.tripped.reset ?? textReset()) };
     if (!isLimitError(error.message)) return undefined;
     const line =
       error.message
         .split("\n")
         .map((part) => part.trim())
         .find((part) => part && !/exited with code/i.test(part)) ?? "usage limit";
-    return { reason: line.slice(0, 200), until: textUntil() };
+    return { reason: line.slice(0, 200), ...textReset() };
   }
 
-  function setAside(account: Account, limit: { reason: string; until: number }): void {
-    pool.exhaust(account, limit.until, limit.reason);
+  function setAside(account: Account, limit: Limit): void {
+    pool.exhaust(account, limit.until, limit.reason, limit.resetsAt);
     log(`Claude account ${account.name}: ${limit.reason}; set aside until ${at(limit.until)}.`);
   }
 
@@ -1572,6 +1595,7 @@ export async function runSupervisor(
     setAside(account, {
       reason: `${near.window.name} window at ${Math.round(near.window.utilization * 100)}% (switchAccountAt ${switchPercentFor(near.window, config.switchAccountAt)}%)`,
       until: near.until,
+      resetsAt: near.resetsAt,
     });
   }
 
@@ -1593,8 +1617,29 @@ export async function runSupervisor(
     return exit(1);
   }
 
+  /**
+   * A numbered run does not hold its place on the machine for hours: it saves
+   * its work on origin and ends, and says when an account is back. The next
+   * run of the theme goes on from there.
+   */
+  async function endAtAccountLimit(out: string, notify: Notify): Promise<never> {
+    await haltIfEnding();
+    accountResumeAt = at(pool.nearestReset());
+    const message = `Every Claude account is out (${out}); the nearest reset is at ${accountResumeAt}, more than ${config.accountWaitMinutes} minutes away. The run saves its work and ends.`;
+    log(message);
+    await notify("stopped", message);
+    await finishLoop(`account limit until ${accountResumeAt}`, lastRunId, false);
+    return exit(0);
+  }
+
   /** Every account is out: waits for the earliest reset, after which the loop picks again. */
   async function waitForReset(pick: AccountPick & { kind: "wait" }, notify: Notify): Promise<void> {
+    const out = pool.accounts
+      .filter((account) => !account.disabled)
+      .map((account) => `${account.name}: ${account.reason ?? "out"}`)
+      .join("; ");
+    if (report.active && pool.nearestReset() - now() > config.accountWaitMinutes * 60_000)
+      await endAtAccountLimit(out, notify);
     limitWaits++;
     if (limitWaits > 6) {
       const message =
@@ -1605,10 +1650,6 @@ export async function runSupervisor(
       exit(1);
     }
     const waitMs = Math.max(pick.until - now(), 0);
-    const out = pool.accounts
-      .filter((account) => !account.disabled)
-      .map((account) => `${account.name}: ${account.reason ?? "out"}`)
-      .join("; ");
     const waitMessage =
       pool.size > 1
         ? `Every Claude account is out (${out}); waiting ${Math.round(waitMs / 60_000)} minutes for ${pick.account.name}'s reset.`
@@ -2449,6 +2490,7 @@ export async function runSupervisor(
         wip: runWip,
         fault,
         reviewSkipped,
+        resumeAt: accountResumeAt,
       },
     );
   }
@@ -2478,12 +2520,11 @@ export async function runSupervisor(
     const result = await push();
     if (result.pushed && result.ref) {
       log(
-        `Uncommitted work on ${branch} was left; it is on origin, branch ${result.ref} (commit ${result.commit}). It has not been through the gate.`,
+        `Work on ${branch} was left; it is on origin, branch ${result.ref}${result.commit ? ` (commit ${result.commit} holds what was not committed and has not been through the gate)` : ""}.${result.reason ? ` ${result.reason}.` : ""}`,
       );
       return result;
     }
-    if (!result.pushed)
-      log(`Uncommitted work on ${branch} may be left and was not pushed: ${result.reason}`);
+    if (!result.pushed) log(`Work on ${branch} may be left and was not pushed: ${result.reason}`);
     return result.pushed ? null : result;
   }
 
@@ -2658,7 +2699,7 @@ export async function runSupervisor(
     else if (!batchPr)
       missing = branchOnOrigin() === false ? "origin has no such branch" : undefined;
     if (!missing) return undefined;
-    const reason = `Push failed: this start made ${themeCommits} commits for ${branch}, but ${missing}. No issue labelled \`${config.labels.blocked}\`.`;
+    const reason = `Push failed: this start made ${themeCommits} commits for ${branch}, but ${missing}.${keptWork()} No issue labelled \`${config.labels.blocked}\`.`;
     log(reason);
     return { reason, blocked: [], blockFailed: [], keepDraft: true };
   }
@@ -2792,12 +2833,17 @@ export async function runSupervisor(
     return { note, blocked: result.blocked, failed: result.failed.map((f) => f.issue) };
   }
 
+  // Where the work is that this start leaves behind, for a reason; "" when there is none.
+  function keptWork(): string {
+    if (!runWip?.ref) return "";
+    const what = runWip.commit ? "Its uncommitted work, not through the gate," : "Its work";
+    const more = runWip.reason ? `; ${runWip.reason}` : "";
+    return ` ${what} is on branch ${runWip.ref}${more}.`;
+  }
+
   // What the theme's open issues wait for, by the predecessor rule.
   function emptyBatchCause(state: ThemeState | undefined): string {
-    const kept =
-      runWip?.pushed && runWip.ref
-        ? ` Its uncommitted work, not through the gate, is on branch ${runWip.ref}.`
-        : "";
+    const kept = keptWork();
     if (!state) return `The agent left the theme without a commit.${kept}`;
     return state.waits.length > 0
       ? `${state.waits.map(describeWait).join("; ")}.${kept}`
@@ -2807,8 +2853,9 @@ export async function runSupervisor(
   // One message at the end of the loop: what merged, what waits and on what.
   async function sendBatchSummary(outcome: string, runId: string, ok = false): Promise<void> {
     runLog.append({ type: "loop-end", outcome });
-    const idle = endWithoutWork(ok);
-    batchReason = idle?.reason;
+    // An end at the account limit says nothing about the batch: its draft and issues stay as they are.
+    const idle = accountResumeAt === undefined ? endWithoutWork(ok) : undefined;
+    batchReason = accountResumeAt === undefined ? idle?.reason : keptWork().trim() || undefined;
     batchBlocked = idle?.blocked ?? [];
     batchBlockFailed = idle?.blockFailed ?? [];
     if (ok && !idle?.keepDraft && !(batchPr && openFindings.has(batchPr.number))) readyBatchPr();

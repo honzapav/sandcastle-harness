@@ -26,6 +26,7 @@ import {
   REVIEW_DONE_SIGNAL,
 } from "./prompt.mts";
 import { ReviewRecords, type ReviewVerdict } from "./review-record.mts";
+import { runPaths } from "./run-dir.mts";
 import { RUNS_LOG_PATH } from "./runlog.mts";
 import {
   type AgentRunResult,
@@ -38,6 +39,7 @@ import {
   surviveClosedOutput,
 } from "./supervisor.mts";
 import { acquireDirLock } from "./update-lock.mts";
+import { worktreeOf } from "./wip.mts";
 
 // The supervisor is exercised with injected deps: a stubbed agent run, a
 // throwing exit and an instant sleep. The notify command appends each event
@@ -7476,3 +7478,156 @@ for (const when of ["issue", "run"] as const) {
     assert.match(String(runRecord(root, "r7", "result.json").reviewSkipped), /no change/);
   });
 }
+
+// The account limit of a numbered run: it does not hold its slot until the reset.
+
+const LIMIT_CLOCK = Date.parse("2026-10-07T18:00:00Z");
+
+/** The agent call ends because its account is out until `minutes` from now. */
+function accountOut(options: AgentOptions, minutes: number): never {
+  rateLimit(options, {
+    status: "rejected",
+    rateLimitType: "five_hour",
+    resetsAt: LIMIT_CLOCK / 1000 + minutes * 60,
+  });
+  throw new Error("The operation was aborted");
+}
+
+const REVIEW_ON = { review: { model: "claude-opus-5", when: "run", maxFixRounds: 1 } };
+const REVIEWABLE: [string, GhAnswer][] = [
+  ["pr list --state open", JSON.stringify([openPr(9, THEME_3)])],
+];
+const CREATED_DRAFT: [string, GhAnswer][] = [
+  [COMPARE_FILES_3, "[]"],
+  [COMPARE_ISSUE_3, "0"],
+];
+
+for (const phase of ["implement", "review", "fix"] as const) {
+  test(`a numbered run out of accounts in the ${phase} phase saves its work and ends as account-limit`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root, phase === "implement" ? {} : REVIEW_ON);
+    const ghCalls: string[][] = [];
+    const sleeps: number[] = [];
+    const saved: unknown[] = [];
+    const phases: string[] = [];
+    mkdirSync(worktreeOf(join(root, runPaths("testproj", "r7").agentRepo), THEME_3), {
+      recursive: true,
+    });
+    const code = await numberedRun(
+      config,
+      root,
+      {
+        now: () => LIMIT_CLOCK,
+        sleep: async (ms) => void sleeps.push(ms),
+        gh: (args) => void ghCalls.push(args),
+        pushWip: (options) => {
+          saved.push([options.separateRef, options.backup]);
+          return {
+            pushed: true,
+            commit: "c1",
+            ref: `sandcastle-wip/r7/1/${THEME_3}`,
+            reason: null,
+            leftOut: false,
+          };
+        },
+        runAgent: async (options) => {
+          phases.push(phaseOf(options));
+          if (phaseOf(options) === phase) accountOut(options, 180);
+          return phaseOf(options) === "review" ? fixNeeded("9") : workedResult();
+        },
+      },
+      phase === "implement" ? CREATED_DRAFT : REVIEWABLE,
+      ghCalls,
+    );
+    assert.equal(phases.at(-1), phase);
+    assert.equal(code, 0);
+    assert.deepEqual(sleeps, []);
+    assert.deepEqual(saved, [[true, "account-limit"]]);
+    const result = runRecord(root, "r7", "result.json");
+    assert.equal(result.state, "done");
+    assert.equal(result.outcome, "account-limit");
+    assert.equal(result.resumeAt, "2026-10-07T21:00:00.000Z");
+    assert.equal(result.fault, null);
+    assert.deepEqual(result.blocked, []);
+    assert.match(String(result.reason), /sandcastle-wip\/r7\/1\/backlog\/issue-3/);
+    assert.ok(result.pr, "the draft is the run's PR");
+    // No label, no ready, no closed draft.
+    const said = ghCalls.map((call) => call.join(" "));
+    assert.ok(!said.some((call) => /^pr (?:ready|close)|--add-label agent-blocked/.test(call)));
+  });
+}
+
+test("the reset a numbered run waits for is the nearest of its accounts, up to accountWaitMinutes", async () => {
+  for (const [minutes, more, waits] of [
+    [15, {}, true],
+    [16, {}, false],
+    [16, { accountWaitMinutes: 20 }, true],
+  ] as const) {
+    const root = makeRepoRoot();
+    const sleeps: number[] = [];
+    const restore = withAccounts({ tempo: "tok-tempo", osobni: "tok-osobni" });
+    let calls = 0;
+    try {
+      await numberedRun(dispatchConfig(root, more), root, {
+        now: () => LIMIT_CLOCK,
+        sleep: async (ms) => void sleeps.push(ms),
+        runAgent: async (options) => {
+          calls++;
+          // The first account is out for longer than a wait is ever made.
+          if (calls === 1) accountOut(options, 5 * 24 * 60);
+          if (calls === 2) accountOut(options, minutes);
+          return workedResult();
+        },
+      });
+    } finally {
+      restore();
+    }
+    const result = runRecord(root, "r7", "result.json");
+    assert.equal(result.outcome === "account-limit", !waits, `${minutes} minutes`);
+    assert.equal(sleeps.length > 0, waits);
+    if (!waits) assert.equal(result.resumeAt, "2026-10-07T18:16:00.000Z");
+    else assert.equal(result.resumeAt, null);
+  }
+});
+
+test("resumeAt is the reset itself, also when it is days away or only in the error text", async () => {
+  for (const [fail, expected] of [
+    [(options: AgentOptions) => accountOut(options, 3 * 24 * 60), "2026-10-10T18:00:00.000Z"],
+    [
+      () => {
+        throw new Error("You've hit your session limit · resets 11:30pm (UTC)");
+      },
+      "2026-10-07T23:30:00.000Z",
+    ],
+    [
+      () => {
+        throw new Error("usage limit, try later");
+      },
+      "2026-10-07T18:30:00.000Z",
+    ],
+  ] as [(options: AgentOptions) => never, string][]) {
+    const root = makeRepoRoot();
+    await numberedRun(dispatchConfig(root), root, {
+      now: () => LIMIT_CLOCK,
+      runAgent: async (options) => fail(options),
+    });
+    assert.equal(runRecord(root, "r7", "result.json").resumeAt, expected);
+  }
+});
+
+test("the interactive loop waits for a far reset as before", async () => {
+  const root = makeRepoRoot();
+  const { config } = makeConfig(root, 5);
+  const sleeps: number[] = [];
+  let calls = 0;
+  await assert.rejects(
+    runSupervisor(config, root, {
+      ...baseDeps,
+      now: () => LIMIT_CLOCK,
+      sleep: async (ms) => void sleeps.push(ms),
+      runAgent: async (options) => (++calls === 1 ? accountOut(options, 180) : okResult()),
+    }),
+    (e: unknown) => e instanceof ExitError && e.code === 0,
+  );
+  assert.deepEqual(sleeps, [185 * 60_000]);
+});

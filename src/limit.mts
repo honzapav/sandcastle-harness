@@ -53,13 +53,19 @@ export function waitUntilMs(resetAt: number, now: number = Date.now()): number {
   return now + Math.min(Math.max(resetAt - now, 0) + BUFFER_MS, MAX_WAIT_MS);
 }
 
+/** How long to wait for the reset an error text names, waitUntilMs applied; null when it names none. */
 export function parseResetWaitMs(text: string, now: Date = new Date()): number | null {
+  const reset = parseResetAt(text, now);
+  return reset === null ? null : waitUntilMs(reset, now.getTime()) - now.getTime();
+}
+
+/** The reset an error text names, in epoch ms. */
+export function parseResetAt(text: string, now: Date = new Date()): number | null {
   // Format "usage limit reached|<unix timestamp>"
   const tsMatch = text.match(/limit reached\|(\d{9,12})/i);
   if (tsMatch) {
     const target = Number(tsMatch[1]) * 1000;
-    const wait = target - now.getTime();
-    if (wait > 0) return Math.min(wait + BUFFER_MS, MAX_WAIT_MS);
+    if (target > now.getTime()) return target;
   }
 
   // Format "resets at 14:00" / "reset at 4pm" / "resets at 4:30pm"
@@ -82,5 +88,5 @@ export function parseResetWaitMs(text: string, now: Date = new Date()): number |
     target.setHours(hours, minutes, 0, 0);
     if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
   }
-  return Math.min(target.getTime() - now.getTime() + BUFFER_MS, MAX_WAIT_MS);
+  return target.getTime();
 }
