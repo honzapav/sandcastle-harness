@@ -175,7 +175,11 @@ test("check --update-only brings the clone up to date and checks nothing else: n
 // `cleanup` as a process. Docker and tmux are scripts of this test on PATH,
 // never the real ones; the home and the port registry are throwaway too.
 
-function fakeTools(scripts: { docker?: string; tmux?: string }): NodeJS.ProcessEnv {
+function fakeTools(scripts: {
+  docker?: string;
+  tmux?: string;
+  security?: string;
+}): NodeJS.ProcessEnv {
   const bin = mkdtempSync(join(tmpdir(), "cli-bin-"));
   for (const [name, body] of Object.entries(scripts)) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
