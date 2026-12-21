@@ -88,6 +88,47 @@ export interface TokenDeps {
   fetch?: typeof fetch;
   now?: () => number;
   apiBase?: string;
+  log?: (line: string) => void;
+}
+
+/**
+ * What the loop's token may do, whatever the App may: push the batch branch,
+ * write issues and PRs, read the checks, commit statuses and workflow runs of
+ * a PR (`gh pr checks`, the batch summary). Each token is asked for with
+ * these by name: the agent holds it, and an App with `actions: write` would
+ * otherwise let it start any workflow of the repo, deploys included.
+ */
+export const TOKEN_PERMISSIONS: Readonly<Record<string, "read" | "write">> = {
+  contents: "write",
+  issues: "write",
+  pull_requests: "write",
+  actions: "read",
+  checks: "read",
+  statuses: "read",
+  metadata: "read",
+};
+
+/** A token GitHub issued with a permission no agent may hold; it was revoked. */
+export class ForbiddenTokenError extends Error {}
+
+type Permissions = Record<string, unknown>;
+
+/** The permission no agent may hold that a token carries, as `name: level`. */
+function forbiddenPermission(permissions: Permissions): string | undefined {
+  const { actions, workflows } = permissions;
+  if (workflows !== undefined) return `workflows: ${String(workflows)}`;
+  if (actions !== undefined && actions !== "read") return `actions: ${String(actions)}`;
+  return undefined;
+}
+
+/** What the loop asks for, cut down to what the App has; never more than either. */
+function grantedOf(granted: Permissions): Record<string, string> {
+  const cut: Record<string, string> = {};
+  for (const [name, wanted] of Object.entries(TOKEN_PERMISSIONS)) {
+    const has = granted[name];
+    if (typeof has === "string") cut[name] = has === "read" ? "read" : wanted;
+  }
+  return cut;
 }
 
 async function errorMessage(res: Response): Promise<string> {
@@ -103,6 +144,56 @@ async function errorMessage(res: Response): Promise<string> {
 // within this set, anything else is refused rather than written.
 const TOKEN_RE = /^[A-Za-z0-9_.-]+$/;
 
+const appHeaders = (app: GithubAppConfig, privateKeyPem: string, nowMs: number) => ({
+  accept: "application/vnd.github+json",
+  "x-github-api-version": "2022-11-28",
+  "user-agent": "sandcastle-harness",
+  authorization: `Bearer ${appJwt(app.appId, privateKeyPem, nowMs)}`,
+});
+
+/**
+ * GitHub refuses the whole request (422) when the App lacks one of the
+ * permissions. The smaller set to ask for then, or undefined when the App's
+ * permissions cannot be read or do not explain the refusal.
+ */
+async function smallerSet(
+  app: GithubAppConfig,
+  privateKeyPem: string,
+  deps: TokenDeps,
+): Promise<Record<string, string> | undefined> {
+  const res = await (deps.fetch ?? fetch)(
+    `${deps.apiBase ?? GITHUB_API}/app/installations/${app.installationId}`,
+    { method: "GET", headers: appHeaders(app, privateKeyPem, (deps.now ?? Date.now)()) },
+  );
+  if (!res.ok) return undefined;
+  const body = (await res.json().catch(() => ({}))) as { permissions?: Permissions };
+  const cut = grantedOf(body.permissions ?? {});
+  const missing = Object.entries(TOKEN_PERMISSIONS)
+    .filter(([name, level]) => cut[name] !== level)
+    .map(([name, level]) => `${name}: ${level}`);
+  if (Object.keys(cut).length === 0 || missing.length === 0) return undefined;
+  deps.log?.(
+    `GitHub: App ${app.slug} does not grant ${missing.join(", ")}; the loop's token goes without.`,
+  );
+  return cut;
+}
+
+/** A token with a permission no agent may hold is revoked and never used. */
+async function refuseForbidden(
+  app: GithubAppConfig,
+  token: string,
+  permissions: Permissions,
+  deps: TokenDeps,
+): Promise<void> {
+  const forbidden = forbiddenPermission(permissions);
+  if (!forbidden) return;
+  rememberSecret(token);
+  await revokeInstallationToken(token, deps);
+  throw new ForbiddenTokenError(
+    `the token GitHub issued for App ${app.slug} carries ${forbidden}, which no agent may hold; it was thrown away`,
+  );
+}
+
 export async function issueInstallationToken(
   app: GithubAppConfig,
   privateKeyPem: string,
@@ -111,26 +202,34 @@ export async function issueInstallationToken(
 ): Promise<InstallationToken> {
   const now = deps.now ?? Date.now;
   const url = `${deps.apiBase ?? GITHUB_API}/app/installations/${app.installationId}/access_tokens`;
-  const res = await (deps.fetch ?? fetch)(url, {
-    method: "POST",
-    headers: {
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      "user-agent": "sandcastle-harness",
-      authorization: `Bearer ${appJwt(app.appId, privateKeyPem, now())}`,
-      ...(repositories ? { "content-type": "application/json" } : {}),
-    },
-    // Without the list GitHub issues a token for every repo of the installation.
-    ...(repositories ? { body: JSON.stringify({ repositories }) } : {}),
-  });
-  if (!res.ok)
-    throw new Error(
+  // Without the list of repos GitHub issues a token for every repo of the
+  // installation, without the permissions one with all the App has.
+  const ask = (permissions: Readonly<Record<string, string>>): Promise<Response> =>
+    (deps.fetch ?? fetch)(url, {
+      method: "POST",
+      headers: { ...appHeaders(app, privateKeyPem, now()), "content-type": "application/json" },
+      body: JSON.stringify({ ...(repositories ? { repositories } : {}), permissions }),
+    });
+  const refusal = async (res: Response): Promise<Error> =>
+    new Error(
       `GitHub issued no token for App ${app.slug}: HTTP ${res.status} ${await errorMessage(res)}`.trim(),
     );
-  const body = (await res.json()) as { token?: unknown; expires_at?: unknown };
+  let res = await ask(TOKEN_PERMISSIONS);
+  if (res.status === 422) {
+    const smaller = await smallerSet(app, privateKeyPem, deps);
+    if (!smaller) throw await refusal(res);
+    res = await ask(smaller);
+  }
+  if (!res.ok) throw await refusal(res);
+  const body = (await res.json()) as {
+    token?: unknown;
+    expires_at?: unknown;
+    permissions?: Permissions;
+  };
   const token = typeof body.token === "string" ? body.token : "";
   if (!TOKEN_RE.test(token))
     throw new Error(`GitHub issued no token for App ${app.slug}: the response has no usable token`);
+  await refuseForbidden(app, token, body.permissions ?? {}, deps);
   return { token, expiresAtMs: Date.parse(String(body.expires_at)) || now() + 3_600_000 };
 }
 
@@ -218,6 +317,11 @@ export interface GithubAuthOptions extends TokenDeps {
   log: (line: string) => void;
   /** Calls `fn` every `ms` until the returned function is called; production uses an unref'd setInterval. */
   every?: (ms: number, fn: () => void) => () => void;
+  /**
+   * A renewal brought a token no agent may hold: it was revoked, the current
+   * one runs out within 20 minutes and is not renewed again.
+   */
+  onRefused?: (message: string) => void;
 }
 
 interface AuthConfig {
@@ -291,8 +395,9 @@ export async function startGithubAuth(
     `GitHub: installation token of App ${app.slug} (installation ${app.installationId}) for ${repositories.join(", ")}, renewed while the loop runs.`,
   );
   let renewing = false;
+  let refused = false;
   const renew = async (): Promise<void> => {
-    if (renewing || current.expiresAtMs - now() > TOKEN_RENEW_BEFORE_MS) return;
+    if (renewing || refused || current.expiresAtMs - now() > TOKEN_RENEW_BEFORE_MS) return;
     renewing = true;
     try {
       current = await issueInstallationToken(app, key, options, repositories);
@@ -300,6 +405,10 @@ export async function startGithubAuth(
       options.log(`GitHub: token of App ${app.slug} renewed.`);
     } catch (e) {
       options.log(`GitHub: renewing the token of App ${app.slug} failed: ${(e as Error).message}`);
+      if (e instanceof ForbiddenTokenError) {
+        refused = true;
+        options.onRefused?.(e.message);
+      }
     } finally {
       renewing = false;
     }

@@ -16,6 +16,7 @@ import {
   SANDBOX_GH_CONFIG_DIR,
   startGithubAuth,
   TOKEN_CHECK_EVERY_MS,
+  TOKEN_PERMISSIONS,
   writeGhConfig,
 } from "./githubapp.mts";
 import { redact } from "./secrets.mts";
@@ -216,10 +217,15 @@ function appHarness(answers: (() => Response)[], key: string = PEM): Harness {
   return h;
 }
 
-function startApp(h: Harness, sandbox: "docker" | "host" = "docker") {
+function startApp(
+  h: Harness,
+  sandbox: "docker" | "host" = "docker",
+  onRefused?: (message: string) => void,
+) {
   return startGithubAuth(
     { project: "p", sandbox, githubApp: APP },
     {
+      onRefused,
       env: h.env,
       dir: h.dir,
       repository: "honzapav/portuni",
@@ -354,6 +360,7 @@ test("the App's token is issued for the loop's repo and the configured ones only
   );
   assert.deepEqual(JSON.parse(String(h.calls[0].init.body)), {
     repositories: ["portuni", "shared"],
+    permissions: TOKEN_PERMISSIONS,
   });
   assert.match(h.lines[0], /for portuni, shared,/);
 });
@@ -402,4 +409,150 @@ test("every installation token issued stays redacted, the one before a renewal i
   assert.equal(h.env.GH_TOKEN, second);
   // The first token is valid until it expires and may still be in the agent's output.
   assert.equal(redact(`old ${first}, new ${second}`), "old [redacted], new [redacted]");
+});
+
+// The App may hold more rights than the loop's token gets (actions: write,
+// for a process outside the harness): the token is asked for by name.
+const withPermissions = (token: string, permissions: Record<string, string>) => () =>
+  new Response(
+    JSON.stringify({ token, expires_at: new Date(NOW + HOUR).toISOString(), permissions }),
+    { status: 201 },
+  );
+const notGranted = () =>
+  new Response(
+    JSON.stringify({ message: "The permissions requested are not granted to this installation." }),
+    { status: 422 },
+  );
+const installation = (permissions: Record<string, string>) => () =>
+  new Response(JSON.stringify({ id: 1, permissions }), { status: 200 });
+const bodyOf = (call: Call): { permissions?: Record<string, string> } =>
+  JSON.parse(String(call.init.body));
+
+test("a token is asked for with the loop's permissions only: actions at most read, never workflows", async () => {
+  const calls: Call[] = [];
+  await issueInstallationToken(APP, PEM, {
+    fetch: fakeFetch(calls, [withPermissions("ghs_one", { ...TOKEN_PERMISSIONS })]),
+    now: () => NOW,
+  });
+  assert.deepEqual(bodyOf(calls[0]), { permissions: TOKEN_PERMISSIONS });
+  assert.deepEqual(TOKEN_PERMISSIONS, {
+    contents: "write",
+    issues: "write",
+    pull_requests: "write",
+    actions: "read",
+    checks: "read",
+    statuses: "read",
+    metadata: "read",
+  });
+});
+
+for (const [name, permissions] of [
+  ["actions: write", { contents: "write", actions: "write" }],
+  ["actions: admin", { contents: "write", actions: "admin" }],
+  ["workflows", { contents: "write", workflows: "write" }],
+] as [string, Record<string, string>][]) {
+  test(`a token that carries ${name} is revoked and refuses the start`, async () => {
+    const h = appHarness([
+      withPermissions("ghs_wide", permissions),
+      () => new Response(null, { status: 204 }),
+    ]);
+    await assert.rejects(startApp(h), /carries (actions|workflows): (write|admin).*thrown away/);
+    assert.equal(h.env.GH_TOKEN, "stale");
+    assert.equal(existsSync(h.dir), false);
+    assert.equal(h.calls[1].init.method, "DELETE");
+    assert.equal(
+      (h.calls[1].init.headers as Record<string, string>).authorization,
+      "Bearer ghs_wide",
+    );
+  });
+}
+
+test("an App that lacks a permission gets a token of what it has, asked for by name", async () => {
+  const h = appHarness([
+    notGranted,
+    installation({
+      metadata: "read",
+      contents: "write",
+      issues: "write",
+      pull_requests: "write",
+      actions: "write",
+      workflows: "write",
+      checks: "write",
+    }),
+    withPermissions("ghs_one", { contents: "write", actions: "read" }),
+  ]);
+  await startApp(h);
+  assert.equal(h.calls[1].url, "https://api.github.com/app/installations/191716787");
+  assert.equal(h.calls[1].init.method, "GET");
+  assert.deepEqual(bodyOf(h.calls[2]), {
+    repositories: ["portuni"],
+    permissions: {
+      contents: "write",
+      issues: "write",
+      pull_requests: "write",
+      actions: "read",
+      checks: "read",
+      metadata: "read",
+    },
+  });
+  assert.equal(h.env.GH_TOKEN, "ghs_one");
+  assert.match(h.lines.join("\n"), /does not grant statuses: read/);
+});
+
+test("an App with read where the loop writes gets a token that reads", async () => {
+  const calls: Call[] = [];
+  await issueInstallationToken(APP, PEM, {
+    fetch: fakeFetch(calls, [
+      notGranted,
+      installation({ metadata: "read", contents: "read", issues: "admin" }),
+      withPermissions("ghs_one", { contents: "read" }),
+    ]),
+    now: () => NOW,
+  });
+  assert.deepEqual(bodyOf(calls[2]).permissions, {
+    contents: "read",
+    issues: "write",
+    metadata: "read",
+  });
+});
+
+test("a refusal the permissions do not explain issues no token, and none without permissions", async () => {
+  for (const second of [
+    installation({ ...TOKEN_PERMISSIONS }),
+    installation({}),
+    () => new Response("{}", { status: 500 }),
+  ]) {
+    const calls: Call[] = [];
+    await assert.rejects(
+      issueInstallationToken(APP, PEM, {
+        fetch: fakeFetch(calls, [notGranted, second]),
+        now: () => NOW,
+      }),
+      /HTTP 422 The permissions requested/,
+    );
+    const posts = calls.filter((call) => call.init.method === "POST");
+    assert.deepEqual(posts.map(bodyOf), [{ permissions: TOKEN_PERMISSIONS }]);
+  }
+});
+
+test("a renewed token with a forbidden permission is revoked, the old one stays and the loop is told", async () => {
+  const h = appHarness([
+    issued("ghs_one", NOW + HOUR),
+    withPermissions("ghs_wide", { actions: "write" }),
+    () => new Response(null, { status: 204 }),
+  ]);
+  const refused: string[] = [];
+  await startApp(h, "docker", (message) => refused.push(message));
+  h.clock.now = NOW + 45 * 60_000;
+  h.tick();
+  await settle();
+  assert.equal(h.env.GH_TOKEN, "ghs_one");
+  assert.equal(hostsToken(h.dir), "ghs_one");
+  assert.equal(h.calls[2].init.method, "DELETE");
+  assert.equal(refused.length, 1);
+  assert.match(refused[0] ?? "", /carries actions: write/);
+  // The renewal is over: another tick asks for nothing.
+  h.tick();
+  await settle();
+  assert.equal(h.calls.length, 3);
 });
