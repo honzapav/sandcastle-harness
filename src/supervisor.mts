@@ -300,6 +300,34 @@ function branchTip(branch: string, cwd: string): string {
   }
 }
 
+/**
+ * Of the commits an agent call reports, the batch's own. Sandcastle lists
+ * every commit between the branch's tip before the call and after it, so the
+ * agent's merge of mainBranch brings the merge commit and each commit of
+ * mainBranch it takes in. None of them is work of the batch or needs a push
+ * for the batch to be whole. When git cannot tell, every commit counts.
+ */
+export function batchOwnCommits(
+  run: (args: string[]) => string,
+  shas: string[],
+  mainBranch: string,
+): string[] {
+  if (shas.length === 0) return [];
+  try {
+    const listed = run([
+      "rev-list",
+      "--no-merges",
+      ...shas,
+      "--not",
+      `refs/remotes/origin/${mainBranch}`,
+    ]);
+    const own = new Set(listed.split("\n").map((line) => line.trim()));
+    return shas.filter((sha) => own.has(sha));
+  } catch {
+    return shas;
+  }
+}
+
 // Sandcastle names its log file after the branch and the run name; the
 // supervisor has to build the same path itself because passing `logging` (for
 // the stream events) means passing the path too. Run numbers restart at every
@@ -502,6 +530,8 @@ export interface SupervisorDeps {
   gh?: (args: string[]) => void;
   /** Full commit message of a SHA in the repo; "" when unreadable. */
   commitMessage?: (sha: string) => string;
+  /** The SHAs that are the batch's own work, not mainBranch merged in; production: batchOwnCommits. */
+  ownCommits?: (shas: string[]) => string[];
   /** Clock for the maxHours deadline. */
   now?: () => number;
   /** Compresses and removes old run logs at start; production works on .sandcastle/logs. */
@@ -709,6 +739,9 @@ export async function runSupervisor(
     if (inContainer) scrub(repoRoot);
     return agentRepo;
   };
+  const ownCommits =
+    deps.ownCommits ??
+    ((shas: string[]) => batchOwnCommits((args) => git(args, hostSide()), shas, config.mainBranch));
   const tipOf = (name: string): string => {
     try {
       return branchTip(name, hostSide());
@@ -3258,7 +3291,9 @@ export async function runSupervisor(
         limitWaits = 0;
         iterations += result.iterations.length;
         commits += result.commits.length;
-        themeCommits += result.commits.length;
+        // Only the batch's own commits are work a push has to bring to origin.
+        const own = ownCommits(result.commits.map((commit) => commit.sha)).length;
+        themeCommits += own;
         // A call that somehow reports no iteration still costs one, otherwise
         // the budget would never run out.
         budget -= Math.max(result.iterations.length, 1);
@@ -3279,14 +3314,13 @@ export async function runSupervisor(
         const worked =
           result.completionSignal === ISSUE_DONE_SIGNAL &&
           watcher.outcome.issue === undefined &&
-          result.commits.length === 0
+          own === 0
             ? { ...watcher.outcome, issue: onlyIssueLeft() }
             : watcher.outcome;
         await trackStuck(worked, iterationId);
         if (result.completionSignal === COMPLETE_SIGNAL) {
           // Commits of the call that ended the theme have had no review yet.
-          if (config.review?.when === "issue" && result.commits.length > 0)
-            await runReviewPhase(runNumber, notify);
+          if (config.review?.when === "issue" && own > 0) await runReviewPhase(runNumber, notify);
           completed = true;
           break;
         }

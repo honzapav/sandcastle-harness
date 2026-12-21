@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.38.1
+
+- Fix: the agent's merge of `mainBranch` into the batch branch (step 0 of every iteration) and the commits of `mainBranch` it brings in no longer count as the start's commits. A theme whose iterations only merged `mainBranch` and left their work uncommitted (a red gate) ended as "Push failed: this start made 2 commits …, but origin's branch has none of them" with the empty draft kept open and `blocked` empty, instead of an empty batch: draft closed, issues left open twice named in `blocked`, the uncommitted work on `sandcastle-wip/…`. A call whose only commits are such merges also no longer starts the review of `review.when: "issue"` at the theme's end.
+
 ## 0.38.0
 
 - The implementation phase runs on `claude-opus-5-6` by default (was `claude-opus-5-5`). A repo with its own `model` keeps it.
