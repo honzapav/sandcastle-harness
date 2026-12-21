@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.39.0
+
+- The implementation phase defaults to the Claude Code alias `opus` instead of the pinned `claude-opus-5-6`, so a loop without its own `model` runs on the newest Opus.
+- Fix: the alias `fable` had the price of Fable 5 ($10 / $50). `fable` and `claude-fable-5-2` now cost $8 / $40 per million tokens and $0.20 for cache reads, so the `cost` of a review drops for the same work.
+
 ## 0.38.0
 
 - The implementation phase runs on `claude-opus-5-6` by default (was `claude-opus-5-5`). A repo with its own `model` keeps it.
