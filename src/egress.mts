@@ -263,6 +263,7 @@ const defaultDockerAsync = (args: string[]): Promise<string> =>
   });
 
 /** `node -e` script that prints the IPv4 address `host.docker.internal` resolves to in the container. */
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 const GATEWAY_LOOKUP = `require("dns").lookup(${JSON.stringify(EGRESS_HOST_TARGET)},{family:4},(e,a)=>{if(e)process.exit(1);console.log(a)})`;
 
 const pauseSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -310,12 +311,28 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
   const relayOn = hostPorts.length > 0 && (options.relay ?? process.platform === "linux");
   const relayLog = options.log ?? ((line: string) => console.error(line));
   let relay: HostRelay | undefined;
+  // The proxy's address on the bridge: the only source the relay passes on.
+  // A replaced proxy container may get another one, so it is read on each start.
+  let proxyAddress: string | undefined;
+  const readProxyAddress = (): void => {
+    const address = attempt([
+      "inspect",
+      "--format",
+      "{{.NetworkSettings.Networks.bridge.IPAddress}}",
+      container,
+    ]);
+    proxyAddress = address && IPV4.test(address) ? address : undefined;
+    if (proxyAddress === undefined)
+      relayLog(
+        `Egress: the address of ${container} on the bridge could not be read; host ports ${hostPorts.join(", ")} are not relayed until it can.`,
+      );
+  };
   // The relay listens on what host-gateway is in the proxy's container; it
   // starts once, the first time the proxy is up, and stays for the process.
   const startRelay = (): void => {
     if (!relayOn || relay) return;
     const gateway = attempt(["exec", container, "node", "-e", GATEWAY_LOOKUP]);
-    if (!gateway || !/^\d{1,3}(\.\d{1,3}){3}$/.test(gateway)) {
+    if (!gateway || !IPV4.test(gateway)) {
       relayLog(
         `Egress: the host-gateway address could not be read in ${container}; host ports ${hostPorts.join(", ")} are not relayed from it to the loopback.`,
       );
@@ -324,6 +341,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
     relay = (options.startRelay ?? startHostRelay)({
       bind: gateway,
       ports: hostPorts,
+      source: () => proxyAddress,
       log: relayLog,
     });
   };
@@ -384,6 +402,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
       for (let i = 0; i < 50; i++) {
         if ((attempt(["logs", container]) ?? "").includes("egress proxy on")) {
           started = true;
+          if (relayOn) readProxyAddress();
           startRelay();
           return;
         }

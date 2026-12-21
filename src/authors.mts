@@ -123,13 +123,17 @@ function defaultAuthors(lookup: AuthorLookup): {
 }
 
 /**
- * The forms one login takes in gh's JSON. An App's own text shows as
- * `app/<slug>` (issue and PR authors), bare `<slug>` (comments) or
- * `<slug>[bot]` (REST); a user's login is the same everywhere.
+ * The forms of an App's login trusted as its author: `app/<slug>` (gh's issue
+ * and PR authors) and `<slug>[bot]` (REST, GraphQL `viewer`). Never the bare
+ * `<slug>`, which gh shows for an App's comments: it is also the login a
+ * GitHub User may hold, and gh's comment JSON does not say whether the author
+ * is a bot, so a User with that name would be trusted. The App's own comments
+ * are therefore not shown to the agent. A user's login is the same everywhere.
  */
 export function loginForms(login: string): string[] {
-  const slug = login.match(/^(?:app\/)?(.+)\[bot\]$/)?.[1];
-  return slug === undefined ? [login] : [slug, `app/${slug}`, `${slug}[bot]`];
+  const app = /^app\/(.+?)(?:\[bot\])?$/.exec(login) ?? /^(.+)\[bot\]$/.exec(login);
+  const slug = app?.[1];
+  return slug === undefined ? [login] : [`app/${slug}`, `${slug}[bot]`];
 }
 
 /**

@@ -2556,7 +2556,7 @@ test("in a private repo the prompts let through the people with write access, no
   );
   assert.match(
     prompt,
-    /any\(\["honzapav","honzajelinek","tempo-aiq-agent","app\/tempo-aiq-agent","tempo-aiq-agent\[bot\]"\]\[\]; \. == \$l\)/,
+    /any\(\["honzapav","honzajelinek","app\/tempo-aiq-agent","tempo-aiq-agent\[bot\]"\]\[\]; \. == \$l\)/,
   );
   assert.ok(lines.some((l) => l.includes("(everyone with write access to the private repo;")));
 });
@@ -2567,7 +2567,7 @@ test("an unreadable access list falls back to the owner and loop.log says why", 
       throw new Error("HTTP 403");
     }),
   );
-  assert.match(prompt, /any\(\["tempo-ventures","tempo-aiq-agent",/);
+  assert.match(prompt, /any\(\["tempo-ventures","app\/tempo-aiq-agent",/);
   assert.ok(lines.some((l) => l.includes("access list of the private repo could not be read")));
   assert.ok(lines.some((l) => l.includes("Metadata: read")));
 });

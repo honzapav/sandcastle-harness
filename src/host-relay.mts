@@ -9,7 +9,9 @@ import net from "node:net";
 // Vercel Sandbox). The supervisor runs on the engine's host, so it listens on
 // the gateway address itself and passes each connection on to the loopback.
 // The service stays off the machine's public addresses: only the gateway
-// address, which containers reach, is opened.
+// address, which containers reach, is opened, and only for the egress proxy:
+// every container on the bridge reaches the gateway, so a connection from
+// any other address is closed before it is passed on.
 
 export interface HostRelay {
   /** Closes every listener; connections already passed on end with their peer. */
@@ -24,7 +26,17 @@ export interface HostRelayOptions {
   target?: string;
   /** For tests: the port to pass a connection on to; default the same port. */
   targetPort?: (port: number) => number;
+  /**
+   * The one address a connection is passed on from: the egress proxy's on
+   * the bridge, read again whenever the proxy starts. Undefined: none.
+   */
+  source: () => string | undefined;
   log: (line: string) => void;
+}
+
+/** `::ffff:172.17.0.2` (an IPv4 client on a dual-stack socket) as `172.17.0.2`. */
+function plainAddress(address: string | undefined): string | undefined {
+  return address?.startsWith("::ffff:") ? address.slice("::ffff:".length) : address;
 }
 
 /**
@@ -38,6 +50,15 @@ export function startHostRelay(options: HostRelayOptions): HostRelay {
   const servers: net.Server[] = [];
   for (const port of options.ports) {
     const server = net.createServer((client) => {
+      const from = plainAddress(client.remoteAddress);
+      const allowed = options.source();
+      if (from === undefined || allowed === undefined || from !== allowed) {
+        client.destroy();
+        options.log(
+          `Egress: host port ${port}: connection from ${from ?? "an unknown address"} closed; only the egress proxy (${allowed ?? "address not known"}) is relayed.`,
+        );
+        return;
+      }
       const upstream = net.connect(targetPort(port), target);
       client.pipe(upstream);
       upstream.pipe(client);
