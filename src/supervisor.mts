@@ -25,6 +25,7 @@ import {
   isLoopPr,
   isThemeBranch,
   listOpenPullRequests,
+  movedTheme,
   type OpenPullRequest,
   openPullRequestHeads,
   planThemes,
@@ -182,8 +183,10 @@ import {
   type AgentContainers,
   cloneDirs,
   confirmAgentStopped,
+  leftWorkMessage,
   pushWip,
   wipMessage,
+  worktreeOf,
 } from "./wip.mts";
 
 // Supervisor: run() in a limit-survival loop. The loop never runs on extra
@@ -199,6 +202,9 @@ const FAILURE_BACKOFFS_MIN = [5, 10, 20, 40, 80, 160];
 const LOG_MAX_AGE_MONTHS = 12;
 /** How long the log housekeeping may hold a loop start up. */
 const LOG_PRUNE_BUDGET_MS = 30_000;
+/** Tries of the sandbox's services before a numbered run starts, and the time between them. */
+const STARTUP_PROBES = 3;
+const STARTUP_PROBE_GAP_MS = 5_000;
 
 function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${secretFree(message)}`);
@@ -641,6 +647,12 @@ export async function runSupervisor(
   let runPhase: RunPhase = "prepare";
   let runFacts: () => RunFacts = () => NO_FACTS;
   let runWip: WipResult | null = null;
+  // What keeps the sandbox from its services (egress.hostPorts the proxy
+  // cannot reach: the scratch database hostPreStart started), in a sentence,
+  // or nothing. Set once the proxy exists; before, nothing is known.
+  let environmentFault: () => Promise<string | undefined> = async () => undefined;
+  // What a run leaves uncommitted when it ends; set once the run's clone is known.
+  let pushLeftWork: (() => Promise<WipResult>) | undefined;
   report.update(runPhase, runFacts());
   // A new loop gets a hostPostStop run of its own (see the claim in host.mts).
   resetHostPostStopClaim(repoRoot, paths.claim);
@@ -793,6 +805,12 @@ export async function runSupervisor(
     planRead = { themes: choice.workable, backlog, predecessors };
     return orderThemes();
   };
+  // Where the pinned theme's issue went, read from the whole backlog.
+  const pinnedThemeMoved = (pin: string): string | undefined => {
+    const backlog = backlogNow();
+    const prs = listOpenPullRequests(ghOutput);
+    return backlog && prs ? movedTheme(config, pin, planThemes(config, backlog, prs)) : undefined;
+  };
   // What the themes left in the backlog wait for, when the loop ends on them:
   // a human has to merge (or unblock), so the end is no "backlog empty".
   const waitingFor = (): string => {
@@ -832,6 +850,8 @@ export async function runSupervisor(
   // its issues, for the batch-summary event (endWithoutWork).
   let batchReason: string | undefined;
   let batchBlocked: number[] = [];
+  // Issues this start labelled blocked for being left open twice (markBlocked).
+  const stuckBlocked = new Set<number>();
   let batchBlockFailed: number[] = [];
   // Commits the agent made for the current theme in this start.
   let themeCommits = 0;
@@ -1209,6 +1229,7 @@ export async function runSupervisor(
           logPath: `${paths.logs}/egress.log`,
           hostPorts: resolveHostPorts(config.egress.hostPorts, runVars),
           tunnelPorts: egressTunnelPorts(config.telemetry?.endpoint),
+          log,
         }))
       : undefined;
   if (egress && !deps.egress && !deps.createEgress) process.on("exit", () => egress.stop());
@@ -1223,11 +1244,62 @@ export async function runSupervisor(
       exit(1);
     }
   }
+  if (egress) {
+    const proxy = egress;
+    environmentFault = async () => {
+      const down = await proxy.unreachableHostPorts();
+      if (!down || down.length === 0) return undefined;
+      return `the sandbox cannot reach host port${down.length > 1 ? "s" : ""} ${down.join(", ")} (egress.hostPorts: what hostPreStart started there, such as the scratch database, does not answer through the egress proxy)`;
+    };
+  }
+  // A numbered run whose services the sandbox cannot reach would only spend
+  // its agent's time on a gate that cannot pass: it does not start. The
+  // probe is tried a few times, a stack may still be settling.
+  if (egress && paths.runId !== DEFAULT_RUN_ID) {
+    let fault = await environmentFault();
+    for (let attempt = 1; fault && attempt < STARTUP_PROBES; attempt++) {
+      await wait(STARTUP_PROBE_GAP_MS);
+      fault = await environmentFault();
+    }
+    if (fault) {
+      const message = `Not started: ${fault}.`;
+      log(message);
+      await notifier.send("stopped", message, `0/${config.maxRuns}`);
+      await finishLoop(`stopped before the first run: ${fault}`, `0/${config.maxRuns}`);
+      exit(1);
+    }
+  }
   // The Sandcastle library names the agent's container at random and cannot
   // label it. While the agent works, the run puts on its record what is on
   // its network, or, without a network of its own (egress off), what mounts
   // its clone: that record is how a cleanup knows the container.
   const runClone = resolve(repoRoot, paths.agentRepo);
+  pushLeftWork = async () => {
+    const repo = inContainer ? runClone : repoRoot;
+    // The library removes a clean worktree when an agent call ends.
+    if (!existsSync(worktreeOf(repo, branch)))
+      return { pushed: true, commit: null, ref: null, reason: null, leftOut: false };
+    const confirm = deps.confirmAgentStopped ?? confirmAgentStopped;
+    const network = egress ? paths.network : undefined;
+    return (deps.pushWip ?? pushWip)({
+      repo,
+      hostRepo: repoRoot,
+      branch,
+      baseBranch: config.mainBranch,
+      runId: paths.runId,
+      message: leftWorkMessage(config.commitPrefix, paths.runId),
+      trustedWorktree: !inContainer,
+      separateRef: true,
+      agentStopped: inContainer
+        ? () =>
+            confirm({
+              dirs: cloneDirs(runClone),
+              recorded: readRunResources(repoRoot, config.project, paths.runId)?.containers ?? [],
+              network,
+            })
+        : undefined,
+    });
+  };
   const runContainers = (): Promise<string[]> => {
     let real = runClone;
     try {
@@ -1513,6 +1585,7 @@ export async function runSupervisor(
     try {
       gh(["issue", "edit", issue, "--add-label", config.labels.blocked]);
       gh(["issue", "comment", issue, "--body", comment]);
+      stuckBlocked.add(state.issue);
       return true;
     } catch (e) {
       log(`Could not label issue #${issue} as ${config.labels.blocked}: ${(e as Error).message}`);
@@ -2108,9 +2181,16 @@ export async function runSupervisor(
     return ending;
   }
 
-  async function endLoop(outcome: string, runId: string, ok: boolean): Promise<void> {
+  async function endLoop(end: string, runId: string, ok: boolean): Promise<void> {
     runPhase = "hand-over";
     report.update(runPhase, runFacts());
+    // A theme that ends without work while its services are down is a failed
+    // run, not an empty theme: its issues are not labelled blocked.
+    const idle = ok && theme !== undefined && themeCommits === 0 && closedInBatch.size === 0;
+    const fault = idle ? await environmentFault() : undefined;
+    if (fault) log(`The run ends as failed, not as an empty theme: ${fault}.`);
+    const outcome = fault ? `stopped, ${fault}` : end;
+    if (fault) ok = false;
     try {
       await endLoopBody(outcome, runId, ok);
     } finally {
@@ -2161,6 +2241,19 @@ export async function runSupervisor(
   // `stop --run <id> --json` leaves a request before it ends the session:
   // what the agent had not committed or pushed goes to the batch branch, so
   // the run's clone can be removed. Any other stop pushes nothing.
+  async function keepLeftWork(push: () => Promise<WipResult>): Promise<WipResult | null> {
+    const result = await push();
+    if (result.pushed && result.ref) {
+      log(
+        `Uncommitted work on ${branch} was left; it is on origin, branch ${result.ref} (commit ${result.commit}). It has not been through the gate.`,
+      );
+      return result;
+    }
+    if (!result.pushed)
+      log(`Uncommitted work on ${branch} may be left and was not pushed: ${result.reason}`);
+    return result.pushed ? null : result;
+  }
+
   async function pushStoppedWork(): Promise<WipResult> {
     // Docker mode: the container wrote the clone. Nothing of it is read
     // before the run's containers are stopped, and git never runs with a
@@ -2197,6 +2290,9 @@ export async function runSupervisor(
   async function endLoopBody(outcome: string, runId: string, ok: boolean): Promise<void> {
     if (report.active && outcome.startsWith("stopped by ") && stopRequested(repoRoot, paths))
       runWip = await pushStoppedWork();
+    // Whatever else ended the run, what its agent left uncommitted is not
+    // lost with the machine: it goes to the run's separate branch.
+    else if (report.active && pushLeftWork) runWip = await keepLeftWork(pushLeftWork);
     if (summaryReady) await sendBatchSummary(outcome, runId, ok);
     // Themes left waiting for a merge: the phone's end message is a stop that
     // needs a human, not a finished backlog.
@@ -2417,26 +2513,26 @@ export async function runSupervisor(
     state: ThemeState | undefined,
   ): { note: string; blocked: number[]; failed: number[] } {
     const label = config.labels.blocked;
+    // Issues of the theme this start already labelled for being left open
+    // twice are out of the ready list, but they were labelled all the same.
+    const earlier = (current: Theme | undefined): number[] =>
+      [...stuckBlocked].filter((issue) => current?.issues.includes(issue)).sort((a, b) => a - b);
     const none = (why: string) => {
-      const note = `No issue labelled \`${label}\`: ${why}`;
+      const before = earlier(theme);
+      const note =
+        before.length > 0
+          ? `Labelled \`${label}\` earlier in this start, left open by two iterations in a row: ${formatIssues(before)}. No other issue labelled: ${why}`
+          : `No issue labelled \`${label}\`: ${why}`;
       log(`Empty theme ${branch}: ${note}`);
-      return { note, blocked: [], failed: [] };
+      return { note, blocked: before, failed: [] };
     };
     if (!state)
       return none(
         "the theme's issues could not be read, so the theme is not blocked and a later start takes it again.",
       );
     if (state.open.length === 0) return none("the theme has no open issue left.");
-    if (state.workable.length === 0 && state.unknown.length === 0) {
-      log(
-        `Empty theme ${branch}: every open issue waits for a predecessor, none labelled ${label}.`,
-      );
-      return {
-        note: `No issue labelled \`${label}\`: every open issue waits for a predecessor.`,
-        blocked: [],
-        failed: [],
-      };
-    }
+    if (state.workable.length === 0 && state.unknown.length === 0)
+      return none("every open issue waits for a predecessor.");
     const comment =
       `The harness worked on this issue's theme (\`${branch}\`) and this start ended it with no code change, ` +
       `so it added \`${label}\` and no run takes the issue. ${reason} Remove the label to have it taken again.`;
@@ -2465,10 +2561,14 @@ export async function runSupervisor(
 
   // What the theme's open issues wait for, by the predecessor rule.
   function emptyBatchCause(state: ThemeState | undefined): string {
-    if (!state) return "The agent left the theme without a commit.";
+    const kept =
+      runWip?.pushed && runWip.ref
+        ? ` Its uncommitted work, not through the gate, is on branch ${runWip.ref}.`
+        : "";
+    if (!state) return `The agent left the theme without a commit.${kept}`;
     return state.waits.length > 0
-      ? `${state.waits.map(describeWait).join("; ")}.`
-      : "The agent left the theme without a commit; its comments on the issues say why.";
+      ? `${state.waits.map(describeWait).join("; ")}.${kept}`
+      : `The agent left the theme without a commit; its comments on the issues say why.${kept}`;
   }
 
   // One message at the end of the loop: what merged, what waits and on what.
@@ -2766,6 +2866,17 @@ export async function runSupervisor(
       await endWaiting("No workable issue", lastRunId);
       exit(0);
     }
+    // A pinned theme whose issue went to another theme (a tracking issue
+    // took it in) is no empty backlog: the start was given a theme that no
+    // longer exists, and nothing was worked on.
+    const moved = pinned ? pinnedThemeMoved(pinned) : undefined;
+    if (pinned && moved) {
+      const message = `Theme ${pinned} is not in the backlog: ${moved}. Nothing was worked on; start that theme instead.`;
+      log(message);
+      await notifier.send("stopped", message, lastRunId);
+      await finishLoop(`stopped, ${message}`, lastRunId);
+      exit(1);
+    }
     const message = "No workable issue, backlog empty.";
     log(message);
     await notifier.send("complete", message, lastRunId);
@@ -2868,6 +2979,16 @@ export async function runSupervisor(
     const trackStuck = async (outcome: IterationOutcome, iterationId: string): Promise<void> => {
       stuck = nextStuckState(stuck, outcome, iterationId);
       if (!isStuck(stuck)) return;
+      // An issue the agent could not finish because the sandbox lost its
+      // services says nothing of the issue: no label, and the run ends.
+      const fault = await environmentFault();
+      if (fault) {
+        const message = `Issue #${stuck.issue} left open by ${stuck.count} consecutive iterations, not labelled ${config.labels.blocked}: ${fault}. Stopping the run.`;
+        log(message);
+        await notify("stopped", message);
+        await finishLoop(`stopped, ${fault}`, runId);
+        exit(1);
+      }
       const message = `Issue #${stuck.issue} left open by ${stuck.count} consecutive iterations (${stuck.iterations.join(", ")}); labelled ${config.labels.blocked}, the agent skips it from now on.`;
       if (markBlocked(stuck)) {
         log(message);

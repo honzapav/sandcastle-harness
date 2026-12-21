@@ -344,6 +344,30 @@ export function themesInScope(themes: Theme[], scope: string): Theme[] {
     .filter((theme) => theme.issues.length > 0);
 }
 
+/**
+ * Why a pinned theme branch (the Dispatcher's `run --theme`) is not among the
+ * themes: the theme its issue belongs to now, or undefined when its issues
+ * left the ready list (closed, blocked), which is a plain empty backlog.
+ */
+export function movedTheme(
+  config: HarnessConfig,
+  pinned: string,
+  themes: Theme[],
+): string | undefined {
+  const match = new RegExp(`^${escapeRegExp(config.branchPrefix)}/(issue|tracking)-(\\d+)$`).exec(
+    pinned,
+  );
+  if (!match) return undefined;
+  const number = Number(match[2]);
+  if (match[1] === "issue") {
+    const now = themes.find((theme) => theme.issues.includes(number));
+    return now && now.branch !== pinned
+      ? `issue #${number} now belongs to theme ${now.branch}`
+      : undefined;
+  }
+  return undefined;
+}
+
 /** What the agent is told about its theme, in the prompt's `{{SCOPE}}`. */
 export function themeNote(theme: Theme): string {
   const list = theme.issues.map((issue) => `#${issue}`).join(", ");

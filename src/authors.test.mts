@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import {
   ghAuthorLookup,
@@ -74,15 +75,15 @@ test("the jq definition compares lowercased logins", () => {
   );
 });
 
-// The forms gh prints an App's own text under: `app/<slug>` (issue and PR
-// authors), `<slug>` (comments), `<slug>[bot]` (GraphQL viewer, REST).
+// The forms of an App's login that only an App can hold: `app/<slug>` (issue
+// and PR authors) and `<slug>[bot]` (GraphQL viewer, REST). Never the bare
+// `<slug>`: a GitHub User may hold that login.
 const LOGIN_FORM_ROWS: [string, string[]][] = [
   ["honzapav", ["honzapav"]],
-  [
-    "firebird-aiq-agent[bot]",
-    ["firebird-aiq-agent", "app/firebird-aiq-agent", "firebird-aiq-agent[bot]"],
-  ],
-  ["app/tempo-aiq-agent[bot]", ["tempo-aiq-agent", "app/tempo-aiq-agent", "tempo-aiq-agent[bot]"]],
+  ["firebird-aiq-agent[bot]", ["app/firebird-aiq-agent", "firebird-aiq-agent[bot]"]],
+  ["app/tempo-aiq-agent[bot]", ["app/tempo-aiq-agent", "tempo-aiq-agent[bot]"]],
+  ["app/tempo-aiq-agent", ["app/tempo-aiq-agent", "tempo-aiq-agent[bot]"]],
+  ["tempo-aiq-agent", ["tempo-aiq-agent"]],
 ];
 
 for (const [login, forms] of LOGIN_FORM_ROWS) {
@@ -95,7 +96,6 @@ test("an App's own login is trusted in every form gh prints it", () => {
   const trusted = resolveTrustedAuthors(undefined, lookup("honzapav", "Firebird-AIQ-Agent[bot]"));
   assert.deepEqual(trusted.logins, [
     "honzapav",
-    "firebird-aiq-agent",
     "app/firebird-aiq-agent",
     "firebird-aiq-agent[bot]",
   ]);
@@ -117,7 +117,6 @@ test("a private repo trusts the people with write access to it, plus the agent",
   assert.deepEqual(trusted.logins, [
     "honzapav",
     "honzajelinek",
-    "tempo-aiq-agent",
     "app/tempo-aiq-agent",
     "tempo-aiq-agent[bot]",
   ]);
@@ -230,4 +229,36 @@ test("logLines put the fallback warning before the description", () => {
   assert.deepEqual(ok.logLines, [ok.description]);
   const fallback = resolveTrustedAuthors(undefined, lookup("org", "bot", "PRIVATE", undefined));
   assert.deepEqual(fallback.logLines, [fallback.warning, fallback.description]);
+});
+
+test("a configured App login trusts every form gh shows it in, whoever runs gh", () => {
+  // `themes` runs gh as the operator, the loop as the App: both must trust a
+  // tracking issue the App opened (gh prints its author as `app/<slug>`).
+  const configured = ["honzapav", "tempo-aiq-agent[bot]"];
+  const asOperator = resolveTrustedAuthors(configured, lookup(undefined, "honzapav"));
+  const asApp = resolveTrustedAuthors(configured, lookup(undefined, "tempo-aiq-agent[bot]"));
+  assert.deepEqual(asOperator.logins, ["honzapav", "app/tempo-aiq-agent", "tempo-aiq-agent[bot]"]);
+  assert.deepEqual([...asApp.logins].sort(), [...asOperator.logins].sort());
+});
+
+test("a User holding an App's bare slug as login is not trusted", () => {
+  // gh prints an App's comments under the bare `<slug>` without saying it is
+  // a bot; a User may register that login, so the bare form trusts nobody.
+  const trusted = resolveTrustedAuthors(
+    ["honzapav", "tempo-aiq-agent[bot]"],
+    lookup(undefined, "tempo-aiq-agent[bot]"),
+  );
+  assert.ok(!trusted.logins.includes("tempo-aiq-agent"));
+  if (spawnSync("jq", ["--version"]).status !== 0) return;
+  const authors = [
+    { login: "tempo-aiq-agent" },
+    { login: "tempo-aiq-agent", is_bot: false },
+    { login: "app/tempo-aiq-agent", is_bot: true },
+    { login: "tempo-aiq-agent[bot]" },
+  ].map((author) => ({ author }));
+  const result = spawnSync("jq", ["-c", `${trustedJqDef(trusted.logins)} [.[] | trusted]`], {
+    input: JSON.stringify(authors),
+    encoding: "utf8",
+  });
+  assert.equal(result.stdout.trim(), "[false,false,true,true]");
 });

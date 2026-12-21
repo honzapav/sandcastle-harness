@@ -858,3 +858,26 @@ test("a container that does not stop, or a docker that cannot say, is a reason a
     /docker could not be asked.*Cannot connect to the Docker daemon/,
   );
 });
+
+test("separateRef: uncommitted work goes to the run's separate branch and origin's branch stays", async () => {
+  const r = setup();
+  const before = git(r.origin, "rev-parse", BRANCH);
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.pushed, true, result.reason ?? "");
+  assert.equal(result.ref, wipRef("r7", BRANCH, 1));
+  assert.equal(git(r.origin, "rev-parse", BRANCH), before);
+  const ref = result.ref ?? "";
+  assert.equal(git(r.origin, "show", `${ref}:a.txt`), "two");
+  assert.equal(git(r.origin, "rev-parse", `${ref}^`), before);
+});
+
+test("separateRef: a clean worktree, or none, pushes nothing and makes no branch", async () => {
+  const r = setup();
+  const clean = await wip(r, { separateRef: true });
+  assert.deepEqual([clean.pushed, clean.ref, clean.commit], [true, null, null]);
+  rmSync(r.worktree, { recursive: true, force: true });
+  const gone = await wip(r, { separateRef: true });
+  assert.deepEqual([gone.pushed, gone.ref, gone.commit], [true, null, null]);
+  assert.equal(git(r.origin, "for-each-ref", "refs/heads/sandcastle-wip"), "");
+});

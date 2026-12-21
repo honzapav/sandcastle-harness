@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { type HostRelay, probeDown, probeScript, startHostRelay } from "./host-relay.mts";
 import { DB_PORT_ENV, PORT_BASE_ENV, RUN_PORT_BLOCK } from "./run-ports.mts";
 
 // Docker mode: the agent container has no route out except an allowlist
@@ -196,6 +197,13 @@ export interface EgressRuntime {
   ensure(): void;
   /** Removes the proxy container; never throws. */
   stop(): void;
+  /**
+   * The egress.hostPorts the proxy cannot reach a service on, tried from the
+   * proxy's container as the agent's connections go; empty when every one
+   * answers or there are none, undefined when the probe itself failed.
+   * Call it after ensure().
+   */
+  unreachableHostPorts(): Promise<number[] | undefined>;
   /** Byte offset of the refusal log now, for refusalsSince. */
   mark(): number;
   /** One line naming the hosts refused since `offset`, with counts; undefined when none. */
@@ -230,9 +238,33 @@ export interface EgressOptions {
   /** egressTunnelPorts(); unset: 443 only. */
   tunnelPorts?: number[];
   docker?: DockerExec;
+  /** Docker without blocking: the probe must leave the relay of this process free to answer. */
+  dockerAsync?: (args: string[]) => Promise<string>;
+  /**
+   * Relays hostPorts from the bridge gateway to the loopback in this process
+   * (host-relay.mts). Default: on Linux, where the engine runs on this host
+   * and `host-gateway` is not its loopback.
+   */
+  relay?: boolean;
+  /** For tests: starts the relay; default startHostRelay. */
+  startRelay?: typeof startHostRelay;
+  /** Where relay messages go; default stderr. */
+  log?: (line: string) => void;
   /** Blocks for `ms`; the proxy start is polled synchronously. */
   pause?: (ms: number) => void;
 }
+
+const defaultDockerAsync = (args: string[]): Promise<string> =>
+  new Promise((done, fail) => {
+    execFile("docker", args, { encoding: "utf8", timeout: 30_000 }, (error, stdout, stderr) => {
+      if (error) fail(Object.assign(error, { stderr }));
+      else done(stdout.trim());
+    });
+  });
+
+/** `node -e` script that prints the IPv4 address `host.docker.internal` resolves to in the container. */
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+const GATEWAY_LOOKUP = `require("dns").lookup(${JSON.stringify(EGRESS_HOST_TARGET)},{family:4},(e,a)=>{if(e)process.exit(1);console.log(a)})`;
 
 const pauseSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
@@ -276,6 +308,57 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
     );
   };
 
+  const relayOn = hostPorts.length > 0 && (options.relay ?? process.platform === "linux");
+  const relayLog = options.log ?? ((line: string) => console.error(line));
+  let relay: HostRelay | undefined;
+  // The proxy's address on the bridge: the only source the relay passes on.
+  // Cleared before the proxy is removed and while it is not running, so a
+  // container that gets the address after it is never let through; read again
+  // once a new proxy is running.
+  let proxyAddress: string | undefined;
+  const readProxyAddress = (): void => {
+    const address = attempt([
+      "inspect",
+      "--format",
+      "{{.NetworkSettings.Networks.bridge.IPAddress}}",
+      container,
+    ]);
+    proxyAddress = address && IPV4.test(address) ? address : undefined;
+    if (proxyAddress === undefined)
+      relayLog(
+        `Egress: the address of ${container} on the bridge could not be read; host ports ${hostPorts.join(", ")} are not relayed until it can.`,
+      );
+  };
+  // The relay listens on what host-gateway is in the proxy's container; it
+  // starts once, the first time the proxy is up, and stays for the process.
+  const startRelay = (): void => {
+    if (!relayOn || relay) return;
+    const gateway = attempt(["exec", container, "node", "-e", GATEWAY_LOOKUP]);
+    if (!gateway || !IPV4.test(gateway)) {
+      relayLog(
+        `Egress: the host-gateway address could not be read in ${container}; host ports ${hostPorts.join(", ")} are not relayed from it to the loopback.`,
+      );
+      return;
+    }
+    relay = (options.startRelay ?? startHostRelay)({
+      bind: gateway,
+      ports: hostPorts,
+      source: () => proxyAddress,
+      // The proxy may have ended since it was last seen, and another
+      // container got its address: each connection asks docker again.
+      verify: async (address) => {
+        const seen = await (options.dockerAsync ?? defaultDockerAsync)([
+          "inspect",
+          "--format",
+          "{{.State.Running}} {{.NetworkSettings.Networks.bridge.IPAddress}}",
+          container,
+        ]).catch(() => "");
+        return seen.trim() === `true ${address}`;
+      },
+      log: relayLog,
+    });
+  };
+
   let started = false;
   return {
     network,
@@ -286,6 +369,7 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
       else if (options.requireLabels) assertOwnNetwork(existing);
       if (started && attempt(["inspect", "--format", "{{.State.Running}}", container]) === "true")
         return;
+      proxyAddress = undefined;
       attempt(["rm", "-f", container]);
       mkdirSync(dirname(logPath), { recursive: true });
       // Docker Desktop names the host host.docker.internal on its own; Linux
@@ -332,6 +416,8 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
       for (let i = 0; i < 50; i++) {
         if ((attempt(["logs", container]) ?? "").includes("egress proxy on")) {
           started = true;
+          if (relayOn) readProxyAddress();
+          startRelay();
           return;
         }
         pause(100);
@@ -339,7 +425,25 @@ export function createEgressRuntime(options: EgressOptions): EgressRuntime {
       throw new Error(`egress proxy ${container} did not start; see docker logs ${container}`);
     },
     stop() {
+      proxyAddress = undefined;
+      relay?.stop();
+      relay = undefined;
       attempt(["rm", "-f", container]);
+    },
+    async unreachableHostPorts() {
+      if (hostPorts.length === 0) return [];
+      try {
+        const out = await (options.dockerAsync ?? defaultDockerAsync)([
+          "exec",
+          container,
+          "node",
+          "-e",
+          probeScript(EGRESS_HOST_TARGET, hostPorts),
+        ]);
+        return probeDown(out);
+      } catch {
+        return undefined;
+      }
     },
     mark() {
       return existsSync(logPath) ? statSync(logPath).size : 0;

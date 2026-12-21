@@ -1321,6 +1321,16 @@ could not be moved to the pushed commit, `wip.pushed` stays true and
 `stop` without `--json` behaves as before: it ends the session, pushes
 nothing and cleans nothing.
 
+A numbered run that ends any other way with uncommitted work in its
+worktree (the gate stayed red, so the agent committed nothing) pushes that
+work the same way, but always to `sandcastle-wip/<run id>/<slot>/<branch>`,
+never to the theme's branch: it has not been through the gate. Commit
+subject: `<commitPrefix>: uncommitted work run <run id> left, not through
+the gate`. `wip.ref` in `result.json` names the branch, and the reason of an
+empty batch names it too, so the next run and the person reading the closed
+draft find it. A clean or removed worktree pushes nothing. Without this the
+work was lost with a cloud machine, which is deleted once the run ends.
+
 ### Claude accounts and limits
 
 The loop never runs on extra usage. Claude Code reports, at every API call,
@@ -1623,7 +1633,24 @@ the Docker host (`host.docker.internal`; on Linux Docker Engine through a
 `host-gateway` entry the harness adds). The agent reaches it as
 `egress-proxy:<port>`, and no other port of the host. `egress-proxy` is in
 `NO_PROXY`, so an HTTP service on a forwarded port is reached directly, not
-through the allowlist. Point the agent's connection string at the alias:
+through the allowlist.
+
+On Linux `host-gateway` is the bridge's gateway address (172.17.0.1), not the
+loopback, and a service published on `127.0.0.1` only does not listen there.
+The supervisor therefore listens on the gateway address for each listed port
+and passes the connection on to `127.0.0.1` (DigitalOcean, Vercel Sandbox,
+any Linux machine). A port already published on every address is reached
+without it. Docker Desktop and OrbStack on a Mac reach the loopback on their
+own.
+
+A numbered run tries each port from the proxy before its first agent call. A
+port that refuses or drops the connection (the database did not come up, or
+the machine cannot reach it) stops the start as failed, with the port in the
+reason. A theme that ends with no change, or an issue left open twice, while
+a port is down ends the run as failed instead: no issue gets `labels.blocked`
+for it.
+
+Point the agent's connection string at the alias:
 
 ```json
 "sandboxEnv": {
