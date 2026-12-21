@@ -57,7 +57,7 @@ test("Opus 5.5 and 5.6 have their own price, not the one of Opus 5", () => {
 });
 
 test("a Claude Code alias resolves to its family's price", () => {
-  assert.deepEqual(resolveModelPrice("fable"), DEFAULT_PRICES["claude-fable-5"]);
+  assert.deepEqual(resolveModelPrice("fable"), DEFAULT_PRICES["claude-fable-5-2"]);
   assert.deepEqual(resolveModelPrice("opus"), DEFAULT_PRICES["claude-opus-5-6"]);
 });
 
