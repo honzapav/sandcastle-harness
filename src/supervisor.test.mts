@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { PassThrough } from "node:stream";
@@ -18,6 +25,7 @@ import {
   PLAN_DONE_SIGNAL,
   REVIEW_DONE_SIGNAL,
 } from "./prompt.mts";
+import { ReviewRecords, type ReviewVerdict } from "./review-record.mts";
 import { RUNS_LOG_PATH } from "./runlog.mts";
 import {
   type AgentRunResult,
@@ -2730,6 +2738,7 @@ test("a later review phase does not review a side PR again that nobody touched",
   const events = join(root, "events.txt");
   const config = reviewConfig(root, "issue", events);
   let listed = 0;
+  let issues = 0;
   const ghOutput = (args: string[]) => {
     if (args.join(" ").startsWith("pr view 12 --json labels,commits")) return LOOP_PR;
     if (!args.join(" ").startsWith("pr list --state open")) return baseDeps.ghOutput(args);
@@ -2740,7 +2749,8 @@ test("a later review phase does not review a side PR again that nobody touched",
       listed === 1
         ? [{ number: 9, head: "test/supervisor-batch", oid: "a" }]
         : [
-            { number: 9, head: "test/supervisor-batch", oid: "a" },
+            // Every issue pushes a commit of its own to the batch PR.
+            { number: 9, head: "test/supervisor-batch", oid: `a${issues}` },
             { number: 12, head: "side", oid: "s" },
           ],
     );
@@ -2751,7 +2761,10 @@ test("a later review phase does not review a side PR again that nobody touched",
       ...baseDeps,
       ghOutput,
       runAgent: async (options) => {
-        if (phaseOf(options) !== "review") return issueDoneResult();
+        if (phaseOf(options) !== "review") {
+          issues++;
+          return issueDoneResult();
+        }
         reviewPrompts.push(readFileSync(options.promptFile ?? "", "utf8"));
         return reviewDone();
       },
@@ -5740,7 +5753,15 @@ test("a finding outside the PR's diff becomes one needs-triage issue: no fix rou
       })),
     );
   const answers: Record<string, (args: string[]) => string> = {
-    "pr list": () => batchPrList([{ number: 9, head: "test/supervisor-batch", oid: "a" }]),
+    // Every issue pushes a commit of its own to the batch PR.
+    "pr list": () =>
+      batchPrList([
+        {
+          number: 9,
+          head: "test/supervisor-batch",
+          oid: `a${phases.filter((phase) => phase === "implement").length}`,
+        },
+      ]),
     "issue list": (args) => (args.includes("needs-triage") ? filed() : baseDeps.ghOutput(args)),
     "issue create": (args) => {
       created.push(args);
@@ -7037,6 +7058,7 @@ async function numberedRun(
         commitMessage: () => "",
         pushWip: () => ({ pushed: true, commit: null, ref: null, reason: null, leftOut: false }),
         confirmAgentStopped: async () => undefined,
+        ownCommits: (shas) => shas,
         ...deps,
       }),
       (e: unknown) => {
@@ -7047,6 +7069,15 @@ async function numberedRun(
   );
   return code;
 }
+
+const workedResult = (): AgentRunResult => ({ ...okResult(), commits: [{ sha: "a1" }] });
+
+/** Every file under `dir`, as one text. */
+const readTree = (dir: string): string =>
+  readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8"))
+    .join("\n");
 
 /** An agent call that never says a word and ends only when it is aborted. */
 const hangs = (options: AgentOptions): Promise<AgentRunResult> =>
@@ -7219,59 +7250,178 @@ test("a PR without a change is not handed to the merge pass", async () => {
 });
 
 const HEAD_9 = "9".repeat(40);
-const reviewAt = (commit: string, body = "Nothing wrong.", login = "sandcastle-bot") =>
-  JSON.stringify({ login, commit, state: "COMMENTED", body });
+const REVIEW_SECRET = "the-webhook-secret-of-the-hosts";
+const signed = (sha: string, verdict: ReviewVerdict, repo = "acme/shop"): string =>
+  new ReviewRecords({ repo, secret: REVIEW_SECRET, comments: () => "" }).marker(
+    9,
+    sha,
+    verdict,
+  ) as string;
 
-for (const row of [
-  { name: "the head is the one reviewed last", reviews: [reviewAt(HEAD_9)], skipped: true },
-  {
-    name: "a commit came after the last review",
-    reviews: [reviewAt("8".repeat(40))],
-    skipped: false,
-  },
-  { name: "there is no review yet", reviews: [], skipped: false },
-  {
-    name: "only somebody else reviewed this head",
-    reviews: [reviewAt(HEAD_9, "Looks fine.", "someone")],
-    skipped: false,
-  },
-  {
-    name: "the last review asked for a fix the PR, still a draft, did not get",
-    reviews: [reviewAt(HEAD_9, "**blocking**: src/a.ts drops the last row.")],
-    draft: true,
-    skipped: false,
-  },
-  {
-    name: "the last review has findings and the PR was handed over",
-    reviews: [reviewAt(HEAD_9, "**major**: src/a.ts drops the last row.")],
-    skipped: true,
-  },
-] as { name: string; reviews: string[]; draft?: boolean; skipped: boolean }[]) {
-  test(`${row.name}: the review ${row.skipped ? "is skipped and the result says why" : "runs"}`, async () => {
-    const root = makeRepoRoot();
-    const config = dispatchConfig(root, {
-      review: { model: "claude-opus-5", when: "run", maxFixRounds: 0 },
-    });
-    const phases: string[] = [];
-    await numberedRun(
+/** A repo whose origin the review marker names. */
+function originRoot(): string {
+  const root = makeRepoRoot();
+  execFileSync("git", ["init", "--quiet"], { cwd: root });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/shop.git"], {
+    cwd: root,
+  });
+  return root;
+}
+
+/** A numbered run over PR #9 at HEAD_9 with these PR comments; what it did about the review. */
+async function runOverPr9(o: {
+  comments?: string[];
+  secret?: string;
+  config?: Record<string, unknown>;
+  agent?: (phase: string) => AgentRunResult;
+}) {
+  const root = originRoot();
+  const config = dispatchConfig(root, {
+    review: { model: "claude-opus-5", when: "run", maxFixRounds: 1 },
+    ...o.config,
+  });
+  const phases: string[] = [];
+  const posted: string[] = [];
+  const envs: unknown[] = [];
+  const ghCalls: string[][] = [];
+  await withEnv({ SANDCASTLE_WEBHOOK_SECRET: o.secret }, () =>
+    numberedRun(
       config,
       root,
       {
+        gh: (args) => {
+          if (args[1] === "comment") posted.push(String(args[4]));
+          ghCalls.push(args);
+        },
+        batchGit: () => "",
         runAgent: async (options) => {
-          phases.push(phaseOf(options));
-          return phaseOf(options) === "implement" ? okResult() : fixNeeded("9");
+          const phase = phaseOf(options);
+          phases.push(phase);
+          envs.push((options.sandbox as unknown as { env: unknown }).env);
+          if (o.agent) return o.agent(phase);
+          return phase === "implement" ? workedResult() : reviewDone();
         },
       },
       [
         ["pr list --state open", JSON.stringify([openPr(9, THEME_3, HEAD_9)])],
-        ["api --paginate repos/{owner}/{repo}/pulls/9/reviews", row.reviews.join("\n")],
-        ["api graphql", "sandcastle-bot"],
-        ["pr view 9 --json isDraft", String(row.draft === true)],
+        ["api --paginate repos/{owner}/{repo}/issues/9/comments", (o.comments ?? []).join("\n\n")],
+        ["pr view 9 --json isDraft,body,labels", '{"isDraft":true,"body":"Closes #3"}'],
+        ["issue view 3", "CLOSED"],
       ],
+      ghCalls,
+    ),
+  );
+  const { reviewSkipped } = runRecord(root, "r7", "result.json");
+  return { phases, posted, envs, ghCalls, reviewSkipped, root };
+}
+
+const isReady = (call: string[]): boolean => call[0] === "pr" && call[1] === "ready";
+
+test("a commit with the hosts' signed marker is not reviewed again, and the result says why", async () => {
+  const run = await runOverPr9({ comments: [signed(HEAD_9, "clean")], secret: REVIEW_SECRET });
+  assert.deepEqual(run.phases, ["implement"]);
+  assert.match(String(run.reviewSkipped), /PR #9 .*9999999, which was already reviewed/);
+  assert.ok(run.ghCalls.some(isReady));
+});
+
+test("a skipped review hides no open finding: the PR stays as the last review left it", async () => {
+  const run = await runOverPr9({
+    comments: [signed(HEAD_9, "handed-over")],
+    secret: REVIEW_SECRET,
+  });
+  assert.deepEqual(run.phases, ["implement"]);
+  assert.match(String(run.reviewSkipped), /findings are still open/);
+  assert.ok(!run.ghCalls.some(isReady));
+});
+
+for (const [name, comments, secret] of [
+  ["the agent's own word for a review", ["RALPH: reviewed at 9999999: clean"], REVIEW_SECRET],
+  ["a marker for the commit before", [signed("8".repeat(40), "clean")], REVIEW_SECRET],
+  ["another repo's marker", [signed(HEAD_9, "clean", "acme/other")], REVIEW_SECRET],
+  ["a damaged signature", [signed(HEAD_9, "clean").replace(/sig=./, "sig=z")], REVIEW_SECRET],
+  ["no secret on this machine", [signed(HEAD_9, "clean")], undefined],
+] as [string, string[], string | undefined][]) {
+  test(`${name}: the review runs`, async () => {
+    const run = await runOverPr9({ comments, secret });
+    assert.deepEqual(run.phases, ["implement", "review"]);
+    assert.equal(run.reviewSkipped, null);
+  });
+}
+
+test("a finished review leaves the marker the next machine skips by, and no agent gets the secret", async () => {
+  const first = await runOverPr9({ secret: REVIEW_SECRET });
+  assert.deepEqual(first.phases, ["implement", "review"]);
+  assert.ok(first.posted.some((body) => body.includes(signed(HEAD_9, "clean"))));
+  const next = await runOverPr9({ secret: REVIEW_SECRET, comments: first.posted });
+  assert.deepEqual(next.phases, ["implement"]);
+  assert.ok(!JSON.stringify([first.envs, first.posted]).includes(REVIEW_SECRET));
+  assert.ok(!readTree(join(first.root, ".sandcastle")).includes(REVIEW_SECRET));
+});
+
+test("a PR handed over with findings is marked so, not as clean", async () => {
+  const run = await runOverPr9({
+    secret: REVIEW_SECRET,
+    agent: (phase) =>
+      phase === "implement" ? workedResult() : phase === "fix" ? fixDone() : fixNeeded("9"),
+  });
+  const bodies = run.posted.join("\n");
+  assert.ok(bodies.includes(signed(HEAD_9, "handed-over")));
+  assert.ok(!bodies.includes(signed(HEAD_9, "clean")));
+});
+
+test("where the agent could read the secret, in host mode or as a sandbox secret, no marker is written or trusted", async () => {
+  const hostMode = await runOverPr9({
+    secret: REVIEW_SECRET,
+    comments: [signed(HEAD_9, "clean")],
+    config: { sandbox: "host" },
+  });
+  assert.deepEqual(hostMode.phases, ["implement", "review"]);
+  assert.ok(!hostMode.posted.some((body) => body.includes("sandcastle-review")));
+  const shared = await withEnv({ SANDCASTLE_SECRET_HOOK: REVIEW_SECRET }, () =>
+    runOverPr9({
+      secret: REVIEW_SECRET,
+      comments: [signed(HEAD_9, "clean")],
+      config: {
+        keychain: { githubToken: "test.github", sandboxSecrets: { HOOK: "test.hook" } },
+      },
+    }),
+  );
+  assert.deepEqual(shared.phases, ["implement", "review"]);
+});
+
+for (const when of ["issue", "run"] as const) {
+  test(`review.when "${when}": an ISSUE_DONE that left the batch without a change starts no review, fix or ready`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root, {
+      review: { model: "claude-opus-5", when, maxFixRounds: 1 },
+    });
+    const phases: string[] = [];
+    const ghCalls: string[][] = [];
+    let calls = 0;
+    await numberedRun(
+      config,
+      root,
+      {
+        gh: (args) => void ghCalls.push(args),
+        // The agent's merge of main is no commit of the batch.
+        ownCommits: () => [],
+        runAgent: async (options) => {
+          phases.push(phaseOf(options));
+          if (phaseOf(options) !== "implement") return fixNeeded("9");
+          return ++calls === 1 ? { ...issueDoneResult(), commits: [{ sha: "m1" }] } : okResult();
+        },
+      },
+      [
+        ["pr list --state open", JSON.stringify([openPr(9, THEME_3)])],
+        [COMPARE_FILES_3, "[]"],
+        [COMPARE_ISSUE_3, "0"],
+        ["pr view 9 --json isDraft,body,labels", '{"isDraft":true,"body":"Closes #3"}'],
+        ["issue view 3", "CLOSED"],
+      ],
+      ghCalls,
     );
-    assert.deepEqual(phases, row.skipped ? ["implement"] : ["implement", "review"]);
-    const said = runRecord(root, "r7", "result.json").reviewSkipped;
-    if (row.skipped) assert.match(String(said), /PR #9.*9999999.*already reviewed/);
-    else assert.equal(said, null);
+    assert.deepEqual([...new Set(phases)], ["implement"]);
+    assert.ok(!ghCalls.some(isReady));
+    assert.match(String(runRecord(root, "r7", "result.json").reviewSkipped), /no change/);
   });
 }

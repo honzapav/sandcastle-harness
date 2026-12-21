@@ -459,61 +459,6 @@ export function reviewTargets(
     .sort((a, b) => a - b);
 }
 
-/** A review on GitHub, as far as skipping the next one needs it. */
-interface PostedReview {
-  login: string;
-  commit: string;
-  state: string;
-  body: string;
-}
-
-const REVIEW_JQ =
-  '.[] | {login: (.user.login // ""), commit: (.commit_id // ""), state, body: (.body // "")}';
-
-/** A severity a fix round is for (prompt/review.md), anywhere in the review's text. */
-const FIX_SEVERITY_RE = /\b(?:blocking|major)\b/i;
-
-function lastReviewBy(gh: GhOutput, pr: number, reviewer: string[]): PostedReview | undefined {
-  const lines = gh([
-    "api",
-    "--paginate",
-    `repos/{owner}/{repo}/pulls/${pr}/reviews`,
-    "--jq",
-    REVIEW_JQ,
-  ]);
-  return lines
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as PostedReview)
-    .filter((review) => review.state !== "PENDING" && reviewer.includes(review.login.toLowerCase()))
-    .at(-1);
-}
-
-/**
- * Why the PR needs no review now: `reviewer` (the agent's login, in all its
- * forms, lowercased) already reviewed the commit that is its head. A draft
- * whose last review names a blocking or major finding gets another review:
- * its fix round never came (the run ended first), and only a review starts
- * one. Undefined when a review is due, or gh could not tell.
- */
-export function reviewedAlready(
-  gh: GhOutput,
-  pr: OpenPullRequest,
-  reviewer: string[],
-): string | undefined {
-  try {
-    const last = lastReviewBy(gh, pr.number, reviewer);
-    if (!last || pr.headOid === "" || last.commit !== pr.headOid) return undefined;
-    if (FIX_SEVERITY_RE.test(last.body)) {
-      const draft = gh(["pr", "view", String(pr.number), "--json", "isDraft", "--jq", ".isDraft"]);
-      if (draft.trim() !== "false") return undefined;
-    }
-    return `PR #${pr.number} has no commit since ${pr.headOid.slice(0, 7)}, which was already reviewed`;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * The PRs of a review's fix request that get fix round `round + 1`, and the
  * rest. The first round takes every PR named; a later one only a PR with a

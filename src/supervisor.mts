@@ -18,7 +18,7 @@ import {
 } from "./accounts.mts";
 import { loopAgent } from "./agent.mts";
 import { hostGitEnv, prepareAgentRepo, scrubAgentRepo } from "./agentrepo.mts";
-import { ghAuthorLookup, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
   fixRoundTargets,
@@ -33,7 +33,6 @@ import {
   readBacklog,
   readyIssueSearch,
   resolveBatchBranch,
-  reviewedAlready,
   reviewTargets,
   type Theme,
   themeNote,
@@ -128,6 +127,7 @@ import {
   writePrompt as writePromptFile,
   writeReviewPrompt as writeReviewPromptFile,
 } from "./prompt.mts";
+import { ReviewRecords } from "./review-record.mts";
 import { runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId, RUN_ID_ENV } from "./run-id.mts";
 import { DB_NAME_ENV, DB_PORT_ENV, expandRunEnv, runEnvFrom } from "./run-ports.mts";
@@ -1787,7 +1787,7 @@ export async function runSupervisor(
   // review. No label: a human adds labels.needsHuman to stop the merge pass.
   // Bookkeeping like markBlocked: a gh failure is logged, never thrown.
   // `gh pr ready` on a PR that is already ready changes nothing.
-  function handToMergePass(pr: number, reason: string): boolean {
+  function handToMergePass(pr: number, reason: string, reviewedSha?: string): boolean {
     // Only the batch's own PR loses the closing keywords of open issues. A PR
     // whose keywords could not be checked stays where it is: its merge could
     // close an open issue.
@@ -1828,7 +1828,7 @@ export async function runSupervisor(
         "comment",
         String(pr),
         "--body",
-        `${reason}; left to the merge pass, the loop leaves this PR alone.\n\n${quoted}`,
+        `${reason}; left to the merge pass, the loop leaves this PR alone.\n\n${quoted}${recordHandOver(pr, reviewedSha)}`,
       ]);
       return true;
     } catch (e) {
@@ -1891,23 +1891,81 @@ export async function runSupervisor(
     }
   }
 
-  let reviewer: string[] | undefined;
-  // A review of commits the agent already reviewed says the same again: the
-  // phase is skipped when that holds for every PR it would cover.
+  // Which commits already had a completed review (review-record.mts). The
+  // marker is signed with the webhook's secret, and only where no agent can
+  // read that: in host mode it runs as this user, and a repo may give its
+  // sandbox the same secret under another name.
+  const reviewSecretKept =
+    inContainer &&
+    webhookSecret !== undefined &&
+    !Object.values(agentEnv).some((value) => value === webhookSecret);
+  const reviewRecords = new ReviewRecords({
+    repo: originRepoOf(repoRoot),
+    secret: reviewSecretKept ? webhookSecret : undefined,
+    comments: (pr) =>
+      ghOutput([
+        "api",
+        "--paginate",
+        `repos/{owner}/{repo}/issues/${pr}/comments`,
+        "--jq",
+        ".[].body",
+      ]),
+  });
+  // PRs whose review was skipped with its findings still open: this end does not mark them ready.
+  const openFindings = new Set<number>();
+
+  // Why there is nothing to review, or undefined when the review is due: the
+  // batch changes nothing yet, or every PR it would cover is at a commit a
+  // completed review already read.
   function skipReview(prs: OpenPullRequest[]): string | undefined {
+    if (trackPr && batchIsEmpty()) return `${branch} has no change against ${config.mainBranch}`;
     if (prs.length === 0) return undefined;
-    if (reviewer === undefined) {
-      const login = ghAuthorLookup(lookup).self();
-      if (login === undefined) return undefined;
-      reviewer = loginForms(login).map((form) => form.toLowerCase());
+    const seen = prs.map((pr) => ({ pr, verdict: reviewRecords.verdictOf(pr.number, pr.headOid) }));
+    if (seen.some(({ verdict }) => verdict === undefined)) return undefined;
+    return seen
+      .map(({ pr, verdict }) => {
+        const why = `PR #${pr.number} has no commit since ${pr.headOid.slice(0, 7)}, which was already reviewed`;
+        if (verdict !== "handed-over") return why;
+        openFindings.add(pr.number);
+        openFixRounds.set(pr.number, "findings of the last review, no commit since");
+        return `${why}; its findings are still open`;
+      })
+      .join("; ");
+  }
+
+  // The head commits of the PRs right now; a review counts for a commit that
+  // was the head before it and still is after it.
+  const headsOf = (prs: number[]): Map<number, string> =>
+    new Map(
+      (listOpenPullRequests(ghOutput) ?? [])
+        .filter((pr) => prs.includes(pr.number) && pr.headOid !== "")
+        .map((pr) => [pr.number, pr.headOid]),
+    );
+
+  // A review that asked for no fix, on record for this process and the next ones.
+  function recordCleanReview(heads: Map<number, string>): void {
+    const after = headsOf([...heads.keys()]);
+    for (const [pr, sha] of heads) {
+      if (after.get(pr) !== sha) continue;
+      openFindings.delete(pr);
+      reviewRecords.note(pr, sha, "clean");
+      const marker = reviewRecords.marker(pr, sha, "clean");
+      if (!marker) continue;
+      try {
+        const body = `Reviewed by the harness at ${sha.slice(0, 7)}, no fix asked for.\n\n${marker}`;
+        gh(["pr", "comment", String(pr), "--body", body]);
+      } catch (e) {
+        log(`Could not note the review on PR #${pr}: ${(e as Error).message}`);
+      }
     }
-    const reasons: string[] = [];
-    for (const pr of prs) {
-      const reason = reviewedAlready(ghOutput, pr, reviewer);
-      if (reason === undefined) return undefined;
-      reasons.push(reason);
-    }
-    return reasons.join("; ");
+  }
+
+  // The same for a PR handed over with findings open; the marker goes into the hand-over's comment.
+  function recordHandOver(pr: number, sha: string | undefined): string {
+    if (sha === undefined || headsOf([pr]).get(pr) !== sha) return "";
+    reviewRecords.note(pr, sha, "handed-over");
+    const marker = reviewRecords.marker(pr, sha, "handed-over");
+    return marker ? `\n\n${marker}` : "";
   }
 
   // Findings outside a PR's diff, filed once each (triage.mts). Bookkeeping
@@ -1953,6 +2011,7 @@ export async function runSupervisor(
     // prefix: a numbered run takes the PR of its own theme and no other.
     const mine = (pr: OpenPullRequest): boolean => !report.active && madeByLoop(pr);
     const prs = reviewTargets(reviewBaseline, openNow ?? [], branch, mine);
+    // An explicit --review-only is asked for: it always reviews.
     reviewSkipped = reviewOnly
       ? undefined
       : skipReview((openNow ?? []).filter((pr) => prs.includes(pr.number)));
@@ -2206,7 +2265,7 @@ export async function runSupervisor(
       // A PR handed over earlier in this start is the merge pass's already.
       const handed = targets
         .filter((pr) => !stillWorkedOn(pr) && !handedToMerge.has(pr))
-        .filter((pr) => handToMergePass(pr, reason));
+        .filter((pr) => handToMergePass(pr, reason, reviewedHeads.get(pr)));
       for (const pr of handed) {
         handedToMerge.set(pr, reason);
         openFixRounds.delete(pr);
@@ -2229,13 +2288,18 @@ export async function runSupervisor(
       return targets;
     }
 
+    let reviewedHeads = new Map<number, string>();
     for (let round = 0; ; round++) {
+      reviewedHeads = headsOf(reviewed());
       const result = await reviewRound(round);
       // A review that asks for nothing confirms the fix rounds before it; a
       // failed one leaves them open for the batch summary.
       if (result === undefined) return;
       fileFindingsOutsideDiff(result, reviewed());
-      if (result.completionSignal !== FIX_NEEDED_SIGNAL) return openFixRounds.clear();
+      if (result.completionSignal !== FIX_NEEDED_SIGNAL) {
+        if (result.completionSignal === REVIEW_DONE_SIGNAL) recordCleanReview(reviewedHeads);
+        return openFixRounds.clear();
+      }
       const targets = fixTargetsOf(result);
       if (round >= review.maxFixRounds)
         return handOver(
@@ -2719,7 +2783,7 @@ export async function runSupervisor(
     batchReason = idle?.reason;
     batchBlocked = idle?.blocked ?? [];
     batchBlockFailed = idle?.blockFailed ?? [];
-    if (ok && !idle?.keepDraft) readyBatchPr();
+    if (ok && !idle?.keepDraft && !(batchPr && openFindings.has(batchPr.number))) readyBatchPr();
     // Themes left waiting for a merge are no finished backlog, whatever the
     // last theme's own end was.
     batchOk = ok && batchWaitingPrs === undefined;
