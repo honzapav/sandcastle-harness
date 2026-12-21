@@ -944,34 +944,122 @@ test("separateRef: only main merged in, or an empty commit, is no work to keep",
   assert.deepEqual([merged.pushed, merged.ref, merged.reason], [true, null, null]);
 });
 
-test("separateRef: commits of a clone whose objects lead elsewhere are not read, and the reason says so", async () => {
-  const lead: [string, (r: Repos) => void][] = [
-    [
-      "alternates",
-      (r) => {
-        mkdirSync(join(r.clone, ".git/objects/info"), { recursive: true });
-        writeFileSync(join(r.clone, ".git/objects/info/alternates"), `${r.origin}/objects\n`);
-      },
-    ],
-    [
-      "a linked directory",
-      (r) => symlinkSync(join(r.origin, "objects"), join(r.clone, ".git/objects/zz")),
-    ],
-  ];
-  for (const [name, plant] of lead) {
-    const r = setup();
-    unpushedCommit(r, "b.txt");
-    plant(r);
-    // With a worktree its files are kept at least, on what origin has.
-    const kept = await wip(r, { separateRef: true });
-    assert.equal(kept.pushed, true, `${name}: ${kept.reason}`);
-    assert.equal(git(r.origin, "show", `${kept.ref}:b.txt`), "b.txt");
-    assert.match(String(kept.reason), /commits .*could not be read/, name);
-    git(r.clone, "worktree", "remove", "--force", r.worktree);
-    const lost = await wip(r, { separateRef: true });
-    assert.equal(lost.pushed, false, name);
-    assert.match(String(lost.reason), /commits .*could not be read/, name);
+/** Another repo of the host, with a branch and a commit nobody but the host may see. */
+function foreignRepo(r: Repos): { dir: string; sha: string } {
+  const dir = join(r.base, "foreign");
+  git(r.base, "init", "--quiet", `--initial-branch=${BRANCH}`, dir);
+  writeFileSync(join(dir, "private.txt"), "private\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "--quiet", "-m", "private");
+  return { dir, sha: git(dir, "rev-parse", "HEAD") };
+}
+
+const FOREIGN: [string, (r: Repos, foreign: { dir: string; sha: string }) => void][] = [
+  [
+    ".git is a link to another repo",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git"), { recursive: true });
+      symlinkSync(join(foreign.dir, ".git"), join(r.clone, ".git"));
+    },
+  ],
+  [
+    ".git is a file that names another repo",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git"), { recursive: true });
+      writeFileSync(join(r.clone, ".git"), `gitdir: ${join(foreign.dir, ".git")}\n`);
+    },
+  ],
+  [
+    ".git/objects is a link to another repo's",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git/objects"), { recursive: true });
+      symlinkSync(join(foreign.dir, ".git/objects"), join(r.clone, ".git/objects"));
+      writeFileSync(join(r.clone, ".git/refs/heads", BRANCH), `${foreign.sha}\n`);
+    },
+  ],
+  [
+    "a directory of the objects is a link",
+    (r, foreign) => {
+      const fan = foreign.sha.slice(0, 2);
+      rmSync(join(r.clone, ".git/objects", fan), { recursive: true, force: true });
+      symlinkSync(join(foreign.dir, ".git/objects", fan), join(r.clone, ".git/objects", fan));
+      writeFileSync(join(r.clone, ".git/refs/heads", BRANCH), `${foreign.sha}\n`);
+    },
+  ],
+  [
+    "the objects name alternates",
+    (r, foreign) => {
+      mkdirSync(join(r.clone, ".git/objects/info"), { recursive: true });
+      const alternates = join(r.clone, ".git/objects/info/alternates");
+      writeFileSync(alternates, `${foreign.dir}/.git/objects\n`);
+      writeFileSync(join(r.clone, ".git/refs/heads", BRANCH), `${foreign.sha}\n`);
+    },
+  ],
+  [
+    "the branch's directory of refs is a link to another repo's",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git/refs/heads"), { recursive: true });
+      symlinkSync(join(foreign.dir, ".git/refs/heads"), join(r.clone, ".git/refs/heads"));
+    },
+  ],
+  [
+    "the clone itself is a link to another repo",
+    (r, foreign) => {
+      rmSync(r.clone, { recursive: true });
+      symlinkSync(foreign.dir, r.clone);
+    },
+  ],
+  [
+    "the directory above the clone is a link",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".."), { recursive: true });
+      git(r.base, "clone", "--quiet", foreign.dir, join(r.base, "elsewhere/agent-repo"));
+      symlinkSync(join(r.base, "elsewhere"), join(r.clone, ".."));
+    },
+  ],
+];
+
+for (const [name, plant] of FOREIGN) {
+  for (const separateRef of [true, false]) {
+    for (const worktree of separateRef ? ["kept", "removed"] : ["kept"]) {
+      test(`${name} (worktree ${worktree}, separateRef ${separateRef}): nothing is pushed, nothing of the other repo is on origin`, async () => {
+        const r = setup();
+        unpushedCommit(r, "b.txt");
+        writeFileSync(join(r.worktree, "a.txt"), "two\n");
+        if (worktree === "removed") git(r.clone, "worktree", "remove", "--force", r.worktree);
+        const foreign = foreignRepo(r);
+        const before = git(r.origin, "for-each-ref");
+        plant(r, foreign);
+        const result = await wip(r, { separateRef });
+        assert.equal(result.pushed, false, JSON.stringify(result));
+        assert.match(String(result.reason), /./);
+        assert.equal(git(r.origin, "for-each-ref"), before);
+        assert.throws(() => git(r.origin, "cat-file", "-e", foreign.sha));
+      });
+    }
   }
+}
+
+test("a worktree whose .git names another repo's admin dir gives no commit of that repo away", async () => {
+  const r = setup();
+  const foreign = foreignRepo(r);
+  const other = join(r.base, "other-worktree");
+  git(foreign.dir, "worktree", "add", "--quiet", "--detach", other);
+  writeFileSync(join(r.worktree, ".git"), readFileSync(join(other, ".git"), "utf8"));
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "two");
+  assert.throws(() => git(r.origin, "cat-file", "-e", foreign.sha));
+});
+
+test("a clone outside the host's repo is not read", async () => {
+  const r = setup();
+  unpushedCommit(r, "b.txt");
+  const moved = join(r.base, "moved");
+  git(r.base, "clone", "--quiet", r.clone, moved);
+  const result = await wip(r, { repo: moved, separateRef: true });
+  assert.equal(result.pushed, false);
+  assert.match(String(result.reason), /not .*inside/);
 });
 
 test("separateRef, host mode: commits of the local branch origin lacks are kept", async () => {

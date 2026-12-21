@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { hostGitEnv } from "./agentrepo.mts";
 import {
   type AsyncDockerExec,
@@ -31,7 +31,12 @@ import type { WipResult } from "./run-result.mts";
 // remote). So:
 //
 // - Nothing of the clone is read while a container of the run still runs
-//   (confirmAgentStopped).
+//   (confirmAgentStopped). No other one ever mounts the clone, and the next
+//   agent call starts only after the push, so what is checked is what is read.
+// - The clone is read only as the host made it: a directory below the host's
+//   repo, with `.git` and what is read in it directories of its own, no link
+//   on the way (refuseOddClone). Anything else could show git a repo of the
+//   host's as the agent's, and its commits would go to GitHub.
 // - Git never runs with a git dir the agent could write: not the clone's,
 //   and not one nested in the worktree (a submodule, a repo the agent made,
 //   a `.git` file pointing anywhere). A worktree that holds one is not
@@ -45,10 +50,10 @@ import type { WipResult } from "./run-result.mts";
 //   files. Only when that commit is still origin's tip does the work go to
 //   the branch itself; otherwise it goes to a branch of its own
 //   (`sandcastle-wip/<run>/<slot>/<branch>`), so nothing anybody pushed is undone.
-// - Commits of the clone that origin lacks are taken over only at a run's end
-//   (`separateRef`), as objects: the clone's object files, with no link and no
-//   alternates among them, are read by a git dir of the host's own, and git
-//   checks each commit, tree and file it fetches from there.
+// - Commits of the clone that origin lacks are taken over only for a run's
+//   separate branch (`separateRef`), as objects: a git dir of the host's own
+//   reads the clone's object files, and git checks each commit, tree and file
+//   it fetches from there.
 
 const GIT_TIMEOUT_MS = 120_000;
 
@@ -224,6 +229,57 @@ function ownWorktree(
   return { path: real };
 }
 
+/** Directories of a clone that are read; each is there or not, never a link or a file. */
+const READ_DIRS = [
+  ".sandcastle",
+  ".sandcastle/worktrees",
+  ".git/refs",
+  ".git/refs/heads",
+  ".git/worktrees",
+];
+
+/**
+ * Throws unless the clone is as the host made it. A `.git` that is a link or
+ * a file, a link anywhere on the way to the clone, its refs or its objects,
+ * and an alternates file all lead to another repo.
+ */
+function refuseOddClone(o: WipOptions): void {
+  const root = realpathSync(o.hostRepo);
+  const below = relative(resolve(o.hostRepo), resolve(o.repo)).split(sep);
+  if (below[0] === "" || below[0] === "..")
+    throw new WipRefused(`the run's clone ${o.repo} is not a directory inside the host's repo`);
+  let path = root;
+  for (const part of below) {
+    path = join(path, part);
+    refuseOddDir(path);
+  }
+  for (const dir of [".git", ".git/objects"]) refuseOddDir(join(path, dir));
+  for (const dir of READ_DIRS)
+    if (lstatSync(join(path, dir), { throwIfNoEntry: false })) refuseOddDir(join(path, dir));
+  refuseOddObjects(join(path, ".git", "objects"));
+}
+
+function refuseOddDir(path: string): void {
+  if (!isDir(path) || realpathSync(path) !== path)
+    throw new WipRefused(`the run's clone is not as the host made it (${path}); it was not read`);
+}
+
+/** Regular files only: git follows a link or an alternates file out of the clone. */
+function refuseOddObjects(objects: string): void {
+  const dirs = [objects];
+  while (dirs.length > 0) {
+    const dir = dirs.pop() as string;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) dirs.push(path);
+      else if (!entry.isFile() || /^(?:http-)?alternates$/i.test(entry.name))
+        throw new WipRefused(
+          `the objects of the run's clone lead elsewhere (${path}); it was not read`,
+        );
+    }
+  }
+}
+
 // ---- The clone's refs, read as plain files: git is never run in the clone. ----
 
 const SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -259,6 +315,10 @@ function cloneRef(gitDir: string, ref: string): string | "absent" | undefined {
   }
   return "absent";
 }
+
+/** The commit a branch of the clone is at, read without git: "absent" when there is none, nothing when it cannot be read. */
+export const cloneBranch = (repo: string, branch: string): string | "absent" | undefined =>
+  cloneRef(join(repo, ".git"), `refs/heads/${branch}`);
 
 /** The commit the worktree is checked out at, from its admin dir in the clone. */
 function worktreeHead(repo: string, worktree: string): string | undefined {
@@ -591,7 +651,7 @@ function leftBase(
   tip: string | undefined,
 ): string | undefined {
   if (o.trustedWorktree === true || worktree) return workBase(g, o, worktree, tip);
-  const local = cloneRef(join(o.repo, ".git"), `refs/heads/${o.branch}`);
+  const local = cloneBranch(o.repo, o.branch);
   if (local === "absent" || (local !== undefined && local === tip)) throw new NothingToPush();
   if (local === undefined)
     throw new WipRefused(`branch ${o.branch} of the run's clone could not be read`);
@@ -640,9 +700,7 @@ function fetchOriginTips(g: PushGit, o: WipOptions, tip: string | undefined): vo
  * their names and for well-formedness.
  */
 function adoptFromClone(g: PushGit, o: WipOptions, sha: string): void {
-  const objects = join(realpathSync(o.repo), ".git", "objects");
-  refuseOddObjects(objects);
-  const reader = g.reader([objects]);
+  const reader = g.reader([join(realpathSync(o.repo), ".git", "objects")]);
   const read = (...args: string[]): string => g.git(`--git-dir=${reader}`, ...args);
   const known = g
     .git("for-each-ref", "--format=^%(objectname)", "refs/remotes/origin", "refs/wip")
@@ -654,21 +712,6 @@ function adoptFromClone(g: PushGit, o: WipOptions, sha: string): void {
   read("update-ref", "refs/heads/left", sha);
   const checked = ["-c", "fetch.fsckObjects=true", "-c", "fetch.unpackLimit=1"];
   g.git(...checked, "fetch", "--quiet", "--no-tags", reader, "+refs/heads/left:refs/wip/left");
-}
-
-/** Only regular files in directories of the clone's own: a link or an alternates file leads git elsewhere. */
-function refuseOddObjects(objects: string): void {
-  if (!isDir(objects)) throw new Error("the clone's objects are not a directory of its own");
-  const dirs = [objects];
-  while (dirs.length > 0) {
-    const dir = dirs.pop() as string;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) dirs.push(path);
-      else if (!entry.isFile() || /^(?:http-)?alternates$/i.test(entry.name))
-        throw new Error(`the clone's objects lead elsewhere (${path.slice(objects.length + 1)})`);
-    }
-  }
 }
 
 interface Parent {
@@ -912,8 +955,10 @@ function lookAtWorktree(o: WipOptions): string | undefined {
   if (!lstatSync(o.repo, { throwIfNoEntry: false })) throw new NothingToPush();
   let worktree: ReturnType<typeof ownWorktree>;
   try {
+    if (o.trustedWorktree !== true) refuseOddClone(o);
     worktree = ownWorktree(o.repo, o.branch);
   } catch (e) {
+    if (e instanceof WipRefused) throw e;
     throw new WipRefused(`the worktree of ${o.branch} could not be looked at: ${firstLine(e)}`);
   }
   if (worktree && "reason" in worktree) throw new WipRefused(worktree.reason);
