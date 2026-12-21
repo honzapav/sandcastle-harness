@@ -19,7 +19,7 @@ test("fills defaults from a minimal config", () => {
   const c = normalizeConfig(minimal);
   assert.equal(c.image, "sandcastle:portuni");
   assert.equal(c.keychain.claudeToken, "sandcastle.claude-code.oauth-token");
-  assert.equal(c.model, "claude-opus-5-6");
+  assert.equal(c.model, "opus");
   assert.deepEqual(c.review, {
     model: "fable",
     fallbackModel: "opus",
