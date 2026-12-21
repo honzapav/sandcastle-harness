@@ -40,6 +40,8 @@
   "cause": null,
   "fault": null,
   "machineRestarted": null,
+  "resumeAt": null,
+  "reviewSkipped": null,
   "cleanup": {
     "removed": ["ports from 21022"],
     "left": ["docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock"],

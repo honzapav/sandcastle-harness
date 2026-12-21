@@ -191,6 +191,23 @@ test("environment overrides model and limits", () => {
   assert.equal(c.maxHours, 1.5);
 });
 
+test("the time one agent call may take and the reset a numbered run waits for: defaults and values", () => {
+  const defaults = normalizeConfig(minimal);
+  assert.equal(defaults.callTimeoutMinutes, 180);
+  assert.equal(defaults.accountWaitMinutes, 15);
+  const set = normalizeConfig({ ...minimal, callTimeoutMinutes: 240, accountWaitMinutes: 30 });
+  assert.equal(set.callTimeoutMinutes, 240);
+  assert.equal(set.accountWaitMinutes, 30);
+  assert.throws(
+    () => normalizeConfig({ ...minimal, callTimeoutMinutes: 0 }),
+    /callTimeoutMinutes must be a positive integer/,
+  );
+  assert.throws(
+    () => normalizeConfig({ ...minimal, accountWaitMinutes: "15" }),
+    /accountWaitMinutes must be a positive integer/,
+  );
+});
+
 test("maxHours is optional and must be a positive number", () => {
   assert.equal(normalizeConfig(minimal).maxHours, undefined);
   assert.equal(normalizeConfig({ ...minimal, maxHours: 8 }).maxHours, 8);

@@ -88,6 +88,18 @@ export interface HarnessConfig {
   /** Agent idle timeout; long for repos whose first build is quiet for minutes. */
   idleTimeoutSeconds: number;
   /**
+   * Wall-clock cap on one agent call (an issue iteration, a review, a fix
+   * round, a batch plan). The idle timeout sees only silence; a call that
+   * keeps talking is ended by this and counts as a failed call.
+   */
+  callTimeoutMinutes: number;
+  /**
+   * How far away the nearest account reset may be for a numbered run to wait
+   * for it when every account is out. Further away the run ends, its work
+   * saved, with outcome `account-limit`. An interactive loop always waits.
+   */
+  accountWaitMinutes: number;
+  /**
    * Percentage of the context window Claude Code compacts at, written into
    * the agent's settings.json. Not nested under `sandbox`, which is the mode.
    */
@@ -276,6 +288,8 @@ const DEFAULTS = {
   maxRuns: 24,
   switchAccountAt: { fiveHour: 85, sevenDay: 95 } as SwitchAccountAt,
   idleTimeoutSeconds: 1800,
+  callTimeoutMinutes: 180,
+  accountWaitMinutes: 15,
   autoCompactWindow: 750_000,
   sandboxSetup: [] as string[],
   sandboxEnv: {} as Record<string, string>,
@@ -337,6 +351,8 @@ export const KNOWN_KEYS = {
     "maxHours",
     "switchAccountAt",
     "idleTimeoutSeconds",
+    "callTimeoutMinutes",
+    "accountWaitMinutes",
     "autoCompactWindow",
     "sandboxSetup",
     "sandboxEnv",
@@ -975,6 +991,16 @@ export function normalizeConfig(raw: unknown): HarnessConfig {
       raw.idleTimeoutSeconds,
       "idleTimeoutSeconds",
       DEFAULTS.idleTimeoutSeconds,
+    ),
+    callTimeoutMinutes: positiveInt(
+      raw.callTimeoutMinutes,
+      "callTimeoutMinutes",
+      DEFAULTS.callTimeoutMinutes,
+    ),
+    accountWaitMinutes: positiveInt(
+      raw.accountWaitMinutes,
+      "accountWaitMinutes",
+      DEFAULTS.accountWaitMinutes,
     ),
     autoCompactWindow: compactWindow(raw.autoCompactWindow, DEFAULTS.autoCompactWindow),
     sandboxSetup: stringList(raw.sandboxSetup, "sandboxSetup"),

@@ -18,7 +18,7 @@ import {
 } from "./accounts.mts";
 import { loopAgent } from "./agent.mts";
 import { hostGitEnv, prepareAgentRepo, scrubAgentRepo } from "./agentrepo.mts";
-import { ghAuthorLookup, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
+import { ghAuthorLookup, loginForms, resolveTrustedAuthors, trustedJqDef } from "./authors.mts";
 import {
   type Backlog,
   fixRoundTargets,
@@ -33,6 +33,7 @@ import {
   readBacklog,
   readyIssueSearch,
   resolveBatchBranch,
+  reviewedAlready,
   reviewTargets,
   type Theme,
   themeNote,
@@ -50,6 +51,7 @@ import {
   gitRunner,
   localBranchState,
   markBatchPrReady,
+  prIsEmpty,
   remoteBranchSha,
   SUBPROCESS_MAX_BUFFER,
   syncCloses,
@@ -401,13 +403,16 @@ function reviewedSince(prs: number[], reviewedAt: (pr: number) => string, since:
 /**
  * The PRs a fix round takes: those the reviewer named, as far as it
  * reviewed them, else every PR it reviewed. Without any list (gh failing)
- * the reviewer's word is all there is. `ignored` are the named ones dropped.
+ * the reviewer's word is all there is, except in a numbered run (`ownOnly`):
+ * a PR it named there may be another run's. `ignored` are the named ones dropped.
  */
 function resolveFixTargets(
   named: number[],
   reviewed: number[],
+  ownOnly: boolean,
 ): { targets: number[]; ignored: number[] } {
-  if (reviewed.length === 0) return { targets: named, ignored: [] };
+  if (reviewed.length === 0)
+    return ownOnly ? { targets: [], ignored: named } : { targets: named, ignored: [] };
   const kept = named.filter((pr) => reviewed.includes(pr));
   return {
     targets: kept.length > 0 ? kept : reviewed,
@@ -482,6 +487,12 @@ export interface AgentRunResult {
 const CONTAINER_RECORD_MS = 10_000;
 const CONTAINER_FIRST_RECORD_MS = 3_000;
 
+function unrefAfter(ms: number, fn: () => void): () => void {
+  const timer = setTimeout(fn, ms);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
 /** Injection points for tests; production uses the defaults. */
 export interface SupervisorDeps {
   runAgent?: (options: Parameters<typeof run>[0]) => Promise<AgentRunResult>;
@@ -522,6 +533,8 @@ export interface SupervisorDeps {
   fetch?: typeof fetch;
   /** The heartbeat's timer; production uses an unref'd setInterval. */
   every?: HeartbeatOptions["every"];
+  /** Calls `fn` once after `ms` unless the returned function is called first (callTimeoutMinutes); production uses an unref'd setTimeout. */
+  after?: (ms: number, fn: () => void) => () => void;
   /** This machine's name for the webhook; production asks the OS. */
   hostname?: () => string;
   /** git for the batch PR's branch bookkeeping, in `cwd`; production runs git with a 60 s timeout. */
@@ -603,6 +616,7 @@ export async function runSupervisor(
         ...BOUNDED,
       }).trim());
   const now = deps.now ?? Date.now;
+  const after = deps.after ?? unrefAfter;
   const loopStartedAt = new Date(now());
   const ownConfig = applyEnvOverrides(baseConfig);
   // The run this supervisor is (run-dir.mts): the launcher passes its id and,
@@ -648,6 +662,8 @@ export async function runSupervisor(
   let runPhase: RunPhase = "prepare";
   let runFacts: () => RunFacts = () => NO_FACTS;
   let runWip: WipResult | null = null;
+  // Why the last review phase was skipped.
+  let reviewSkipped: string | undefined;
   // What keeps the sandbox from its services (egress.hostPorts the proxy
   // cannot reach: the scratch database hostPreStart started), in a sentence,
   // or nothing. Set once the proxy exists; before, nothing is known.
@@ -702,6 +718,10 @@ export async function runSupervisor(
   };
   // The gh calls of the webhook and the batch PR: stderr in the error, 60 s at most.
   const ghBatch = deps.ghOutput ?? ghRunner(repoRoot);
+  // A renewed token no agent may hold (githubapp.mts): the call that is
+  // running ends, and with it the loop, before its last token runs out.
+  let brokenIdentity: string | undefined;
+  const breakCall = new AbortController();
   // Before the first gh call: with an App, GH_TOKEN exists once issued.
   let github: GithubAuth;
   try {
@@ -709,6 +729,10 @@ export async function runSupervisor(
       log,
       now,
       every: deps.every,
+      onRefused: (message) => {
+        brokenIdentity = message;
+        breakCall.abort(new Error(`GitHub: ${message}`));
+      },
       repository: config.githubApp ? originRepoOf(repoRoot) : undefined,
       // A numbered run's gh config is its own: the end of one run removes
       // the directory, and another run's agent would lose its token with it.
@@ -1354,7 +1378,36 @@ export async function runSupervisor(
       },
     };
   };
+  // A call that keeps talking is seen by no idle timeout: it ends after
+  // callTimeoutMinutes, as a failed call. So does one whose GitHub identity broke.
+  const boundedCall = async (options: AgentOptions): Promise<AgentRunResult> => {
+    const overtime = new AbortController();
+    const cancel = after(config.callTimeoutMinutes * 60_000, () =>
+      overtime.abort(
+        new Error(
+          `the agent call was ended after ${config.callTimeoutMinutes} minutes (callTimeoutMinutes)`,
+        ),
+      ),
+    );
+    const signals = [options.signal, overtime.signal, breakCall.signal];
+    try {
+      return await baseRunAgent({
+        ...options,
+        signal: AbortSignal.any(signals.filter((signal) => signal !== undefined)),
+      });
+    } finally {
+      cancel();
+    }
+  };
+  async function endWithoutIdentity(why: string): Promise<never> {
+    const message = `Stopping: GitHub: ${why}.`;
+    log(message);
+    await notifier.send("stopped", message, lastRunId);
+    await finishLoop(`stopped, GitHub: ${why}`, lastRunId, false, "environment");
+    return exit(1);
+  }
   const runAgent: typeof baseRunAgent = async (options) => {
+    if (brokenIdentity !== undefined) await endWithoutIdentity(brokenIdentity);
     egress?.ensure();
     void recordContainers();
     // Soon after the start, when the agent's container is up, then at a slower pace.
@@ -1364,7 +1417,10 @@ export async function runSupervisor(
     every.unref();
     const offset = egress?.mark() ?? 0;
     try {
-      return await baseRunAgent(reported(options));
+      return await boundedCall(reported(options));
+    } catch (e) {
+      if (brokenIdentity !== undefined) await endWithoutIdentity(brokenIdentity);
+      throw e;
     } finally {
       clearTimeout(first);
       clearInterval(every);
@@ -1709,6 +1765,10 @@ export async function runSupervisor(
       log(`Could not check the closing keywords of PR #${pr}: ${(e as Error).message}`);
       return false;
     }
+    if (prIsEmpty(ghBatch, pr)) {
+      log(`PR #${pr} changes no file: not handed to the merge pass, it stays as it is.`);
+      return false;
+    }
     try {
       gh(["pr", "ready", String(pr)]);
     } catch (e) {
@@ -1798,6 +1858,25 @@ export async function runSupervisor(
     }
   }
 
+  let reviewer: string[] | undefined;
+  // A review of commits the agent already reviewed says the same again: the
+  // phase is skipped when that holds for every PR it would cover.
+  function skipReview(prs: OpenPullRequest[]): string | undefined {
+    if (prs.length === 0) return undefined;
+    if (reviewer === undefined) {
+      const login = ghAuthorLookup(lookup).self();
+      if (login === undefined) return undefined;
+      reviewer = loginForms(login).map((form) => form.toLowerCase());
+    }
+    const reasons: string[] = [];
+    for (const pr of prs) {
+      const reason = reviewedAlready(ghOutput, pr, reviewer);
+      if (reason === undefined) return undefined;
+      reasons.push(reason);
+    }
+    return reasons.join("; ");
+  }
+
   // Findings outside a PR's diff, filed once each (triage.mts). Bookkeeping
   // like markBlocked: a gh failure is logged and the review goes on.
   const filedFindings = new Set<string>();
@@ -1837,7 +1916,17 @@ export async function runSupervisor(
     const stillWorkedOn = (pr: number): boolean =>
       midTheme &&
       (batchPr?.number === pr || openNow?.find((open) => open.number === pr)?.head === branch);
-    const prs = reviewTargets(reviewBaseline, openNow ?? [], branch, madeByLoop);
+    // Another run's PR is made by the same App, with the same label and
+    // prefix: a numbered run takes the PR of its own theme and no other.
+    const mine = (pr: OpenPullRequest): boolean => !report.active && madeByLoop(pr);
+    const prs = reviewTargets(reviewBaseline, openNow ?? [], branch, mine);
+    reviewSkipped = reviewOnly
+      ? undefined
+      : skipReview((openNow ?? []).filter((pr) => prs.includes(pr.number)));
+    if (reviewSkipped) {
+      log(`Review skipped: ${reviewSkipped}.`);
+      return;
+    }
     // What the review covers: the PRs it was given, or the batch branch's.
     const reviewed = () =>
       prs.length > 0
@@ -2097,7 +2186,11 @@ export async function runSupervisor(
 
     /** The PRs the review asks a fix round for; logs the numbers it did not review. */
     function fixTargetsOf(result: AgentRunResult): number[] {
-      const { targets, ignored } = resolveFixTargets(fixTargetsIn(result.stdout), reviewed());
+      const { targets, ignored } = resolveFixTargets(
+        fixTargetsIn(result.stdout),
+        reviewed(),
+        report.active,
+      );
       if (ignored.length > 0)
         log(`The reviewer named PRs it did not review (${prList(ignored)}); ignored.`);
       return targets;
@@ -2230,6 +2323,7 @@ export async function runSupervisor(
         changedFiles: summaryReady ? changedFiles() : null,
         wip: runWip,
         fault,
+        reviewSkipped,
       },
     );
   }

@@ -319,6 +319,17 @@ test("markBatchPrReady keeps a draft that only mentions an open issue", () => {
   assert.ok(!calls.some((c) => c[1] === "ready"));
 });
 
+test("a PR that changes no file is never marked ready, whatever its body closes", () => {
+  const { gh, calls } = fakeGh([
+    ["pr view 9 --json changedFiles", "0"],
+    ["pr view 9", '{"isDraft":true,"body":"Closes #3","labels":[]}'],
+    ["issue view 3", "CLOSED"],
+    ["pr ready 9", ""],
+  ]);
+  assert.throws(() => markBatchPrReady(gh, 9), /changes no file/);
+  assert.ok(!calls.some((c) => c[1] === "ready"));
+});
+
 test("markBatchPrReady keeps the line of a closed issue and drops only the open one", () => {
   let body = "Closes #3\nnemá `Closes #59`";
   const { gh, calls } = fakeGh([

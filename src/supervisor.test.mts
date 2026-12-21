@@ -6936,3 +6936,268 @@ test("a run whose supervisor crashes leaves a failed result with the reason", as
   assert.match(String(result.reason), /crashed: timer broke/);
   assert.equal(result.branch, THEME_3);
 });
+
+// The end of an agent call, the loop's token and the PRs a numbered run may touch (0.39.0).
+
+/** A numbered run on THEME_3 to its end; `deps` over the defaults. Returns the root and the exit code. */
+async function numberedRun(
+  config: HarnessConfig,
+  root: string,
+  deps: SupervisorDeps,
+  answers: [string, GhAnswer][] = [],
+  ghCalls: string[][] = [],
+): Promise<number> {
+  let code = -1;
+  await withEnv(THEME_3_PIN, () =>
+    assert.rejects(
+      runSupervisor(config, root, {
+        ...baseDeps,
+        ghOutput: batchGhWith(ghCalls, [
+          ...answers,
+          ["pr list --state open", "[]"],
+          ["pr view 9 --json body,labels,headRefName", '{"body":"","labels":[]}'],
+          [COMPARE_FILES_3, '["src/a.ts"]'],
+          [COMPARE_ISSUE_3, "1"],
+        ]),
+        backlog: () => ({ ready: [{ number: 3 }], tracking: [] }),
+        commitMessage: () => "",
+        pushWip: () => ({ pushed: true, commit: null, ref: null, reason: null, leftOut: false }),
+        confirmAgentStopped: async () => undefined,
+        ...deps,
+      }),
+      (e: unknown) => {
+        if (e instanceof ExitError) code = e.code;
+        return e instanceof ExitError;
+      },
+    ),
+  );
+  return code;
+}
+
+/** An agent call that never says a word and ends only when it is aborted. */
+const hangs = (options: AgentOptions): Promise<AgentRunResult> =>
+  new Promise((_, reject) => {
+    options.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+  });
+
+type AgentOptions = Parameters<NonNullable<SupervisorDeps["runAgent"]>>[0];
+
+test("an agent call past callTimeoutMinutes is ended like any failed call, not like a limit", {
+  timeout: 30_000,
+}, async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, { callTimeoutMinutes: 90 });
+  const timers: { ms: number; fire: () => void; off: boolean }[] = [];
+  const sleeps: number[] = [];
+  let calls = 0;
+  const code = await numberedRun(config, root, {
+    after: (ms, fn) => {
+      const timer = { ms, fire: fn, off: false };
+      timers.push(timer);
+      return () => {
+        timer.off = true;
+      };
+    },
+    sleep: async (ms) => void sleeps.push(ms),
+    runAgent: async (options) => {
+      if (++calls > 1) return okResult();
+      setImmediate(() => timers.at(-1)?.fire());
+      return hangs(options);
+    },
+  });
+  assert.equal(code, 0);
+  assert.equal(calls, 2);
+  assert.deepEqual(
+    timers.map((t) => t.ms),
+    [90 * 60_000, 90 * 60_000],
+  );
+  assert.ok(timers.every((t) => t.off));
+  // The backoff of a failed call, no wait for an account's reset.
+  assert.deepEqual(sleeps, [5 * 60_000]);
+  const events = readFileSync(join(root, "events.txt"), "utf8");
+  assert.match(events, /run-failed/);
+  assert.doesNotMatch(events, /limit-wait|account-switch/);
+});
+
+test("a renewed token no agent may hold ends the run as a fault of the environment", {
+  timeout: 30_000,
+}, async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, { keychain: {}, githubApp: APP_CONFIG.githubApp });
+  let refuse: ((message: string) => void) | undefined;
+  let calls = 0;
+  const code = await numberedRun(config, root, {
+    startGithubAuth: async (_config, options) => {
+      refuse = options.onRefused;
+      if (options.dir) mkdirSync(options.dir, { recursive: true });
+      return { agentEnv: {}, mounts: [], stop: () => {} };
+    },
+    runAgent: async (options) => {
+      calls++;
+      setImmediate(() => refuse?.("the token carries actions: write"));
+      return hangs(options);
+    },
+  });
+  assert.equal(code, 1);
+  assert.equal(calls, 1);
+  const result = runRecord(root, "r7", "result.json");
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.fault, "environment");
+  assert.match(String(result.reason), /carries actions: write/);
+});
+
+const openPr = (number: number, headRefName: string, headRefOid = `h${number}`) => ({
+  number,
+  headRefName,
+  headRefOid,
+  isCrossRepository: false,
+});
+
+test("a numbered run reviews, fixes and hands over its own theme's PR only", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, {
+    review: { model: "claude-opus-5", when: "run", maxFixRounds: 1 },
+  });
+  let listed = 0;
+  let reviewPrompt = "";
+  let fixPrompt = "";
+  const marked: string[][] = [];
+  await numberedRun(
+    config,
+    root,
+    {
+      gh: (args) => void marked.push(args),
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        if (phase === "fix") {
+          fixPrompt = readFileSync(options.promptFile ?? "", "utf8");
+          return fixDone();
+        }
+        reviewPrompt = readFileSync(options.promptFile ?? "", "utf8");
+        return fixNeeded("9 14");
+      },
+    },
+    [
+      [
+        "pr list --state open",
+        // #14 is another run's, opened during this one by the same App, label and prefix.
+        () =>
+          JSON.stringify(
+            listed++ === 0
+              ? [openPr(9, THEME_3)]
+              : [openPr(9, THEME_3), openPr(14, "backlog/issue-6")],
+          ),
+      ],
+      ["pr view 14 --json labels,commits", LOOP_PR],
+    ],
+  );
+  assert.match(reviewPrompt, /for pr in 9; do gh pr view/);
+  assert.match(fixPrompt, /for pr in 9; do gh pr view/);
+  assert.ok(marked.some((c) => c.join(" ") === "pr ready 9"));
+  assert.ok(!marked.some((c) => c.includes("14")), JSON.stringify(marked));
+});
+
+test("a numbered run whose own PR gh does not list takes no fix round on a PR the reviewer named", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, {
+    review: { model: "claude-opus-5", when: "run", maxFixRounds: 1 },
+  });
+  const phases: string[] = [];
+  await numberedRun(config, root, {
+    runAgent: async (options) => {
+      phases.push(phaseOf(options));
+      return phaseOf(options) === "implement" ? okResult() : fixNeeded("14");
+    },
+  });
+  assert.deepEqual(phases, ["implement", "review"]);
+});
+
+test("a PR without a change is not handed to the merge pass", async () => {
+  const root = makeRepoRoot();
+  const config = dispatchConfig(root, {
+    review: { model: "claude-opus-5", when: "run", maxFixRounds: 1 },
+  });
+  const marked: string[][] = [];
+  const ghCalls: string[][] = [];
+  await numberedRun(
+    config,
+    root,
+    {
+      gh: (args) => void marked.push(args),
+      runAgent: async (options) => {
+        const phase = phaseOf(options);
+        if (phase === "implement") return okResult();
+        return phase === "fix" ? fixDone() : fixNeeded("9");
+      },
+    },
+    [
+      ["pr list --state open", JSON.stringify([openPr(9, THEME_3)])],
+      ["pr view 9 --json changedFiles", "0"],
+    ],
+    ghCalls,
+  );
+  assert.ok(ghCalls.some((c) => c.includes("changedFiles")));
+  assert.deepEqual(
+    [...marked, ...ghCalls].filter((c) => c[0] === "pr" && ["ready", "comment"].includes(c[1])),
+    [],
+  );
+});
+
+const HEAD_9 = "9".repeat(40);
+const reviewAt = (commit: string, body = "Nothing wrong.", login = "sandcastle-bot") =>
+  JSON.stringify({ login, commit, state: "COMMENTED", body });
+
+for (const row of [
+  { name: "the head is the one reviewed last", reviews: [reviewAt(HEAD_9)], skipped: true },
+  {
+    name: "a commit came after the last review",
+    reviews: [reviewAt("8".repeat(40))],
+    skipped: false,
+  },
+  { name: "there is no review yet", reviews: [], skipped: false },
+  {
+    name: "only somebody else reviewed this head",
+    reviews: [reviewAt(HEAD_9, "Looks fine.", "someone")],
+    skipped: false,
+  },
+  {
+    name: "the last review asked for a fix the PR, still a draft, did not get",
+    reviews: [reviewAt(HEAD_9, "**blocking**: src/a.ts drops the last row.")],
+    draft: true,
+    skipped: false,
+  },
+  {
+    name: "the last review has findings and the PR was handed over",
+    reviews: [reviewAt(HEAD_9, "**major**: src/a.ts drops the last row.")],
+    skipped: true,
+  },
+] as { name: string; reviews: string[]; draft?: boolean; skipped: boolean }[]) {
+  test(`${row.name}: the review ${row.skipped ? "is skipped and the result says why" : "runs"}`, async () => {
+    const root = makeRepoRoot();
+    const config = dispatchConfig(root, {
+      review: { model: "claude-opus-5", when: "run", maxFixRounds: 0 },
+    });
+    const phases: string[] = [];
+    await numberedRun(
+      config,
+      root,
+      {
+        runAgent: async (options) => {
+          phases.push(phaseOf(options));
+          return phaseOf(options) === "implement" ? okResult() : fixNeeded("9");
+        },
+      },
+      [
+        ["pr list --state open", JSON.stringify([openPr(9, THEME_3, HEAD_9)])],
+        ["api --paginate repos/{owner}/{repo}/pulls/9/reviews", row.reviews.join("\n")],
+        ["api graphql", "sandcastle-bot"],
+        ["pr view 9 --json isDraft", String(row.draft === true)],
+      ],
+    );
+    assert.deepEqual(phases, row.skipped ? ["implement"] : ["implement", "review"]);
+    const said = runRecord(root, "r7", "result.json").reviewSkipped;
+    if (row.skipped) assert.match(String(said), /PR #9.*9999999.*already reviewed/);
+    else assert.equal(said, null);
+  });
+}

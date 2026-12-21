@@ -77,6 +77,9 @@ export function runStatus(deps: StatusDeps): RunStatus {
       fault: result.state === "failed" ? faultOf(result.fault) : null,
       // The run ended by itself: a later restart says nothing of it.
       machineRestarted: null,
+      // A result from before the fields has neither.
+      resumeAt: result.resumeAt ?? null,
+      reviewSkipped: result.reviewSkipped ?? null,
     };
   const base = emptyStatus(paths.runId, readUpdatePending(repoRoot));
   const state = restarting ? undefined : readJsonFile<RunProgress>(file(STATE_FILE));
@@ -114,6 +117,8 @@ function emptyStatus(runId: string, harnessUpdatePending: boolean): RunStatus {
     cause: null,
     fault: null,
     machineRestarted: null,
+    resumeAt: null,
+    reviewSkipped: null,
   };
 }
 

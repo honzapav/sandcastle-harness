@@ -40,6 +40,8 @@
   "cause": null,
   "fault": null,
   "machineRestarted": null,
+  "resumeAt": null,
+  "reviewSkipped": null,
   "cleanup": {
     "removed": [
       "container sandcastle-shop-agent (9f2c1a7b3d4e)",
