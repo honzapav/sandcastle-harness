@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +22,7 @@ import { RUNS_LOG_PATH } from "./runlog.mts";
 import {
   type AgentRunResult,
   agentLogPath,
+  batchOwnCommits,
   installStopSignals,
   runSupervisor,
   runSupervisorReportingCrash,
@@ -4110,6 +4111,7 @@ async function themedHookStart(
   ready: Backlog["ready"],
   answers: [string, GhAnswer][],
   agent: () => Promise<AgentRunResult> = async () => okResult(),
+  extra: SupervisorDeps = {},
 ) {
   const root = makeRepoRoot();
   const { config } = webhookConfig(root);
@@ -4131,6 +4133,7 @@ async function themedHookStart(
             branches.push((options.branchStrategy as { branch: string }).branch);
             return agent();
           },
+          ...extra,
         }),
         (e: unknown) => e instanceof ExitError && e.code === 0,
       ),
@@ -4496,6 +4499,7 @@ test("a resumed branch with earlier work: a start that adds no commit blocks the
 
 test("commits that never reached origin are a failed push: nothing is labelled and the summary says so", async () => {
   const committing = async () => ({ ...okResult(), commits: [{ sha: "a1" }, { sha: "b2" }] });
+  const allOwn = { ownCommits: (shas: string[]) => shas };
   // No PR at all, and origin has no such branch.
   const noBranch = await themedHookStart(
     [{ number: 3 }],
@@ -4504,6 +4508,7 @@ test("commits that never reached origin are a failed push: nothing is labelled a
       ["pr create", fails("HTTP 422")],
     ],
     committing,
+    allOwn,
   );
   assert.deepEqual(blockCalls(noBranch.ghCalls), []);
   assert.equal(
@@ -4518,6 +4523,7 @@ test("commits that never reached origin are a failed push: nothing is labelled a
       [COMPARE_ISSUE_3, "0"],
     ],
     committing,
+    allOwn,
   );
   assert.deepEqual(blockCalls(emptyDraft.ghCalls), []);
   assert.deepEqual(emptyDraft.ghCalls.filter(isPrCall("close")), []);
@@ -4526,6 +4532,74 @@ test("commits that never reached origin are a failed push: nothing is labelled a
     summaryOf(emptyDraft.posted).duvod,
     "Push failed: this start made 2 commits for backlog/issue-3, but origin's branch has none of them. No issue labelled `agent-blocked`.",
   );
+});
+
+test("merges of main are no work of the batch: a start whose only commits merged main is an empty batch, not a failed push", async () => {
+  // Sandcastle reports the merge commit and the commit of main it took in.
+  const merging = async () => ({ ...okResult(), commits: [{ sha: "m1" }, { sha: "c1" }] });
+  const { ghCalls, posted } = await themedHookStart(
+    [{ number: 3 }],
+    [
+      ["pr list --state open", "[]"],
+      [COMPARE_ISSUE_3, "0"],
+    ],
+    merging,
+    { ownCommits: () => [] },
+  );
+  const reason = String(summaryOf(posted).duvod);
+  assert.match(reason, /^Empty batch: backlog\/issue-3 has no change against main\. /);
+  assert.doesNotMatch(reason, /Push failed/);
+  assert.equal(ghCalls.filter(isPrCall("close")).length, 1);
+  assert.deepEqual(blockCallsShort(ghCalls), BLOCK_3);
+});
+
+function gitRepo(): (...args: string[]) => string {
+  const dir = mkdtempSync(join(tmpdir(), "own-commits-"));
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@example.com",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@example.com",
+  };
+  const run = (...args: string[]): string =>
+    execFileSync("git", args, { cwd: dir, env, encoding: "utf8" }).trim();
+  run("init", "--quiet", "--initial-branch=main");
+  return run;
+}
+
+test("batchOwnCommits leaves out a merge of main and the commits of main it brings in", () => {
+  const git = gitRepo();
+  const commit = (message: string): string => {
+    git("commit", "--quiet", "--allow-empty", "-m", message);
+    return git("rev-parse", "HEAD");
+  };
+  commit("base");
+  git("switch", "--quiet", "-c", "backlog/issue-3");
+  commit("RALPH: open batch backlog/issue-3");
+  const tipBefore = git("rev-parse", "HEAD");
+  git("switch", "--quiet", "main");
+  const ofMain = commit("docs: merged on main meanwhile");
+  git("update-ref", "refs/remotes/origin/main", ofMain);
+  git("switch", "--quiet", "backlog/issue-3");
+  git("merge", "--quiet", "--no-edit", "origin/main");
+  const merge = git("rev-parse", "HEAD");
+  const work = commit("RALPH: the issue's work");
+  const reported = git("rev-list", "--reverse", `${tipBefore}..HEAD`).split("\n");
+  assert.deepEqual(new Set(reported), new Set([ofMain, merge, work]));
+  const run = (args: string[]) => git(...args);
+  assert.deepEqual(batchOwnCommits(run, reported, "main"), [work]);
+  assert.deepEqual(batchOwnCommits(run, [merge, ofMain], "main"), []);
+  assert.deepEqual(batchOwnCommits(run, [], "main"), []);
+});
+
+test("batchOwnCommits counts every commit when git cannot tell", () => {
+  const run = (): string => {
+    throw new Error("fatal: bad revision");
+  };
+  assert.deepEqual(batchOwnCommits(run, ["a1", "b2"], "main"), ["a1", "b2"]);
 });
 
 test("an issue gh refuses to label is named in the summary as not blocked", async () => {
