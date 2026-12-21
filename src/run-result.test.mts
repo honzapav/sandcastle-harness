@@ -8,6 +8,7 @@ import {
   accountUse,
   clearRunRecords,
   createRunReport,
+  faultOf,
   NO_FACTS,
   outcomeOf,
   phaseOfAgent,
@@ -160,6 +161,7 @@ test("a numbered run writes its state while it goes on and its result once", () 
     harnessUpdatePending: true,
     wip: null,
     cause: null,
+    fault: null,
     machineRestarted: null,
   });
   // The first result stands, and nothing is written after it.
@@ -185,6 +187,36 @@ test("a failed and a stopped end give the states of the same name", () => {
     // A failed result says why in a word a program can switch on.
     assert.equal(result.cause, state === "failed" ? "error" : null);
   }
+});
+
+test("a failed result names whose side it failed on; any other outcome names none", () => {
+  for (const [end, fault, expected] of [
+    ["stopped before the first run: host port 21000 down", "environment", "environment"],
+    ["stopped, Theme backlog/issue-540 is not in the backlog", "theme", "theme"],
+    ["stopped, authentication failed", undefined, null],
+    // A stop by a human or a signal is no failure of anyone's.
+    ["stopped by SIGHUP", "environment", null],
+  ] as const) {
+    const repo = root();
+    const paths = runPaths("shop", "r8");
+    const report = createRunReport(repo, paths, { processStart: () => undefined });
+    report.finish(NO_FACTS, { ...END, end, ok: false, fault });
+    const result = read<RunStatus>(join(repo, ".sandcastle/logs/runs/r8/result.json"));
+    assert.equal(result.fault, expected, end);
+  }
+  const repo = root();
+  const report = createRunReport(repo, runPaths("shop", "r9"), { processStart: () => undefined });
+  report.finish(NO_FACTS, { ...END, fault: "theme" });
+  const done = read<RunStatus>(join(repo, ".sandcastle/logs/runs/r9/result.json"));
+  assert.equal(done.outcome, "no-change");
+  assert.equal(done.fault, null);
+});
+
+test("a fault read back from a result is one of the two words, or none", () => {
+  assert.equal(faultOf("environment"), "environment");
+  assert.equal(faultOf("theme"), "theme");
+  assert.equal(faultOf(undefined), null);
+  assert.equal(faultOf("machine"), null);
 });
 
 test("run r0 records nothing", () => {

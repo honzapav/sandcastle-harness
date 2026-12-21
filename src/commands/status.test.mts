@@ -305,6 +305,38 @@ test("why a run is failed or unknown, as a cause a program can switch on", () =>
   assert.equal(runStatus(done).cause, null);
 });
 
+test("whose side a failed run failed on: its result's word, environment for a run that left no result", () => {
+  const failed = (fault: unknown): StatusDeps => {
+    const deps = repo("r27");
+    writeJsonFile(runFile(deps.repoRoot, deps.paths, RESULT_FILE), {
+      ...fixture("status-pr"),
+      state: "failed",
+      outcome: "failed",
+      fault,
+    });
+    return deps;
+  };
+  assert.equal(runStatus(failed("theme")).fault, "theme");
+  assert.equal(runStatus(failed("environment")).fault, "environment");
+  // A result from before the field.
+  assert.equal(runStatus(failed(undefined)).fault, null);
+  assert.equal(runStatus(failed("machine")).fault, null);
+  const done = repo("r27");
+  writeJsonFile(runFile(done.repoRoot, done.paths, RESULT_FILE), {
+    ...fixture("status-pr"),
+    fault: "environment",
+  });
+  assert.equal(runStatus(done).fault, null);
+  const gone = repo("r27");
+  writeJsonFile(runFile(gone.repoRoot, gone.paths, STATE_FILE), WORKING);
+  assert.equal(runStatus(gone).fault, "environment");
+  const launched = repo("r30");
+  mkdirSync(join(launched.repoRoot, launched.paths.dir), { recursive: true });
+  writeFileSync(join(launched.repoRoot, launched.paths.dir, "resources.json"), "{}");
+  assert.equal(runStatus(launched).fault, "environment");
+  assert.equal(runStatus(repo("r99")).fault, null);
+});
+
 test("whether the machine restarted under a failed or unknown run: its last sign of life is before the boot", () => {
   const bootAt =
     (at: string) =>

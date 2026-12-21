@@ -145,10 +145,41 @@ test("a start that waited for the lock while the install was replaced hands over
   acquireDirLock(lockDir, { timeoutMs: 0 })();
 });
 
+test("check --update-only brings the clone up to date and checks nothing else: no Docker, no Keychain", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cli-update-"));
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, stdio: "pipe", encoding: "utf8" });
+  git(dir, "init", "-q", "--bare", "origin.git");
+  git(dir, "clone", "-q", "origin.git", "clone");
+  const root = join(dir, "clone");
+  mkdirSync(join(root, ".sandcastle"));
+  writeFileSync(join(root, ".sandcastle/config.json"), JSON.stringify(valid));
+  git(root, "add", ".");
+  git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+  git(root, "branch", "-M", "main");
+  git(root, "push", "-q", "origin", "main");
+  git(root, "branch", "-q", "-u", "origin/main");
+  const called = join(dir, "called");
+  const tools = fakeTools({
+    docker: `echo docker >> ${called}; exit 1`,
+    security: `echo security >> ${called}; exit 1`,
+  });
+  const result = cli(root, ["check", "--update-only"], { PATH: tools.PATH });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^Harness v\d+\.\d+\.\d+ is installed\.$/m);
+  assert.equal(existsSync(called), false);
+  // The update ran under the update lock and let go of it.
+  acquireDirLock(join(root, UPDATE_LOCK_PATH), { timeoutMs: 0 })();
+});
+
 // `cleanup` as a process. Docker and tmux are scripts of this test on PATH,
 // never the real ones; the home and the port registry are throwaway too.
 
-function fakeTools(scripts: { docker?: string; tmux?: string }): NodeJS.ProcessEnv {
+function fakeTools(scripts: {
+  docker?: string;
+  tmux?: string;
+  security?: string;
+}): NodeJS.ProcessEnv {
   const bin = mkdtempSync(join(tmpdir(), "cli-bin-"));
   for (const [name, body] of Object.entries(scripts)) {
     writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
