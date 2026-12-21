@@ -58,11 +58,15 @@ import type { WipResult } from "./run-result.mts";
 const GIT_TIMEOUT_MS = 120_000;
 
 /** Who the commit is by: the harness, not the operator of the machine. */
+export const HARNESS_IDENTITY = {
+  name: "Sandcastle harness",
+  email: "sandcastle-harness@users.noreply.github.com",
+};
 const IDENTITY = {
-  GIT_AUTHOR_NAME: "Sandcastle harness",
-  GIT_AUTHOR_EMAIL: "sandcastle-harness@users.noreply.github.com",
-  GIT_COMMITTER_NAME: "Sandcastle harness",
-  GIT_COMMITTER_EMAIL: "sandcastle-harness@users.noreply.github.com",
+  GIT_AUTHOR_NAME: HARNESS_IDENTITY.name,
+  GIT_AUTHOR_EMAIL: HARNESS_IDENTITY.email,
+  GIT_COMMITTER_NAME: HARNESS_IDENTITY.name,
+  GIT_COMMITTER_EMAIL: HARNESS_IDENTITY.email,
 };
 
 /** Config of every git call made with the git dir of the push. */
@@ -131,6 +135,8 @@ export function leftWorkMessage(commitPrefix: string, runId: string): string {
  */
 export type BackupKind = "account-limit" | "interrupted-call";
 export const BACKUP_TRAILER = "Sandcastle-Backup";
+/** An older backup whose work this one holds too: the run had it restored. */
+export const RESTORED_TRAILER = "Sandcastle-Restored";
 
 /** The run's clone, by the paths a container may mount it by. */
 export function cloneDirs(clone: string): string[] {
@@ -193,6 +199,10 @@ export interface WipOptions {
    * when nothing was uncommitted.
    */
   backup?: BackupKind;
+  /** With `backup`: the older backups the run had restored into this work. */
+  restored?: string[];
+  /** Called with the branch and commit once origin has them. */
+  onPushed?: (ref: string, sha: string) => void;
   limits?: Partial<WipLimits>;
   env?: NodeJS.ProcessEnv;
   /** For tests: called between the commit and the push. */
@@ -851,8 +861,11 @@ function commitWorktree(
   return { commit: g.git("commit-tree", tree, "-p", parent, "-m", message), leftOut };
 }
 
-const commitMessage = (o: WipOptions): string =>
-  o.backup ? `${o.message}\n\n${BACKUP_TRAILER}: ${o.backup}` : o.message;
+function commitMessage(o: WipOptions): string {
+  if (!o.backup) return o.message;
+  const restored = (o.restored ?? []).map((ref) => `${RESTORED_TRAILER}: ${ref}`);
+  return [o.message, "", `${BACKUP_TRAILER}: ${o.backup}`, ...restored].join("\n");
+}
 
 /** A commit that adds nothing: already origin's, or a branch origin does not have and nothing on it. */
 function addsNothing(
@@ -991,6 +1004,7 @@ function pushFrom(o: WipOptions, temp: string): WipResult {
   };
   if (target.there) return result;
   pushCommit(g, o, commit, target.ref, onBranch);
+  o.onPushed?.(target.ref, commit);
   if (!(dirty && worktree && o.trustedWorktree === true && onBranch)) return result;
   const behind = followPushed(g, o, worktree, commit, parent as string);
   return behind === undefined ? result : { ...result, reason: joinReasons(leftOut, behind) };
