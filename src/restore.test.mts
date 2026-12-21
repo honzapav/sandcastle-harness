@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { createWorktree } from "@ai-hero/sandcastle";
 import { prepareAgentRepo } from "./agentrepo.mts";
 import { type RestoreOptions, restoredNote, restoreEarlierRun } from "./restore.mts";
 import { HARNESS_IDENTITY, pushWip, type WipOptions, worktreeOf } from "./wip.mts";
@@ -53,7 +55,8 @@ interface Site {
 }
 
 function site(): Site {
-  const base = mkdtempSync(join(tmpdir(), "restore-"));
+  // The real path, as the supervisor has it: git names worktrees by it.
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "restore-")));
   const origin = join(base, "origin.git");
   const host = join(base, "host");
   git(base, "init", "--quiet", "--bare", "--initial-branch=main", origin);
@@ -303,4 +306,38 @@ test("a run that ends before it did anything with the restored work saves it who
   );
   assert.equal(git(s.origin, "rev-parse", `${second}^`), git(s.origin, "rev-parse", `${first}^`));
   assert.equal(git(s.origin, "log", "-1", "--format=%ae", second), HARNESS_IDENTITY.email);
+});
+
+for (const uncommitted of [true, false]) {
+  test(`the sandcastle library takes over ${uncommitted ? "the restored worktree as it is" : "a branch with restored commits"}`, async () => {
+    const s = site();
+    const old = worktreeFor(s.clone("r7"));
+    const unpushed = commit(old, "RALPH: c", { "c.txt": "c\n" });
+    if (uncommitted) write(old, { "a.txt": "two\n" });
+    await save(s, "r7");
+    const clone = s.clone("r8");
+    assert.ok(restore(clone).restored);
+    const taken = await createWorktree({
+      cwd: clone,
+      branchStrategy: { type: "branch", branch: BRANCH },
+    });
+    assert.equal(taken.worktreePath, worktreeOf(clone, BRANCH));
+    assert.equal(git(taken.worktreePath, "rev-parse", "HEAD"), unpushed);
+    assert.deepEqual(statusOf(taken.worktreePath), uncommitted ? ["M a.txt"] : []);
+  });
+}
+
+test("in a clone reached through a link the work is not restored: the library would refuse the worktree", async () => {
+  const s = site();
+  write(worktreeFor(s.clone("r7")), { "a.txt": "two\n" });
+  await save(s, "r7");
+  const link = join(realpathSync(mkdtempSync(join(tmpdir(), "restore-link-"))), "clone");
+  const clone = s.clone("r8");
+  symlinkSync(clone, link);
+  const refs = git(clone, "for-each-ref");
+  const { restored, log } = restore(link);
+  assert.equal(restored, undefined);
+  assert.match(log, /path .* holds a link/);
+  assert.equal(git(clone, "for-each-ref"), refs);
+  assert.equal(existsSync(worktreeOf(clone, BRANCH)), false);
 });

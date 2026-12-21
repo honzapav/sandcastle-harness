@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, realpathSync, rmSync } from "node:fs";
 import { hostGitEnv } from "./agentrepo.mts";
 import { batchOwnCommits } from "./own-commits.mts";
 import {
@@ -291,6 +291,10 @@ interface Target {
 function checkOut(g: CloneGit, o: RestoreOptions, to: Target): void {
   const worktree = worktreeOf(o.repo, o.branch);
   if (existsSync(worktree)) throw new NotRestored("the clone has a worktree of the branch already");
+  // Git lists the worktree by its real path and the library compares that with
+  // the path it was given: a link in it would make every agent call fail.
+  if (to.uncommitted && realpathSync(o.repo) !== o.repo)
+    throw new NotRestored(`the path of the clone (${o.repo}) holds a link`);
   const ref = `refs/heads/${o.branch}`;
   // The old value is checked; an empty one says the branch must not be there yet.
   g.git("update-ref", ref, to.head, to.local ?? "");
