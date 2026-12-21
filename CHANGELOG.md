@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.40.0
+
+- A numbered run whose Claude accounts are all out no longer holds its place for hours: when the nearest reset is more than `accountWaitMinutes` (default 15) away it saves its work on GitHub and ends with outcome `account-limit`, `resumeAt` (the nearest reset) and `fault: null`, in every phase. No issue is labelled `labels.blocked` and the draft PR stays an open draft. A loop without a run id waits as before. New fixture `fixtures/contract/status-account-limit.json`.
+- The next numbered run on the theme goes on with that work (docker mode): commits origin lacks go back on the batch branch, uncommitted files into the worktree, and the prompt says that none of it passed the gate. Work that collides, or whose branch the agent's account did not push, is left where it is and the log says why. The `sandcastle-wip/…` branch is deleted once the work is on the batch branch on origin.
+- Fix: a run that ends with commits of the batch that never reached origin saves them on `sandcastle-wip/<run>/<slot>/<branch>` too; before, only uncommitted files were saved and the commits were lost with the machine. `wip.reason` says how many there were.
+- New `callTimeoutMinutes` (default 180): a wall-clock cap on one agent call. `idleTimeoutSeconds` sees only silence. The call is ended as a failed call, not as an account limit, and its work is laid back for the next call.
+- Fix: a PR with no change against `mainBranch` is never marked ready, also not when a review hands it to the merge pass, and a batch without a change starts no review and no fix round.
+- Fix: the review and fix rounds of a numbered run take the theme's own PR alone. A run reviewed and fixed PRs of other runs.
+- The review is skipped when every PR under review still has the head commit of its last finished review (#159). The log and the new field `reviewSkipped` say why; open findings stay open. The record is the supervisor's own: in memory within a run, and between runs a marker in a PR comment signed with a key derived from the `webhook` secret, which the container never gets. Without that secret the review runs every time. A clean review therefore leaves one comment on the PR.
+- Security: the GitHub App token is requested with the permissions the loop needs and nothing more (Contents, Issues, Pull requests: write; Actions, Checks, Commit statuses, Metadata: read), at the start and at every renewal. A token that comes back with Workflows or with Actions other than read is revoked and the run fails with `fault: environment`. An App with fewer permissions gets a token with the ones it has.
+- Security: the harness reads the agent's clone for a backup only when it is as the host made it. A `.git` or `.git/objects` replaced by a link to another repo of the machine, or a `.git` file naming one, would have put that repo's objects on GitHub.
+
 ## 0.39.1
 
 - Fix: the agent's merge of `mainBranch` into the batch branch (step 0 of every iteration) and the commits of `mainBranch` it brings in no longer count as the start's commits. A theme whose iterations only merged `mainBranch` and left their work uncommitted (a red gate) ended as "Push failed: this start made 2 commits …, but origin's branch has none of them" with the empty draft kept open and `blocked` empty, instead of an empty batch: draft closed, issues left open twice named in `blocked`, the uncommitted work on `sandcastle-wip/…`. A call whose only commits are such merges also no longer starts the review of `review.when: "issue"` at the theme's end.
