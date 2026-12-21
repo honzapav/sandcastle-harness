@@ -27,21 +27,23 @@ const MARKER_RE =
 export interface ReviewRecordsOptions {
   /** `owner/name`; "" when not known, then no marker is written or read. */
   repo: string;
-  /** The webhook's secret; undefined where the agent could read it too, or there is none. */
-  secret: string | undefined;
+  /** The webhook's secret; undefined where the agent could read it too, or there is none. Asked each time. */
+  secret: () => string | undefined;
   /** The bodies of the PR's comments, as one text; throws when gh fails. */
   comments: (pr: number) => string;
 }
 
 export class ReviewRecords {
   private readonly own = new Map<string, ReviewVerdict>();
-  private readonly key: Buffer | undefined;
   private readonly o: ReviewRecordsOptions;
 
   constructor(o: ReviewRecordsOptions) {
     this.o = o;
-    this.key =
-      o.secret && o.repo ? createHmac("sha256", o.secret).update(KEY_PURPOSE).digest() : undefined;
+  }
+
+  private key(): Buffer | undefined {
+    const secret = this.o.repo ? this.o.secret() : undefined;
+    return secret ? createHmac("sha256", secret).update(KEY_PURPOSE).digest() : undefined;
   }
 
   /** A review of `sha` this supervisor saw to its end. */
@@ -51,17 +53,17 @@ export class ReviewRecords {
 
   /** The signed marker for a PR comment; undefined without a key. */
   marker(pr: number, sha: string, verdict: ReviewVerdict): string | undefined {
-    const signature = this.sign(pr, sha, verdict)?.toString("hex");
-    return (
-      signature &&
-      `<!-- sandcastle-review v1 pr=${pr} sha=${sha} verdict=${verdict} sig=${signature} -->`
-    );
+    const key = this.key();
+    if (!key) return undefined;
+    const signature = this.sign(key, pr, sha, verdict).toString("hex");
+    return `<!-- sandcastle-review v1 pr=${pr} sha=${sha} verdict=${verdict} sig=${signature} -->`;
   }
 
   /** How the completed review of this very commit ended; undefined when none is on record. */
   verdictOf(pr: number, sha: string): ReviewVerdict | undefined {
     const seen = this.own.get(`${pr} ${sha}`);
-    if (seen !== undefined || !this.key) return seen;
+    const key = seen === undefined ? this.key() : undefined;
+    if (!key) return seen;
     let text: string;
     try {
       text = this.o.comments(pr);
@@ -69,25 +71,22 @@ export class ReviewRecords {
       return undefined;
     }
     const verdicts = [...text.matchAll(MARKER_RE)]
-      .filter((match) => this.valid(match, pr, sha))
+      .filter((match) => this.valid(key, match, pr, sha))
       .map((match) => match[3] as ReviewVerdict);
     // Open findings are not forgotten because an earlier review saw none.
     return verdicts.includes("handed-over") ? "handed-over" : verdicts[0];
   }
 
-  private sign(pr: number, sha: string, verdict: string): Buffer | undefined {
-    if (!this.key) return undefined;
-    return createHmac("sha256", this.key)
+  private sign(key: Buffer, pr: number, sha: string, verdict: string): Buffer {
+    return createHmac("sha256", key)
       .update([this.o.repo.toLowerCase(), pr, sha, verdict].join("\n"))
       .digest();
   }
 
-  private valid(match: RegExpMatchArray, pr: number, sha: string): boolean {
+  private valid(key: Buffer, match: RegExpMatchArray, pr: number, sha: string): boolean {
     const [, markedPr, markedSha, verdict, signature] = match;
     if (Number(markedPr) !== pr || markedSha !== sha) return false;
-    const expected = this.sign(pr, sha, String(verdict));
-    return (
-      expected !== undefined && timingSafeEqual(expected, Buffer.from(String(signature), "hex"))
-    );
+    const expected = this.sign(key, pr, sha, String(verdict));
+    return timingSafeEqual(expected, Buffer.from(String(signature), "hex"));
   }
 }

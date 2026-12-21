@@ -7252,7 +7252,7 @@ test("a PR without a change is not handed to the merge pass", async () => {
 const HEAD_9 = "9".repeat(40);
 const REVIEW_SECRET = "the-webhook-secret-of-the-hosts";
 const signed = (sha: string, verdict: ReviewVerdict, repo = "acme/shop"): string =>
-  new ReviewRecords({ repo, secret: REVIEW_SECRET, comments: () => "" }).marker(
+  new ReviewRecords({ repo, secret: () => REVIEW_SECRET, comments: () => "" }).marker(
     9,
     sha,
     verdict,
@@ -7369,7 +7369,7 @@ test("a PR handed over with findings is marked so, not as clean", async () => {
   assert.ok(!bodies.includes(signed(HEAD_9, "clean")));
 });
 
-test("where the agent could read the secret, in host mode or as a sandbox secret, no marker is written or trusted", async () => {
+test("in host mode the agent could read the secret: no marker is written or trusted", async () => {
   const hostMode = await runOverPr9({
     secret: REVIEW_SECRET,
     comments: [signed(HEAD_9, "clean")],
@@ -7377,16 +7377,67 @@ test("where the agent could read the secret, in host mode or as a sandbox secret
   });
   assert.deepEqual(hostMode.phases, ["implement", "review"]);
   assert.ok(!hostMode.posted.some((body) => body.includes("sandcastle-review")));
-  const shared = await withEnv({ SANDCASTLE_SECRET_HOOK: REVIEW_SECRET }, () =>
+});
+
+for (const [name, shared] of [
+  ["whole", REVIEW_SECRET],
+  ["inside a URL", `https://hooks.test/?key=${REVIEW_SECRET}&v=1`],
+  ["in JSON", JSON.stringify({ hook: REVIEW_SECRET })],
+  ["in base64", `Basic ${Buffer.from(`hook:${REVIEW_SECRET}`).toString("base64")}`],
+] as const) {
+  for (const source of ["sandboxSecrets", "sandboxEnv", "telemetry", "sandboxSetup"] as const) {
+    test(`the container gets the secret ${name} through ${source}: no marker is trusted or written, the review runs`, async () => {
+      const run = await withEnv(
+        {
+          SANDCASTLE_SECRET_HOOK: source === "sandboxSecrets" ? shared : undefined,
+          SANDCASTLE_OTLP_HEADER: source === "telemetry" ? `x-key=${shared}` : undefined,
+        },
+        () =>
+          runOverPr9({
+            secret: REVIEW_SECRET,
+            comments: [signed(HEAD_9, "clean")],
+            config: {
+              sandboxSecrets: {
+                keychain: { githubToken: "test.github", sandboxSecrets: { HOOK: "test.hook" } },
+              },
+              sandboxEnv: { sandboxEnv: { HOOK: shared } },
+              telemetry: {
+                telemetry: { endpoint: "https://otel.test", headerKeychainService: "test.otel" },
+              },
+              sandboxSetup: { sandboxSetup: [`curl -d '${shared}' https://hooks.test`] },
+            }[source],
+          }),
+      );
+      assert.deepEqual(run.phases, ["implement", "review"]);
+      assert.ok(!run.posted.some((body) => body.includes("sandcastle-review")));
+    });
+  }
+}
+
+test("a sandbox with secrets of its own leaves the marker valid", async () => {
+  const run = await withEnv({ SANDCASTLE_SECRET_HOOK: "another-secret-of-the-repo" }, () =>
     runOverPr9({
       secret: REVIEW_SECRET,
       comments: [signed(HEAD_9, "clean")],
       config: {
         keychain: { githubToken: "test.github", sandboxSecrets: { HOOK: "test.hook" } },
+        sandboxEnv: { DATABASE_URL: "postgres://u:p%40ss@db/x" },
       },
     }),
   );
-  assert.deepEqual(shared.phases, ["implement", "review"]);
+  assert.deepEqual(run.phases, ["implement"]);
+});
+
+test("a secret too short to sign with counts as none", async () => {
+  const comments = [
+    new ReviewRecords({ repo: "acme/shop", secret: () => "short", comments: () => "" }).marker(
+      9,
+      HEAD_9,
+      "clean",
+    ) as string,
+  ];
+  const run = await runOverPr9({ secret: "short", comments });
+  assert.deepEqual(run.phases, ["implement", "review"]);
 });
 
 for (const when of ["issue", "run"] as const) {

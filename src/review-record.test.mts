@@ -15,7 +15,7 @@ interface Setup {
 const records = (o: Setup = {}): ReviewRecords =>
   new ReviewRecords({
     repo: o.repo ?? "acme/shop",
-    secret: "secret" in o ? o.secret : SECRET,
+    secret: () => ("secret" in o ? o.secret : SECRET),
     comments: () => (o.comments ?? []).join("\n"),
   });
 
@@ -63,7 +63,7 @@ for (const [name, comments, setup] of [
 test("comments GitHub does not give leave the commit unreviewed", () => {
   const failing = new ReviewRecords({
     repo: "acme/shop",
-    secret: SECRET,
+    secret: () => SECRET,
     comments: () => {
       throw new Error("HTTP 502");
     },

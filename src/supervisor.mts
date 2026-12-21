@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
-import { relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { run } from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
@@ -144,6 +144,7 @@ import {
   type WipResult,
 } from "./run-result.mts";
 import { createRunLog, loopId, type SessionRecord } from "./runlog.mts";
+import { revealsSecret, usableSecret } from "./secret-exposure.mts";
 import {
   redact,
   rememberHeader,
@@ -270,13 +271,18 @@ export function installStopSignals(handler: (signal: string) => Promise<void>): 
 }
 
 /** `owner/name` of origin in the host repo; empty when origin is not a GitHub url. */
-function originRepoOf(repoRoot: string): string {
+function originUrlOf(repoRoot: string): string {
   try {
-    return repoFromRemoteUrl(git(["remote", "get-url", "origin"], repoRoot));
+    return git(["remote", "get-url", "origin"], repoRoot);
   } catch {
     return "";
   }
 }
+
+const originRepoOf = (repoRoot: string): string => repoFromRemoteUrl(originUrlOf(repoRoot));
+
+/** A sandbox or agent provider: the library gives the container the environment of both. */
+type WithEnv = { env?: Record<string, string> };
 
 // A synchronous call that never returns stops the heartbeat, maxHours and the
 // stop signals with it, so every gh and git call here has a time limit.
@@ -1441,6 +1447,7 @@ export async function runSupervisor(
   }
   const runAgent: typeof baseRunAgent = async (options) => {
     if (brokenIdentity !== undefined) await endWithoutIdentity(brokenIdentity);
+    noteShared(() => callTexts(options));
     egress?.ensure();
     void recordContainers();
     // Soon after the start, when the agent's container is up, then at a slower pace.
@@ -1894,14 +1901,60 @@ export async function runSupervisor(
   // Which commits already had a completed review (review-record.mts). The
   // marker is signed with the webhook's secret, and only where no agent can
   // read that: in host mode it runs as this user, and a repo may give its
-  // sandbox the same secret under another name.
-  const reviewSecretKept =
-    inContainer &&
-    webhookSecret !== undefined &&
-    !Object.values(agentEnv).some((value) => value === webhookSecret);
+  // sandbox the same secret, whole, inside another value or encoded. Once
+  // seen in what a container gets, it signs nothing for the rest of the start.
+  const reviewSecret = usableSecret(webhookSecret);
+  let secretShared = false;
+  function noteShared(texts: () => Iterable<string>): void {
+    if (!inContainer || reviewSecret === undefined || secretShared) return;
+    try {
+      secretShared = revealsSecret(reviewSecret, texts());
+    } catch (e) {
+      // What the container gets could not be read, so nothing says the secret is not in it.
+      secretShared = true;
+      log(`What the agent's container gets could not be looked through: ${(e as Error).message}`);
+    }
+    if (secretShared)
+      log(
+        "The agent's container can read the webhook's secret, so no review is recorded or skipped by a signed marker.",
+      );
+  }
+  // What the harness puts into every container: its environment, the files it
+  // mounts, the setup commands and origin's url in the clone's git config.
+  // The library adds the variables a .sandcastle/.env of the clone names.
+  function* containerTexts(): Iterable<string> {
+    if (lstatSync(join(runClone, ".sandcastle", ".env"), { throwIfNoEntry: false }))
+      throw new Error("the clone has a .sandcastle/.env of its own");
+    const telemetry = telemetryEnv(config.telemetry, {
+      project: config.project,
+      run: 0,
+      iteration: 0,
+      profile,
+      header: otlpHeader,
+    });
+    yield* Object.values((makeSandbox(telemetry) as WithEnv).env ?? {});
+    yield* pool.accounts.map((account) => account.token);
+    yield* implementSetup.map(({ command }) => command);
+    for (const { hostPath } of github.mounts)
+      for (const entry of readdirSync(hostPath, { recursive: true, withFileTypes: true }))
+        if (entry.isFile()) yield readFileSync(join(entry.parentPath, entry.name), "utf8");
+    yield originUrlOf(repoRoot);
+  }
+  // The same for one call as it goes to the library, with its prompt.
+  function* callTexts(options: AgentOptions): Iterable<string> {
+    yield* Object.values((options.sandbox as WithEnv).env ?? {});
+    yield* Object.values((options.agent as WithEnv).env ?? {});
+    yield* (options.hooks?.sandbox?.onSandboxReady ?? []).map(({ command }) => command);
+    yield* Object.values(options.promptArgs ?? {}).map(String);
+    if (options.prompt) yield options.prompt;
+    if (options.promptFile) yield readFileSync(options.promptFile, "utf8");
+  }
   const reviewRecords = new ReviewRecords({
     repo: originRepoOf(repoRoot),
-    secret: reviewSecretKept ? webhookSecret : undefined,
+    secret: () => {
+      noteShared(containerTexts);
+      return inContainer && !secretShared ? reviewSecret : undefined;
+    },
     comments: (pr) =>
       ghOutput([
         "api",
