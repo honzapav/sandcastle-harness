@@ -1065,9 +1065,16 @@ deletes the clone with the run's folder.
 To get at the work of a kept clone, from the repo:
 
 ```sh
-git fetch .sandcastle/runs/kept/r27 <branch>        # its commits, at FETCH_HEAD
-ls .sandcastle/runs/kept/r27/.sandcastle/worktrees  # its files, to copy from
+# its files, to copy from
+ls .sandcastle/runs/kept/r27/.sandcastle/worktrees
+# its commits: to look at, and to take over at FETCH_HEAD
+git -c safe.bareRepository=explicit -C .sandcastle/runs/kept/r27 log <branch>
+git -c safe.bareRepository=explicit fetch .sandcastle/runs/kept/r27 <branch>
 ```
+
+Run every git command in a kept clone with `-c safe.bareRepository=explicit`:
+without it git in a folder that is a bare repo (`HEAD`, `config`, `objects` and
+`refs`, no `.git`) would use the settings the agent put there.
 
 A worktree there is plain files, no git worktree any more. Do not run git
 inside a `.git.agent` folder or rename one back: it still has the agent's
