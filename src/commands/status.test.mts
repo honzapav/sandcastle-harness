@@ -148,7 +148,7 @@ test("a run that was launched, is not going on and wrote nothing is failed", () 
 });
 
 test("a finished run is its result, whatever else is on record", () => {
-  for (const name of ["status-pr", "status-no-change"]) {
+  for (const name of ["status-pr", "status-no-change", "status-account-limit"]) {
     const result = fixture(name);
     const deps = repo(result.runId, {
       liveness: () => ({ state: "alive", reason: "tmux session" }),
@@ -160,6 +160,13 @@ test("a finished run is its result, whatever else is on record", () => {
   }
   assert.deepEqual(fixture("status-no-change").blocked, [11]);
   assert.deepEqual(fixture("status-no-change").blockFailed, [12]);
+  // What the Dispatcher reads to start the theme again: names it relies on.
+  const limited = fixture("status-account-limit");
+  assert.equal(limited.state, "done");
+  assert.equal(limited.outcome, "account-limit");
+  assert.equal(limited.resumeAt, "2026-12-16T14:35:00.000Z");
+  assert.equal(limited.fault, null);
+  assert.deepEqual(limited.blocked, []);
 });
 
 test("run r0 has no records: its session says working or nothing is known", () => {

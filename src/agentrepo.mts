@@ -1,6 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  type Dirent,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 // The container never sees the host repo's .git. Sandcastle bind-mounts the
 // git dir of the repo it is given read-write (the agent commits into it), and
@@ -220,4 +228,111 @@ export function scrubAgentRepo(repoRoot: string, agentRepoPath: string = AGENT_R
   else if (existsSync(admin))
     for (const name of readdirSync(admin)) removeInside(admin, `${name}/config.worktree`);
   writeConfig(gitDir, agentRepoConfig(originUrl, objectFormat));
+}
+
+/** Characters HFS+ ignores in a name: `.g‌it` is `.git` there. */
+const HFS_IGNORED = /[‌-‏‪-‮⁪-⁯﻿]/g;
+
+/** A name git may take for a git dir on some file system: `.git` in any case, its NTFS short name. */
+export function isDotGit(name: string): boolean {
+  const plain = name.replace(HFS_IGNORED, "").toLowerCase();
+  return plain === ".git" || plain === "git~1";
+}
+
+/** Entries of a tree looked at for a nested git dir before giving up. */
+export const MAX_WALK = 2_000_000;
+
+/**
+ * Whether the clone may hold work that is nowhere else: a worktree, or a
+ * commit on a branch that origin lacks. Throws when the clone is not one to
+ * run git in (scrubAgentRepo).
+ */
+export function mayHoldWork(repoRoot: string, agentRepoPath: string = AGENT_REPO_PATH): boolean {
+  const dir = resolve(repoRoot, agentRepoPath);
+  const worktrees = join(dir, WORKTREES_PATH);
+  if (existsSync(worktrees) && readdirSync(worktrees).length > 0) return true;
+  if (!isThere(join(dir, ".git"))) return false;
+  scrubAgentRepo(repoRoot, agentRepoPath);
+  return hostGit(["rev-list", "--max-count=1", "--branches", "--not", "--remotes"], dir) !== "";
+}
+
+/** A link counts, whatever it points at. */
+const isThere = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+
+/**
+ * Makes the clone safe for a person to run git in, files and commits kept:
+ * scrubAgentRepo, no worktree records or index of the agent's (a worktree's
+ * admin dir names the git dir its config comes from, and git runs git in every
+ * submodule an index names), and every other git dir in it renamed. A git dir
+ * of the clone's that cannot be put back is renamed too. Returns what a person
+ * has to know of it; throws when that rename fails.
+ */
+export function disarmAgentRepo(
+  repoRoot: string,
+  agentRepoPath: string = AGENT_REPO_PATH,
+  maxEntries = MAX_WALK,
+): string[] {
+  const dir = resolve(repoRoot, agentRepoPath);
+  const notes: string[] = [];
+  try {
+    scrubAgentRepo(repoRoot, agentRepoPath);
+    for (const path of ["worktrees", "index"]) removeInside(join(dir, ".git"), path);
+  } catch (e) {
+    if (isThere(join(dir, ".git")))
+      notes.push(`its git dir is now ${putAside(dir, ".git")} (${(e as Error).message})`);
+  }
+  const missed = putNestedAside(dir, maxEntries);
+  if (missed.length > 0) {
+    const more = missed.length > 5 ? "; ..." : "";
+    notes.push(
+      `repos nested in it may still have the agent's git config (${missed.slice(0, 5).join("; ")}${more})`,
+    );
+  }
+  return notes;
+}
+
+/** Renames the entry itself, a link not followed, to a name git does not look for. Returns the name. */
+function putAside(dir: string, name: string): string {
+  let aside = ".git.agent";
+  for (let n = 2; isThere(join(dir, aside)); n++) aside = `.git.agent-${n}`;
+  renameSync(join(dir, name), join(dir, aside));
+  return aside;
+}
+
+/** Puts every git dir below the clone's own aside, links not followed. Returns what was not done, and why. */
+function putNestedAside(root: string, maxEntries: number): string[] {
+  const missed: string[] = [];
+  let seen = 0;
+  // Grows while it is read: the folders found on the way.
+  const dirs = [""];
+  for (const dir of dirs) {
+    const entries = readFolder(root, dir, missed);
+    seen += entries.length;
+    const nested = entries.filter(({ name }) => isDotGit(name));
+    for (const { name } of nested) tryAside(root, join(dir, name), missed);
+    if (seen > maxEntries)
+      return [...missed, `more than ${maxEntries} entries, the rest was not looked through`];
+    const folders = entries.filter((entry) => entry.isDirectory() && !isDotGit(entry.name));
+    for (const { name } of folders) dirs.push(join(dir, name));
+  }
+  return missed;
+}
+
+function readFolder(root: string, dir: string, missed: string[]): Dirent[] {
+  try {
+    return readdirSync(join(root, dir), { withFileTypes: true });
+  } catch (e) {
+    missed.push((e as Error).message);
+    return [];
+  }
+}
+
+function tryAside(root: string, path: string, missed: string[]): void {
+  // The clone's own, which was put back.
+  if (path === ".git") return;
+  try {
+    putAside(join(root, dirname(path)), basename(path));
+  } catch (e) {
+    missed.push((e as Error).message);
+  }
 }

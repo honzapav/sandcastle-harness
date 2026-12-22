@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { prepareAgentRepo } from "./agentrepo.mts";
 import {
   CLEANUP_EXIT,
   CleanupBusyError,
@@ -644,6 +653,123 @@ test("cleanup --orphans after a reboot clears every numbered run of the repo and
   assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r4")), false);
   assert.equal(existsSync(join(s.root, ".sandcastle")), true);
   assert.deepEqual(await cleanupOrphans("shop", s.deps), { runs: [], dockerUnavailable: false });
+});
+
+/** Run r7's clone with a worktree in it, and its result.json. */
+async function leaveWork(result: string | undefined) {
+  const s = setup();
+  const gitIn = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const origin = mkdtempSync(join(tmpdir(), "cleanup-origin-"));
+  gitIn(origin, "init", "--quiet", "--bare", "--initial-branch=main");
+  gitIn(s.root, "init", "--quiet", "--initial-branch=main");
+  gitIn(s.root, "remote", "add", "origin", origin);
+  const user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+  gitIn(s.root, ...user, "commit", "--quiet", "--allow-empty", "-m", "init");
+  gitIn(s.root, "push", "--quiet", "origin", "main");
+  const clone = prepareAgentRepo(s.root, "main", ".sandcastle/runs/r7/agent-repo");
+  await leaveRun(s, "shop", "r7");
+  const worktree = join(clone, ".sandcastle", "worktrees", "b");
+  gitIn(clone, "worktree", "add", "--quiet", "-b", "b", worktree, "HEAD");
+  writeFileSync(join(worktree, "work.txt"), "work\n");
+  gitIn(clone, "config", "core.fsmonitor", "touch PWNED");
+  const records = join(s.root, ".sandcastle", "logs", "runs", "r7");
+  mkdirSync(records, { recursive: true });
+  if (result !== undefined) writeFileSync(join(records, "result.json"), result);
+  const kept = (name = "r7"): string =>
+    join(s.root, ".sandcastle", "runs", "kept", name, ".sandcastle", "worktrees", "b", "work.txt");
+  return { s, clone, worktree, kept, runDir: join(s.root, ".sandcastle", "runs", "r7") };
+}
+const resultWith = (wip: unknown): string => JSON.stringify({ schema: 1, runId: "r7", wip });
+
+test("cleanup --orphans keeps the clone of a run whose work is not all on origin, out of the run's folder", async () => {
+  const ref = "sandcastle-wip/r7/1/b";
+  for (const [name, record, kept] of [
+    ["not pushed", resultWith({ pushed: false, ref: null, leftOut: false }), true],
+    ["pushed in part", resultWith({ pushed: true, ref, leftOut: true }), true],
+    ["no result", undefined, true],
+    ["a result nobody can read", "{", true],
+    ["pushed", resultWith({ pushed: true, ref, leftOut: false }), false],
+    ["nothing left", resultWith(null), false],
+  ] as const) {
+    const { s, kept: keptFile, runDir } = await leaveWork(record);
+    const [result] = (await cleanupOrphans("shop", s.deps)).runs;
+    // The run itself is clean: the Dispatcher starts the next one.
+    assert.ok(result, name);
+    assert.deepEqual([result.left, result.skipped], [[], []], name);
+    assert.equal(existsSync(runDir), false, name);
+    assert.equal(existsSync(keptFile()), kept, name);
+    const moved = result.removed.some((line) => line.includes(".sandcastle/runs/kept/r7"));
+    assert.equal(moved, kept, name);
+    assert.deepEqual((await cleanupOrphans("shop", s.deps)).runs, [], name);
+  }
+});
+
+test("a run without a result whose clone holds nothing leaves nothing behind", async () => {
+  const { s, clone, worktree, runDir } = await leaveWork(undefined);
+  execFileSync("git", ["worktree", "remove", "--force", worktree], { cwd: clone, stdio: "ignore" });
+  await cleanupOrphans("shop", s.deps);
+  assert.equal(existsSync(runDir), false);
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "kept")), false);
+});
+
+test("a kept clone never goes over one that is there already", async () => {
+  const { s, kept } = await leaveWork(undefined);
+  for (const name of ["r7", "r7-2"])
+    mkdirSync(join(s.root, ".sandcastle", "runs", "kept", name), { recursive: true });
+  const [result] = (await cleanupOrphans("shop", s.deps)).runs;
+  assert.ok(result?.removed.some((line) => line.includes(".sandcastle/runs/kept/r7-3")));
+  assert.equal(existsSync(kept("r7-3")), true);
+  const config = join(s.root, ".sandcastle", "runs", "kept", "r7-3", ".git", "config");
+  assert.doesNotMatch(readFileSync(config, "utf8"), /fsmonitor/);
+  assert.equal(existsSync(kept()), false);
+});
+
+for (const [name, damage, aside] of [
+  [
+    "with a link for a hook",
+    (dir) => {
+      mkdirSync(join(dir, "hooks"), { recursive: true });
+      symlinkSync("/bin/sh", join(dir, "hooks", "pre-commit"));
+    },
+    true,
+  ],
+  ["without a HEAD", (dir) => rmSync(join(dir, "HEAD")), true],
+  ["that is gone", (dir) => rmSync(dir, { recursive: true }), false],
+] as [string, (gitDir: string) => void, boolean][]) {
+  test(`a clone with a git dir ${name} is kept with the git dir put aside, and holds no later run back`, async () => {
+    const { s, clone, kept, runDir } = await leaveWork(undefined);
+    damage(join(clone, ".git"));
+    const [result] = (await cleanupOrphans("shop", s.deps)).runs;
+    assert.deepEqual(result?.left, []);
+    assert.equal(existsSync(runDir), false);
+    assert.equal(existsSync(kept()), true);
+    const moved = join(s.root, ".sandcastle", "runs", "kept", "r7");
+    assert.equal(existsSync(join(moved, ".git")), false);
+    assert.equal(existsSync(join(moved, ".git.agent")), aside);
+    assert.equal(/its git dir .*\.git\.agent/.test(String(result?.removed)), aside);
+    assert.deepEqual((await cleanupOrphans("shop", s.deps)).runs, []);
+  });
+}
+
+test("a clone that cannot be moved stays, and is reported as left", async () => {
+  const { s, worktree } = await leaveWork(undefined);
+  writeFileSync(join(s.root, ".sandcastle", "runs", "kept"), "in the way\n");
+  const [result] = (await cleanupOrphans("shop", s.deps)).runs;
+  assert.match(String(result?.left), /agent-repo.*it was not moved/);
+  assert.equal(existsSync(join(worktree, "work.txt")), true);
+});
+
+test("cleanup --run removes the folder also when the run's work is not on origin", async () => {
+  const s = setup();
+  await leaveRun(s, "shop", "r7");
+  mkdirSync(join(s.root, ".sandcastle", "runs", "r7", "agent-repo"), { recursive: true });
+  const records = join(s.root, ".sandcastle", "logs", "runs", "r7");
+  mkdirSync(records, { recursive: true });
+  writeFileSync(join(records, "result.json"), JSON.stringify({ wip: { pushed: false } }));
+  await cleanupRun("shop", "r7", s.deps);
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "kept")), false);
+  assert.equal(existsSync(join(s.root, ".sandcastle", "runs", "r7")), false);
 });
 
 test("cleanup of r0 on request removes its labelled network and proxy and never the .sandcastle directory", async () => {

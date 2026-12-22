@@ -40,8 +40,12 @@ export interface Account {
   readonly token: string;
   /** Epoch ms until which the account is out; 0 when usable. */
   exhaustedUntil: number;
+  /** The reset itself, epoch ms: `exhaustedUntil` is a few minutes later and never more than six hours away. */
+  resetsAt?: number;
   /** Why it is out, for the log. */
   reason?: string;
+  /** Set aside for a short while because the API was busy; nothing said the account is out. */
+  busy?: boolean;
   /** The latest rate-limit state its stream reported. */
   info?: RateLimitInfo;
   /** Epoch ms at which `info` was read from the stream. */
@@ -151,20 +155,31 @@ export function limitTrip(info: RateLimitInfo): string | undefined {
   return undefined;
 }
 
+/** When a set-aside account is tried again, and the reset that time comes from. */
+export interface Reset {
+  until: number;
+  resetsAt: number;
+}
+
+export const resetAt = (at: number, now: number): Reset => ({
+  until: waitUntilMs(at, now),
+  resetsAt: at,
+});
+
 /**
  * When the account the info is about is usable again: the reset of the
  * window the status is about, else of the fullest window. Undefined when the
  * info names no reset still ahead.
  */
-export function resetOf(info: RateLimitInfo, now: number): number | undefined {
+export function resetOf(info: RateLimitInfo, now: number): Reset | undefined {
   const ahead = (seconds: number | undefined) =>
     seconds !== undefined && seconds * 1000 > now ? seconds * 1000 : undefined;
   const main = ahead(info.resetsAt);
-  if (main !== undefined) return waitUntilMs(main, now);
+  if (main !== undefined) return resetAt(main, now);
   const fullest = [...info.windows]
     .filter((window) => ahead(window.resetsAt) !== undefined)
     .sort((a, b) => b.utilization - a.utilization)[0];
-  return fullest?.resetsAt === undefined ? undefined : waitUntilMs(fullest.resetsAt * 1000, now);
+  return fullest?.resetsAt === undefined ? undefined : resetAt(fullest.resetsAt * 1000, now);
 }
 
 /** The window at or over `percent` utilization, with its reset still ahead. */
@@ -177,11 +192,11 @@ export function nearLimit(
   info: RateLimitInfo,
   at: SwitchAccountAt,
   now: number,
-): { window: RateLimitWindow; until: number } | undefined {
+): (Reset & { window: RateLimitWindow }) | undefined {
   for (const window of info.windows) {
     if (window.utilization * 100 < switchPercentFor(window, at)) continue;
     if (window.resetsAt === undefined || window.resetsAt * 1000 <= now) continue;
-    return { window, until: waitUntilMs(window.resetsAt * 1000, now) };
+    return { window, ...resetAt(window.resetsAt * 1000, now) };
   }
   return undefined;
 }
@@ -210,8 +225,16 @@ export class AccountPool {
     return this.accounts.length;
   }
 
-  exhaust(account: Account, until: number, reason: string): void {
+  exhaust(
+    account: Account,
+    until: number,
+    reason: string,
+    resetsAt: number = until,
+    busy = false,
+  ): void {
+    account.busy = busy;
     account.exhaustedUntil = until;
+    account.resetsAt = resetsAt;
     account.reason = reason;
   }
 
@@ -223,9 +246,22 @@ export class AccountPool {
   /** Back in after a wait for its reset: the clock alone is not trusted to say so. */
   release(account: Account): void {
     account.exhaustedUntil = 0;
+    account.busy = undefined;
+    account.resetsAt = undefined;
     account.reason = undefined;
     account.info = undefined;
     account.infoAt = undefined;
+  }
+
+  /** The nearest reset of the accounts that are out, epoch ms. */
+  nearestReset(): number {
+    const live = this.accounts.filter((account) => !account.disabled);
+    return Math.min(...live.map((account) => account.resetsAt ?? account.exhaustedUntil));
+  }
+
+  /** Whether one of the accounts is only set aside because the API was busy. */
+  someBusy(): boolean {
+    return this.accounts.some((account) => !account.disabled && account.busy === true);
   }
 
   /**
@@ -254,7 +290,7 @@ export class AccountPool {
  * account is out. `tripped` says why, and until when the account is out.
  */
 export class LimitGuard {
-  tripped?: { reason: string; until?: number };
+  tripped?: { reason: string; reset?: Reset };
   readonly account: Account;
   private readonly now: () => number;
 
@@ -284,7 +320,7 @@ export class LimitGuard {
     this.account.infoAt = this.now();
     const reason = limitTrip(info);
     if (!reason || this.tripped) return undefined;
-    this.tripped = { reason, until: resetOf(info, this.now()) };
+    this.tripped = { reason, reset: resetOf(info, this.now()) };
     return reason;
   }
 }

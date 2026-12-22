@@ -32,7 +32,12 @@ export type RunState =
   | "stopped"
   | "unknown";
 export type RunPhase = "prepare" | "implement" | "review" | "fix" | "hand-over";
-export type RunOutcome = "pr" | "no-change" | "failed" | "stopped";
+/**
+ * `account-limit`: every Claude account was out and none came back soon; the
+ * run saved its work and ended, and `resumeAt` says when another run of the
+ * theme can go on with it. No failure of the theme or the machine.
+ */
+export type RunOutcome = "pr" | "no-change" | "failed" | "stopped" | "account-limit";
 /**
  * Why a run is failed or unknown. `error`: the run's result says it failed;
  * `supervisor-gone`: its supervisor died without a result; `pid-stale`: its
@@ -81,7 +86,7 @@ export interface WipResult {
   /** True also when there was nothing to push (`ref` is null then). */
   pushed: boolean;
   commit: string | null;
-  /** The branch on origin that took the work: the run's branch, or `sandcastle-wip/<run>/<slot>/<branch>` (slots 1 to 10, the first free one) when origin's branch had moved or is gone, or the work's base is not known. */
+  /** The branch on origin that took the work: the run's branch, or `sandcastle-wip/<run>/<slot>/<branch>` (slots 1 to 50, the first free one) when origin's branch had moved or is gone, or the work's base is not known. */
   ref: string | null;
   /** Why nothing was pushed; with `pushed`, what was left out or what went wrong after the push. */
   reason: string | null;
@@ -119,6 +124,10 @@ export interface RunStatus {
   fault: RunFault | null;
   /** Whether the machine booted after the run's supervisor or launcher started; null when not known. */
   machineRestarted: boolean | null;
+  /** `account-limit`: when the first account is back, ISO; null for every other outcome. */
+  resumeAt: string | null;
+  /** Why the run's last review phase was skipped; null when it was not. */
+  reviewSkipped: string | null;
 }
 
 /** What the supervisor knows of its run while it goes on. */
@@ -184,11 +193,19 @@ export function accountUse(account: Account | undefined): AccountUse | null {
  * its end, `reason` the batch's `duvod` (`Empty batch:`, `No new commit:`,
  * `Push failed:`), when it has one.
  */
-export function outcomeOf(o: { end: string; ok: boolean; reason?: string; pr: RunPr | null }): {
+export function outcomeOf(o: {
+  end: string;
+  ok: boolean;
+  reason?: string;
+  pr: RunPr | null;
+  resumeAt?: string;
+}): {
   outcome: RunOutcome;
   reason: string | null;
 } {
   if (o.end.startsWith("stopped by ")) return { outcome: "stopped", reason: o.end };
+  if (o.resumeAt !== undefined)
+    return { outcome: "account-limit", reason: o.reason ? `${o.end}. ${o.reason}` : o.end };
   if (o.reason?.startsWith("Push failed:")) return { outcome: "failed", reason: o.reason };
   if (!o.ok) return { outcome: "failed", reason: o.reason ? `${o.end}. ${o.reason}` : o.end };
   if (o.reason) return { outcome: "no-change", reason: o.reason };
@@ -269,6 +286,9 @@ export interface RunEnd {
   wip: WipResult | null;
   /** Whose side the run failed on, when it failed (RunFault). */
   fault?: RunFault;
+  /** The run ended because every account was out: when the first is back, ISO. */
+  resumeAt?: string;
+  reviewSkipped?: string;
 }
 
 export interface RunReport {
@@ -365,6 +385,8 @@ export function createRunReport(
         fault: outcome === "failed" ? (end.fault ?? null) : null,
         // A fact of when status is asked: status reads it then.
         machineRestarted: null,
+        resumeAt: outcome === "account-limit" ? (end.resumeAt ?? null) : null,
+        reviewSkipped: end.reviewSkipped ?? null,
       };
       guarded(RESULT_FILE, () => writeJsonFile(runFile(repoRoot, paths, RESULT_FILE), result));
     },

@@ -270,6 +270,17 @@ test("a second push of a run's unfinished work with other content goes to a new 
   assert.match(String(again.ref), /^sandcastle-wip\/r7\/[123]\/backlog\/issue-4$/);
 });
 
+test("a run has a separate branch for the work left after each of its calls", async () => {
+  const r = setup();
+  const main = git(r.origin, "rev-parse", "main");
+  const calls = 24; // maxRuns
+  for (let slot = 1; slot <= calls; slot++)
+    git(r.origin, "update-ref", `refs/heads/${wipRef("r7", BRANCH, slot)}`, main);
+  writeFileSync(join(r.worktree, "new.txt"), "new\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.ref, wipRef("r7", BRANCH, calls + 1), String(result.reason));
+});
+
 test("a slot somebody takes between the look and the push is not pushed over", async () => {
   const r = setup();
   git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
@@ -471,7 +482,7 @@ test("more than the limits allow is not pushed at all, and the reason names the 
   assert.equal(fits.pushed, true, String(fits.reason));
 });
 
-test("without a worktree: nothing to push when the clone's branch is what origin has, no push when it is not", async () => {
+test("without a worktree: nothing to push when the clone's branch is what origin has, its commits on the separate branch when it is not", async () => {
   const r = setup();
   const before = git(r.origin, "rev-parse", BRANCH);
   writeFileSync(join(r.worktree, "b.txt"), "b\n");
@@ -479,8 +490,9 @@ test("without a worktree: nothing to push when the clone's branch is what origin
   git(r.worktree, "commit", "--quiet", "-m", "RALPH: b");
   git(r.clone, "worktree", "remove", "--force", r.worktree);
   const ahead = await wip(r);
-  assert.equal(ahead.pushed, false);
-  assert.match(String(ahead.reason), /no worktree.*commits.*not read/);
+  assert.equal(ahead.pushed, true, String(ahead.reason));
+  assert.equal(ahead.ref, wipRef("r7", BRANCH));
+  assert.equal(git(r.origin, "show", `${ahead.ref}:b.txt`), "b");
   assert.equal(git(r.origin, "rev-parse", BRANCH), before);
   git(r.clone, "push", "--quiet", "origin", BRANCH);
   assert.deepEqual(await wip(r), {
@@ -880,4 +892,400 @@ test("separateRef: a clean worktree, or none, pushes nothing and makes no branch
   const gone = await wip(r, { separateRef: true });
   assert.deepEqual([gone.pushed, gone.ref, gone.commit], [true, null, null]);
   assert.equal(git(r.origin, "for-each-ref", "refs/heads/sandcastle-wip"), "");
+});
+
+/** The agent commits in its worktree and does not push. */
+function unpushedCommit(r: Repos, name: string): string {
+  writeFileSync(join(r.worktree, name), `${name}\n`);
+  git(r.worktree, "add", "-A");
+  git(r.worktree, "commit", "--quiet", "-m", `RALPH: ${name}`);
+  return git(r.worktree, "rev-parse", "HEAD");
+}
+
+for (const worktree of ["clean", "removed by the library"] as const) {
+  test(`separateRef: commits origin's branch lacks are kept, worktree ${worktree}`, async () => {
+    const r = setup();
+    const before = git(r.origin, "rev-parse", BRANCH);
+    unpushedCommit(r, "b.txt");
+    const tip = unpushedCommit(r, "c.txt");
+    if (worktree !== "clean") git(r.clone, "worktree", "remove", "--force", r.worktree);
+    const result = await wip(r, { separateRef: true });
+    assert.equal(result.pushed, true, String(result.reason));
+    assert.equal(result.ref, wipRef("r7", BRANCH));
+    assert.equal(result.commit, null);
+    assert.match(String(result.reason), /2 commits .*backlog\/issue-4 on origin lacks/);
+    assert.equal(git(r.origin, "rev-parse", result.ref as string), tip);
+    assert.equal(git(r.origin, "rev-parse", BRANCH), before);
+    // A second end finds the same work there already.
+    assert.equal((await wip(r, { separateRef: true })).ref, result.ref);
+  });
+}
+
+test("separateRef: uncommitted work goes on top of the commits origin lacks", async () => {
+  const r = setup();
+  const tip = unpushedCommit(r, "b.txt");
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(git(r.origin, "rev-parse", `${result.ref}^`), tip);
+  assert.equal(result.commit, git(r.origin, "rev-parse", result.ref as string));
+  assert.match(String(result.reason), /1 commit .*on origin lacks/);
+});
+
+test("separateRef: a branch that never reached origin is kept with its commits", async () => {
+  const r = setup();
+  git(r.origin, "update-ref", "-d", `refs/heads/${BRANCH}`);
+  const tip = unpushedCommit(r, "b.txt");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.pushed, true, String(result.reason));
+  assert.equal(git(r.origin, "rev-parse", result.ref as string), tip);
+});
+
+test("separateRef: only main merged in, or an empty commit, is no work to keep", async () => {
+  const r = setup();
+  git(r.worktree, "commit", "--quiet", "--allow-empty", "-m", "RALPH: open batch");
+  assert.equal((await wip(r, { separateRef: true })).ref, null);
+  writeFileSync(join(r.host, "main.txt"), "main\n");
+  git(r.host, "add", "main.txt");
+  git(r.host, "commit", "--quiet", "-m", "main moves on");
+  git(r.host, "push", "--quiet", "origin", "main");
+  git(r.clone, "fetch", "--quiet", "origin");
+  // The host's repo has not fetched main: origin says what is main's.
+  git(r.host, "update-ref", "refs/remotes/origin/main", "HEAD^");
+  git(r.worktree, "merge", "--quiet", "--no-ff", "--no-edit", "origin/main");
+  const merged = await wip(r, { separateRef: true });
+  assert.deepEqual([merged.pushed, merged.ref, merged.reason], [true, null, null]);
+});
+
+/** Another repo of the host, with a branch and a commit nobody but the host may see. */
+function foreignRepo(r: Repos): { dir: string; sha: string } {
+  const dir = join(r.base, "foreign");
+  git(r.base, "init", "--quiet", `--initial-branch=${BRANCH}`, dir);
+  writeFileSync(join(dir, "private.txt"), "private\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "--quiet", "-m", "private");
+  return { dir, sha: git(dir, "rev-parse", "HEAD") };
+}
+
+const FOREIGN: [string, (r: Repos, foreign: { dir: string; sha: string }) => void][] = [
+  [
+    ".git is a link to another repo",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git"), { recursive: true });
+      symlinkSync(join(foreign.dir, ".git"), join(r.clone, ".git"));
+    },
+  ],
+  [
+    ".git is a file that names another repo",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git"), { recursive: true });
+      writeFileSync(join(r.clone, ".git"), `gitdir: ${join(foreign.dir, ".git")}\n`);
+    },
+  ],
+  [
+    ".git/objects is a link to another repo's",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git/objects"), { recursive: true });
+      symlinkSync(join(foreign.dir, ".git/objects"), join(r.clone, ".git/objects"));
+      writeFileSync(join(r.clone, ".git/refs/heads", BRANCH), `${foreign.sha}\n`);
+    },
+  ],
+  [
+    "a directory of the objects is a link",
+    (r, foreign) => {
+      const fan = foreign.sha.slice(0, 2);
+      rmSync(join(r.clone, ".git/objects", fan), { recursive: true, force: true });
+      symlinkSync(join(foreign.dir, ".git/objects", fan), join(r.clone, ".git/objects", fan));
+      writeFileSync(join(r.clone, ".git/refs/heads", BRANCH), `${foreign.sha}\n`);
+    },
+  ],
+  [
+    "the objects name alternates",
+    (r, foreign) => {
+      mkdirSync(join(r.clone, ".git/objects/info"), { recursive: true });
+      const alternates = join(r.clone, ".git/objects/info/alternates");
+      writeFileSync(alternates, `${foreign.dir}/.git/objects\n`);
+      writeFileSync(join(r.clone, ".git/refs/heads", BRANCH), `${foreign.sha}\n`);
+    },
+  ],
+  [
+    "the branch's directory of refs is a link to another repo's",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".git/refs/heads"), { recursive: true });
+      symlinkSync(join(foreign.dir, ".git/refs/heads"), join(r.clone, ".git/refs/heads"));
+    },
+  ],
+  [
+    "the clone itself is a link to another repo",
+    (r, foreign) => {
+      rmSync(r.clone, { recursive: true });
+      symlinkSync(foreign.dir, r.clone);
+    },
+  ],
+  [
+    "the directory above the clone is a link",
+    (r, foreign) => {
+      rmSync(join(r.clone, ".."), { recursive: true });
+      git(r.base, "clone", "--quiet", foreign.dir, join(r.base, "elsewhere/agent-repo"));
+      symlinkSync(join(r.base, "elsewhere"), join(r.clone, ".."));
+    },
+  ],
+];
+
+for (const [name, plant] of FOREIGN) {
+  for (const separateRef of [true, false]) {
+    for (const worktree of separateRef ? ["kept", "removed"] : ["kept"]) {
+      test(`${name} (worktree ${worktree}, separateRef ${separateRef}): nothing is pushed, nothing of the other repo is on origin`, async () => {
+        const r = setup();
+        unpushedCommit(r, "b.txt");
+        writeFileSync(join(r.worktree, "a.txt"), "two\n");
+        if (worktree === "removed") git(r.clone, "worktree", "remove", "--force", r.worktree);
+        const foreign = foreignRepo(r);
+        const before = git(r.origin, "for-each-ref");
+        plant(r, foreign);
+        const result = await wip(r, { separateRef });
+        assert.equal(result.pushed, false, JSON.stringify(result));
+        assert.match(String(result.reason), /./);
+        assert.equal(git(r.origin, "for-each-ref"), before);
+        assert.throws(() => git(r.origin, "cat-file", "-e", foreign.sha));
+      });
+    }
+  }
+}
+
+test("a worktree whose .git names another repo's admin dir gives no commit of that repo away", async () => {
+  const r = setup();
+  const foreign = foreignRepo(r);
+  const other = join(r.base, "other-worktree");
+  git(foreign.dir, "worktree", "add", "--quiet", "--detach", other);
+  writeFileSync(join(r.worktree, ".git"), readFileSync(join(other, ".git"), "utf8"));
+  writeFileSync(join(r.worktree, "a.txt"), "two\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "two");
+  assert.throws(() => git(r.origin, "cat-file", "-e", foreign.sha));
+});
+
+test("a clone outside the host's repo is not read", async () => {
+  const r = setup();
+  unpushedCommit(r, "b.txt");
+  const moved = join(r.base, "moved");
+  git(r.base, "clone", "--quiet", r.clone, moved);
+  const result = await wip(r, { repo: moved, separateRef: true });
+  assert.equal(result.pushed, false);
+  assert.match(String(result.reason), /not .*inside/);
+});
+
+test("separateRef, host mode: commits of the local branch origin lacks are kept", async () => {
+  const r = hostSetup();
+  const tip = unpushedCommit(r, "b.txt");
+  const result = await hostWip(r, { separateRef: true });
+  assert.equal(git(r.origin, "rev-parse", result.ref as string), tip);
+  assert.notEqual(git(r.origin, "rev-parse", BRANCH), tip);
+});
+
+// Files that cannot be taken never cost the commits, nor, at a run's end, the other files.
+const REFUSED: [string, (r: Repos) => Partial<WipOptions>, RegExp][] = [
+  [
+    "a nested repo",
+    (r) => {
+      git(r.worktree, "init", "--quiet", "sub");
+      writeFileSync(join(r.worktree, "sub", "f.txt"), "f\n");
+      return {};
+    },
+    /git dir of its own.*sub/,
+  ],
+  [
+    "a file over the limit",
+    (r) => {
+      writeFileSync(join(r.worktree, "big.bin"), "x".repeat(20));
+      return { limits: { maxFileBytes: 9 } };
+    },
+    /big\.bin is 20 bytes/,
+  ],
+];
+const TOO_MANY: Partial<WipOptions> = { limits: { maxFiles: 0 } };
+const TOO_MANY_RE = /1 changed files, more than the 0/;
+
+for (const [name, make, why] of REFUSED) {
+  test(`a run's end with ${name} in the worktree saves the commits and the other files, and names what is left out`, async () => {
+    for (const committed of [true, false]) {
+      const r = setup();
+      const tip = committed ? unpushedCommit(r, "b.txt") : git(r.origin, "rev-parse", BRANCH);
+      writeFileSync(join(r.worktree, "a.txt"), "changed!\n");
+      const result = await wip(r, { ...make(r), separateRef: true });
+      assert.equal(result.pushed, true, String(result.reason));
+      assert.equal(result.leftOut, true);
+      assert.match(String(result.reason), why);
+      git(r.origin, "merge-base", "--is-ancestor", tip, result.ref as string);
+      assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "changed!");
+      assert.doesNotMatch(git(r.origin, "ls-tree", "-r", String(result.ref)), /sub|big/);
+    }
+  });
+
+  test(`a stop with ${name} in the worktree takes no file, only the commits origin lacks`, async () => {
+    const r = setup();
+    const tip = unpushedCommit(r, "b.txt");
+    writeFileSync(join(r.worktree, "a.txt"), "changed!\n");
+    const result = await wip(r, make(r));
+    assert.equal(result.leftOut, true);
+    assert.match(String(result.reason), why);
+    git(r.origin, "merge-base", "--is-ancestor", tip, result.ref as string);
+    const bare = setup();
+    writeFileSync(join(bare.worktree, "a.txt"), "changed!\n");
+    const refused = await wip(bare, make(bare));
+    assert.equal(refused.pushed, false);
+    assert.match(String(refused.reason), why);
+  });
+}
+
+test("too many changed files leave the worktree out as a whole; what cannot be taken is no failed push", async () => {
+  const r = setup();
+  unpushedCommit(r, "b.txt");
+  writeFileSync(join(r.worktree, "a.txt"), "changed!\n");
+  const result = await wip(r, { ...TOO_MANY, separateRef: true });
+  assert.equal(result.leftOut, true);
+  assert.match(String(result.reason), TOO_MANY_RE);
+  assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "one");
+  const bare = setup();
+  writeFileSync(join(bare.worktree, "a.txt"), "changed!\n");
+  const none = await wip(bare, { ...TOO_MANY, separateRef: true });
+  assert.deepEqual([none.pushed, none.ref, none.leftOut], [true, null, true]);
+  assert.match(String(none.reason), TOO_MANY_RE);
+  assert.equal((await wip(bare, TOO_MANY)).pushed, false);
+});
+
+test("an ignored folder that holds a repo keeps no file from being saved, and git never enters it", async () => {
+  for (const separateRef of [true, false]) {
+    const { r, marker } = nestedRepo((at) => FILTER(at) + FSMONITOR(at));
+    writeFileSync(join(r.worktree, ".gitignore"), "sub/\n");
+    const result = await wip(r, { separateRef });
+    assert.equal(existsSync(marker), false);
+    assert.equal(result.pushed, true, String(result.reason));
+    assert.deepEqual([result.reason, result.leftOut], [null, false]);
+    assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "two");
+    assert.doesNotMatch(git(r.origin, "ls-tree", "-r", String(result.ref)), /sub/);
+  }
+});
+
+test("names git would read as pathspec magic are taken or ignored like any other name", async () => {
+  const r = setup();
+  mkdirSync(join(r.worktree, "dir"));
+  writeFileSync(join(r.worktree, ".gitignore"), "*.log\n");
+  const names = [":ignored.txt", ":!x", ":(top)y", ":new\nline", "plain"];
+  const taken = [...names, ...names.map((name) => `dir/${name}`), ":d/in"];
+  mkdirSync(join(r.worktree, ":d"));
+  for (const path of [...taken, ":a.log", "dir/:!b.log", ":n\nl.log"])
+    writeFileSync(join(r.worktree, path), "x\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.reason, null);
+  const listed = git(r.origin, "ls-tree", "-r", "-z", "--name-only", String(result.ref));
+  assert.deepEqual(
+    listed.split("\0").filter(Boolean).sort(),
+    [".gitignore", "a.txt", ...taken].sort(),
+  );
+});
+
+test("beside a nested repo with commands in its config the other files are saved and none of them runs", async () => {
+  for (const gitlink of [true, false]) {
+    const { r, marker, head } = nestedRepo((at) => FILTER(at) + FSMONITOR(at));
+    if (gitlink) gitlinkOnBranch(r, head);
+    const result = await wip(r, { separateRef: true });
+    assert.equal(existsSync(marker), false);
+    assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "two");
+    const tree = git(r.origin, "ls-tree", "-r", String(result.ref));
+    assert.equal(/^160000 commit [0-9a-f]+\tsub$/m.test(tree), gitlink);
+    assert.match(String(result.reason), /git dir of its own.*sub\/\.git/);
+  }
+});
+
+test("the worktree is saved as it stands: removed, replaced, executable, linked, and tracked although ignored", async () => {
+  const r = setup();
+  git(r.host, "checkout", "--quiet", "-b", "tmp", `refs/remotes/origin/${BRANCH}`);
+  mkdirSync(join(r.host, "dir"));
+  mkdirSync(join(r.host, "out"));
+  for (const path of ["dir/x", "gone", "file", "tool", "out/kept"])
+    writeFileSync(join(r.host, path), `${path}\n`);
+  writeFileSync(join(r.host, ".gitignore"), "out/\n*.log\n!keep.log\n");
+  git(r.host, "add", "-f", ".gitignore", "dir", "gone", "file", "tool", "out");
+  git(r.host, "commit", "--quiet", "-m", "files");
+  git(r.host, "push", "--quiet", "origin", `tmp:refs/heads/${BRANCH}`);
+  git(r.clone, "fetch", "--quiet", "origin");
+  git(r.worktree, "reset", "--quiet", "--hard", `refs/remotes/origin/${BRANCH}`);
+  const at = (path: string): string => join(r.worktree, path);
+  rmSync(at("gone"));
+  rmSync(at("file"));
+  mkdirSync(at("file"));
+  writeFileSync(at("file/in"), "in\n");
+  rmSync(at("dir"), { recursive: true });
+  symlinkSync("tool", at("dir"));
+  chmodSync(at("tool"), 0o755);
+  writeFileSync(at("out/kept"), "changed\n");
+  writeFileSync(at("out/new"), "ignored\n");
+  writeFileSync(at("a.log"), "ignored\n");
+  writeFileSync(at("keep.log"), "kept\n");
+  writeFileSync(at("na me\nč.txt"), "odd\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.reason, null);
+  const listed = git(r.origin, "ls-tree", "-r", "-z", String(result.ref)).split("\0");
+  const tree = new Map(
+    listed.filter(Boolean).map((l) => l.split("\t").reverse()) as [string, string][],
+  );
+  assert.deepEqual([...tree.keys()].sort(), [
+    ".gitignore",
+    "a.txt",
+    "dir",
+    "file/in",
+    "keep.log",
+    "na me\nč.txt",
+    "out/kept",
+    "tool",
+  ]);
+  assert.match(tree.get("dir") as string, /^120000/);
+  assert.match(tree.get("tool") as string, /^100755/);
+  assert.equal(git(r.origin, "show", `${result.ref}:out/kept`), "changed");
+});
+
+test("commits that content of the clone keeps from being saved are told apart from a failed push", async () => {
+  const said: string[] = [];
+  const onCommitsLost = (why: string): void => void said.push(why);
+  const odd = setup();
+  unpushedCommit(odd, "b.txt");
+  symlinkSync("/etc", join(odd.clone, ".git", "objects", "zz"));
+  assert.equal((await wip(odd, { separateRef: true, onCommitsLost })).pushed, false);
+  assert.match(said.join(), /lead elsewhere/);
+  const large = setup();
+  unpushedCommit(large, "b.txt");
+  writeFileSync(join(large.worktree, "a.txt"), "x");
+  const files = await wip(large, {
+    separateRef: true,
+    onCommitsLost,
+    limits: { maxTotalBytes: 2 },
+  });
+  assert.equal(files.pushed, true);
+  assert.match(String(said[1]), /could not be read.*more than the 2 allowed/);
+  // A push that fails for any other reason says nothing of the kind.
+  const down = setup();
+  unpushedCommit(down, "b.txt");
+  writeFileSync(join(down.origin, "hooks", "update"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  assert.equal((await wip(down, { separateRef: true, onCommitsLost })).pushed, false);
+  assert.equal(said.length, 2);
+});
+
+test("a push GitHub refuses for a workflow file says so, however much else git printed", async () => {
+  const r = setup();
+  mkdirSync(join(r.worktree, ".github", "workflows"), { recursive: true });
+  writeFileSync(join(r.worktree, ".github", "workflows", "ci.yml"), "on: push\n");
+  const hook = join(r.origin, "hooks", "update");
+  const line =
+    "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission";
+  writeFileSync(
+    hook,
+    `#!/bin/sh\nfor i in 1 2 3 4 5; do echo "notice $i"; done\necho '${line}'\nexit 1\n`,
+    { mode: 0o755 },
+  );
+  const lost: string[] = [];
+  const result = await wip(r, { separateRef: true, onCommitsLost: (why) => lost.push(why) });
+  assert.equal(result.pushed, false);
+  assert.equal(lost.length, 1);
+  assert.match(String(result.reason), /refusing to allow.*workflows\/ci\.yml/);
+  assert.match(String(result.reason), /the harness's token never may change \.github\/workflows/);
 });

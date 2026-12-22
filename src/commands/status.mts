@@ -69,15 +69,7 @@ export function runStatus(deps: StatusDeps): RunStatus {
   const result = restarting ? undefined : readJsonFile<RunStatus>(file(RESULT_FILE));
   // Whether an update waits is a fact of now, not of when the run ended.
   if (result?.schema === SCHEMA && typeof result.state === "string")
-    return {
-      ...result,
-      changedFilesTruncated: result.changedFilesTruncated === true,
-      harnessUpdatePending: readUpdatePending(repoRoot),
-      cause: result.state === "failed" ? "error" : null,
-      fault: result.state === "failed" ? faultOf(result.fault) : null,
-      // The run ended by itself: a later restart says nothing of it.
-      machineRestarted: null,
-    };
+    return resultStatus(result, readUpdatePending(repoRoot));
   const base = emptyStatus(paths.runId, readUpdatePending(repoRoot));
   const state = restarting ? undefined : readJsonFile<RunProgress>(file(STATE_FILE));
   if (state && Number.isInteger(state.pid) && state.phase in STATE_OF)
@@ -88,6 +80,22 @@ export function runStatus(deps: StatusDeps): RunStatus {
   const earlier = restarting && (existsSync(file(RESULT_FILE)) || existsSync(file(STATE_FILE)));
   const launch = earlier ? undefined : readJsonFile<LaunchRecord>(file(LAUNCH_FILE));
   return launchStatus(deps, base, launch, now);
+}
+
+function resultStatus(result: RunStatus, harnessUpdatePending: boolean): RunStatus {
+  const failed = result.state === "failed";
+  return {
+    ...result,
+    changedFilesTruncated: result.changedFilesTruncated === true,
+    harnessUpdatePending,
+    cause: failed ? "error" : null,
+    fault: failed ? faultOf(result.fault) : null,
+    // The run ended by itself: a later restart says nothing of it.
+    machineRestarted: null,
+    // A result from before the fields has neither.
+    resumeAt: result.resumeAt ?? null,
+    reviewSkipped: result.reviewSkipped ?? null,
+  };
 }
 
 function emptyStatus(runId: string, harnessUpdatePending: boolean): RunStatus {
@@ -114,6 +122,8 @@ function emptyStatus(runId: string, harnessUpdatePending: boolean): RunStatus {
     cause: null,
     fault: null,
     machineRestarted: null,
+    resumeAt: null,
+    reviewSkipped: null,
   };
 }
 

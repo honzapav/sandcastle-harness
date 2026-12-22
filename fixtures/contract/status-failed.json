@@ -23,5 +23,7 @@
   "wip": null,
   "cause": "supervisor-gone",
   "fault": "environment",
-  "machineRestarted": false
+  "machineRestarted": false,
+  "resumeAt": null,
+  "reviewSkipped": null
 }

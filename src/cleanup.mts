@@ -11,10 +11,11 @@ import {
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { activeRuns } from "./active-runs.mts";
+import { disarmAgentRepo, mayHoldWork } from "./agentrepo.mts";
 import type { DockerExec } from "./egress.mts";
 import { type HostPostStopResult, type HostPostStopState, hostPostStopState } from "./host.mts";
 import { LOGS_DIR } from "./logs.mts";
-import { listRunIds, RUNS_DIR, type RunPaths, runPaths } from "./run-dir.mts";
+import { KEPT_DIR, listRunIds, RUNS_DIR, type RunPaths, runPaths } from "./run-dir.mts";
 import { DEFAULT_RUN_ID, parseRunId } from "./run-id.mts";
 import {
   DB_NAME_ENV,
@@ -27,6 +28,7 @@ import {
   runEnv,
   runPortsStateDir,
 } from "./run-ports.mts";
+import { RESULT_FILE, readJsonFile, runFile, type WipResult } from "./run-result.mts";
 import { liveStartMarker, STARTS_DIR, startMarkerPath } from "./run-state.mts";
 import { RETRYABLE_EXIT_CODE } from "./start-update.mts";
 import {
@@ -520,6 +522,11 @@ export interface CleanupDeps {
    * the folder is in `left` with this reason.
    */
   keepRunDir?: string;
+  /**
+   * The run's clone is moved to KEPT_DIR when work in it may not have got to
+   * origin (`cleanup --orphans`: nobody looks before the folder is gone).
+   */
+  keepUnsavedWork?: boolean;
   /** The shared clone the runs were started in. */
   repoRoot: string;
   /** Docker mode; undefined in host mode, which has no container or network. */
@@ -1033,7 +1040,60 @@ function removeGhDir({ project, id, paths, deps, result }: Work): void {
   );
 }
 
-function removeRunDir({ id, paths, deps, result }: Work): void {
+/**
+ * Whether the run's clone holds work origin lacks: what its result says, or
+ * without one a look at the clone. One that cannot be looked at may hold some.
+ */
+function holdsWork({ paths, deps }: Work): boolean {
+  const { wip } =
+    readJsonFile<{ wip?: WipResult | null }>(runFile(deps.repoRoot, paths, RESULT_FILE)) ?? {};
+  if (wip === undefined) {
+    try {
+      return mayHoldWork(deps.repoRoot, paths.agentRepo);
+    } catch {
+      return true;
+    }
+  }
+  return wip !== null && (!wip.pushed || wip.leftOut);
+}
+
+/** The first of `kept/<id>`, `kept/<id>-2`, ... that is not taken. */
+function freeKeptDir(repoRoot: string, id: string): string {
+  let dir = `${KEPT_DIR}/${id}`;
+  for (let n = 2; existsSync(join(repoRoot, dir)); n++) dir = `${KEPT_DIR}/${id}-${n}`;
+  return dir;
+}
+
+/**
+ * Moves the clone of a run whose work is not all on origin out of its folder,
+ * without what the agent could make git run there. False when it had to stay.
+ */
+function moveUnsavedWork(work: Work): boolean {
+  const { id, paths, deps, result } = work;
+  const clone = join(deps.repoRoot, paths.agentRepo);
+  try {
+    if (!existsSync(clone) || !holdsWork(work)) return true;
+    const notes = disarmAgentRepo(deps.repoRoot, paths.agentRepo);
+    const kept = freeKeptDir(deps.repoRoot, id);
+    mkdirSync(join(deps.repoRoot, KEPT_DIR), { recursive: true });
+    renameSync(clone, join(deps.repoRoot, kept));
+    result.removed.push(
+      [
+        `clone ${paths.agentRepo}: its work may not all be on origin, moved to ${kept}`,
+        ...notes,
+      ].join("; "),
+    );
+    return true;
+  } catch (e) {
+    result.left.push(
+      `clone ${paths.agentRepo}: its work may not all be on origin and it was not moved: ${reason(e)}`,
+    );
+    return false;
+  }
+}
+
+function removeRunDir(work: Work): void {
+  const { id, paths, deps, result } = work;
   const dir = join(deps.repoRoot, paths.dir);
   // Only ever `.sandcastle/runs/<run id>`: run r0's directory is `.sandcastle`.
   if (paths.dir !== `${RUNS_DIR}/${id}` || !existsSync(dir)) return;
@@ -1044,6 +1104,7 @@ function removeRunDir({ id, paths, deps, result }: Work): void {
     return;
   }
   if (result.left.length > 0) return;
+  if (deps.keepUnsavedWork && !moveUnsavedWork(work)) return;
   attempt(result, `dir ${paths.dir}`, () => rmSync(dir, { recursive: true, force: true }));
 }
 
@@ -1299,7 +1360,7 @@ export async function cleanupOrphans(project: string, deps: CleanupDeps): Promis
       });
     for (const runId of scan.orphans) {
       try {
-        result.runs.push(await cleanupRun(project, runId, deps));
+        result.runs.push(await cleanupRun(project, runId, { ...deps, keepUnsavedWork: true }));
       } catch (e) {
         if (!(e instanceof CleanupRefusedError)) throw e;
         result.runs.push({ runId, removed: [], left: [], skipped: [], refused: e.message });

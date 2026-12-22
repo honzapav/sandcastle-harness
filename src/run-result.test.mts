@@ -163,6 +163,8 @@ test("a numbered run writes its state while it goes on and its result once", () 
     cause: null,
     fault: null,
     machineRestarted: null,
+    resumeAt: null,
+    reviewSkipped: null,
   });
   // The first result stands, and nothing is written after it.
   report.finish(facts, { ...END, end: "stopped by SIGHUP", ok: false });
@@ -210,6 +212,33 @@ test("a failed result names whose side it failed on; any other outcome names non
   const done = read<RunStatus>(join(repo, ".sandcastle/logs/runs/r9/result.json"));
   assert.equal(done.outcome, "no-change");
   assert.equal(done.fault, null);
+});
+
+test("a run every account of which is out ends as account-limit, with the time to go on and no fault", () => {
+  const end = "stopped at the account limit";
+  assert.deepEqual(outcomeOf({ end, ok: false, pr: PR, resumeAt: "2026-12-16T17:00:00.000Z" }), {
+    outcome: "account-limit",
+    reason: end,
+  });
+  const repo = root();
+  const report = createRunReport(repo, runPaths("shop", "r9"), { processStart: () => undefined });
+  report.finish(NO_FACTS, {
+    ...END,
+    end,
+    ok: false,
+    fault: "environment",
+    resumeAt: "2026-12-16T17:00:00.000Z",
+  });
+  const result = read<RunStatus>(join(repo, ".sandcastle/logs/runs/r9/result.json"));
+  assert.deepEqual(
+    [result.state, result.outcome, result.resumeAt, result.fault, result.cause],
+    ["done", "account-limit", "2026-12-16T17:00:00.000Z", null, null],
+  );
+  // A stop during the end is a stop.
+  assert.equal(
+    outcomeOf({ end: "stopped by SIGTERM", ok: false, pr: PR, resumeAt: "x" }).outcome,
+    "stopped",
+  );
 });
 
 test("a fault read back from a result is one of the two words, or none", () => {

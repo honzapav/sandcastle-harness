@@ -68,7 +68,7 @@ test("extra usage and a rejected status trip the guard, a warning does not", () 
 
 test("the reset is the status window's, else the fullest window's, plus the buffer", () => {
   const buffer = 5 * 60_000;
-  assert.equal(resetOf({ resetsAt: S + 3600, windows: [] }, NOW), NOW + 3600_000 + buffer);
+  assert.equal(resetOf({ resetsAt: S + 3600, windows: [] }, NOW)?.until, NOW + 3600_000 + buffer);
   assert.equal(
     resetOf(
       {
@@ -79,12 +79,13 @@ test("the reset is the status window's, else the fullest window's, plus the buff
         ],
       },
       NOW,
-    ),
+    )?.until,
     NOW + 7200_000 + buffer,
   );
   assert.equal(resetOf({ windows: [] }, NOW), undefined);
   // A reset days away is looked at again after six hours.
-  assert.equal(resetOf({ resetsAt: S + 5 * 86400, windows: [] }, NOW), NOW + 6 * 3600_000);
+  const far = resetOf({ resetsAt: S + 5 * 86400, windows: [] }, NOW);
+  assert.deepEqual(far, { until: NOW + 6 * 3600_000, resetsAt: NOW + 5 * 86400_000 });
 });
 
 test("a window at the threshold is near the limit while its reset is ahead", () => {
@@ -163,7 +164,7 @@ test("the guard records the state and aborts once, on extra usage", () => {
   watch({ type: "raw", line: overage });
   assert.equal(controller.signal.aborted, true);
   assert.equal(trips.length, 1);
-  assert.equal(guard.tripped?.until, NOW + 3600_000 + 5 * 60_000);
+  assert.equal(guard.tripped?.reset?.until, NOW + 3600_000 + 5 * 60_000);
 });
 
 test("accounts come from the launcher's list; an empty token is skipped", () => {

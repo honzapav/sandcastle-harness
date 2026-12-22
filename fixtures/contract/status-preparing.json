@@ -20,5 +20,7 @@
   "wip": null,
   "cause": null,
   "fault": null,
-  "machineRestarted": null
+  "machineRestarted": null,
+  "resumeAt": null,
+  "reviewSkipped": null
 }

@@ -40,6 +40,8 @@
   "cause": null,
   "fault": null,
   "machineRestarted": null,
+  "resumeAt": null,
+  "reviewSkipped": null,
   "cleanup": {
     "removed": [],
     "left": [

@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
 import {
-  type Dirent,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -11,14 +10,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
-import { hostGitEnv } from "./agentrepo.mts";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { hostGitEnv, isDotGit, MAX_WALK } from "./agentrepo.mts";
 import {
   type AsyncDockerExec,
   containersMounting,
   dockerExec,
   networkContainers,
 } from "./cleanup.mts";
+import { batchOwnCommits } from "./own-commits.mts";
 import type { WipResult } from "./run-result.mts";
 
 // A run that is stopped (`stop --run <id> --json`) leaves no work behind on
@@ -30,11 +30,17 @@ import type { WipResult } from "./run-result.mts";
 // remote). So:
 //
 // - Nothing of the clone is read while a container of the run still runs
-//   (confirmAgentStopped).
+//   (confirmAgentStopped). No other one ever mounts the clone, and the next
+//   agent call starts only after the push, so what is checked is what is read.
+// - The clone is read only as the host made it: a directory below the host's
+//   repo, with `.git` and what is read in it directories of its own, no link
+//   on the way (refuseOddClone). Anything else could show git a repo of the
+//   host's as the agent's, and its commits would go to GitHub.
 // - Git never runs with a git dir the agent could write: not the clone's,
 //   and not one nested in the worktree (a submodule, a repo the agent made,
-//   a `.git` file pointing anywhere). A worktree that holds one is not
-//   pushed at all. The commit is built in a git dir of the host's own, made
+//   a `.git` file pointing anywhere). The host lists the worktree itself and
+//   gives git the names of the files; a folder with a git dir in it is not
+//   among them. The commit is built in a git dir of the host's own, made
 //   empty for this one push; the worktree's files are only the work tree.
 // - Every git call gets an environment built here from a short list. The
 //   calls that read the worktree have no credential in it; only the calls
@@ -44,15 +50,23 @@ import type { WipResult } from "./run-result.mts";
 //   files. Only when that commit is still origin's tip does the work go to
 //   the branch itself; otherwise it goes to a branch of its own
 //   (`sandcastle-wip/<run>/<slot>/<branch>`), so nothing anybody pushed is undone.
+// - Commits of the clone that origin lacks are taken over only for a run's
+//   separate branch (`separateRef`), as objects: a git dir of the host's own
+//   reads the clone's object files, and git checks each commit, tree and file
+//   it fetches from there.
 
 const GIT_TIMEOUT_MS = 120_000;
 
 /** Who the commit is by: the harness, not the operator of the machine. */
+export const HARNESS_IDENTITY = {
+  name: "Sandcastle harness",
+  email: "sandcastle-harness@users.noreply.github.com",
+};
 const IDENTITY = {
-  GIT_AUTHOR_NAME: "Sandcastle harness",
-  GIT_AUTHOR_EMAIL: "sandcastle-harness@users.noreply.github.com",
-  GIT_COMMITTER_NAME: "Sandcastle harness",
-  GIT_COMMITTER_EMAIL: "sandcastle-harness@users.noreply.github.com",
+  GIT_AUTHOR_NAME: HARNESS_IDENTITY.name,
+  GIT_AUTHOR_EMAIL: HARNESS_IDENTITY.email,
+  GIT_COMMITTER_NAME: HARNESS_IDENTITY.name,
+  GIT_COMMITTER_EMAIL: HARNESS_IDENTITY.email,
 };
 
 /** Config of every git call made with the git dir of the push. */
@@ -114,6 +128,19 @@ export function leftWorkMessage(commitPrefix: string, runId: string): string {
   return `${commitPrefix}: uncommitted work run ${runId} left, not through the gate`;
 }
 
+/**
+ * What a backup branch was made for, as a trailer of its last commit: the
+ * account limit, any other end of a run, or the clone being made anew between
+ * two agent calls. For the reader; whoever can push can write it, so nothing
+ * about the gate, a review or a PR follows from it.
+ */
+export type BackupKind = "account-limit" | "run-end" | "interrupted-call";
+export const BACKUP_TRAILER = "Sandcastle-Backup";
+/** The trailer's value on a backup whose work a later run had: it is not laid back again (backups.mts). */
+export const TAKEN_OVER = "taken-over";
+/** An older backup whose work this one holds too: the run had it restored. */
+export const RESTORED_TRAILER = "Sandcastle-Restored";
+
 /** The run's clone, by the paths a container may mount it by. */
 export function cloneDirs(clone: string): string[] {
   try {
@@ -142,9 +169,6 @@ const WIP_LIMITS: WipLimits = {
   maxTotalBytes: 200 * 1024 * 1024,
 };
 
-/** Entries of a worktree looked at for a nested git dir before giving up. */
-const MAX_WALK = 2_000_000;
-
 export interface WipOptions {
   /** The repo the agent's worktree belongs to: the run's clone (docker) or the host repo. */
   repo: string;
@@ -163,12 +187,27 @@ export interface WipOptions {
   /** Host mode: no container wrote the worktree; its branch and index are moved to the pushed commit. */
   trustedWorktree?: boolean;
   /**
-   * Only what the worktree holds uncommitted, and only to the run's separate
-   * branch (`sandcastle-wip/...`), never to `branch`: work the gate did not
-   * pass, kept so it is not lost with the machine. Nothing when the worktree
-   * is clean or gone.
+   * Only to the run's separate branch (`sandcastle-wip/...`), never to
+   * `branch`: what the worktree holds uncommitted, not passed by the gate,
+   * and the batch's own commits that `branch` on origin lacks, kept so they
+   * are not lost with the machine. Nothing when there is neither.
    */
   separateRef?: boolean;
+  /**
+   * With `separateRef`: why the backup is made. The branch then always ends
+   * with a commit of the harness that says so (BACKUP_TRAILER), an empty one
+   * when nothing was uncommitted.
+   */
+  backup?: BackupKind;
+  /** With `backup`: the older backups the run had restored into this work. */
+  restored?: string[];
+  /**
+   * Called with the reason when commits of the clone stay unsaved for what
+   * they or the clone hold, not because origin could not be reached.
+   */
+  onCommitsLost?: (reason: string) => void;
+  /** Called with the branch and commit once origin has them. */
+  onPushed?: (ref: string, sha: string) => void;
   limits?: Partial<WipLimits>;
   env?: NodeJS.ProcessEnv;
   /** For tests: called between the commit and the push. */
@@ -203,6 +242,57 @@ function ownWorktree(
   if (!real.startsWith(realpathSync(repo) + sep))
     return { reason: `the worktree of ${branch} is not a directory of its own (${path})` };
   return { path: real };
+}
+
+/** Directories of a clone that are read; each is there or not, never a link or a file. */
+const READ_DIRS = [
+  ".sandcastle",
+  ".sandcastle/worktrees",
+  ".git/refs",
+  ".git/refs/heads",
+  ".git/worktrees",
+];
+
+/**
+ * Throws unless the clone is as the host made it. A `.git` that is a link or
+ * a file, a link anywhere on the way to the clone, its refs or its objects,
+ * and an alternates file all lead to another repo.
+ */
+function refuseOddClone(o: WipOptions): void {
+  const root = realpathSync(o.hostRepo);
+  const below = relative(resolve(o.hostRepo), resolve(o.repo)).split(sep);
+  if (below[0] === "" || below[0] === "..")
+    throw new WipRefused(`the run's clone ${o.repo} is not a directory inside the host's repo`);
+  let path = root;
+  for (const part of below) {
+    path = join(path, part);
+    refuseOddDir(path);
+  }
+  for (const dir of [".git", ".git/objects"]) refuseOddDir(join(path, dir));
+  for (const dir of READ_DIRS)
+    if (lstatSync(join(path, dir), { throwIfNoEntry: false })) refuseOddDir(join(path, dir));
+  refuseOddObjects(join(path, ".git", "objects"));
+}
+
+function refuseOddDir(path: string): void {
+  if (!isDir(path) || realpathSync(path) !== path)
+    throw new CommitsLost(`the run's clone is not as the host made it (${path}); it was not read`);
+}
+
+/** Regular files only: git follows a link or an alternates file out of the clone. */
+function refuseOddObjects(objects: string): void {
+  const dirs = [objects];
+  while (dirs.length > 0) {
+    const dir = dirs.pop() as string;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) dirs.push(path);
+      else if (!entry.isFile() || /^(?:http-)?alternates$/i.test(entry.name))
+        throw new CommitsLost(
+          `the objects of the run's clone lead elsewhere (${path}); it was not read`,
+        );
+    }
+  }
 }
 
 // ---- The clone's refs, read as plain files: git is never run in the clone. ----
@@ -241,6 +331,10 @@ function cloneRef(gitDir: string, ref: string): string | "absent" | undefined {
   return "absent";
 }
 
+/** The commit a branch of the clone is at, read without git: "absent" when there is none, nothing when it cannot be read. */
+export const cloneBranch = (repo: string, branch: string): string | "absent" | undefined =>
+  cloneRef(join(repo, ".git"), `refs/heads/${branch}`);
+
 /** The commit the worktree is checked out at, from its admin dir in the clone. */
 function worktreeHead(repo: string, worktree: string): string | undefined {
   const gitDir = join(repo, ".git");
@@ -257,44 +351,88 @@ function worktreeHead(repo: string, worktree: string): string | undefined {
 
 // ---- Nested git dirs. ----
 
-/** Characters HFS+ ignores in a name: `.g‌it` is `.git` there. */
-const HFS_IGNORED = /[‌-‏‪-‮⁪-⁯﻿]/g;
-
-/** A name git may take for a git dir on some file system: `.git` in any case, its NTFS short name. */
-function isDotGit(name: string): boolean {
-  const plain = name.replace(HFS_IGNORED, "").toLowerCase();
-  return plain === ".git" || plain === "git~1";
+/** What the worktree holds, by the host's own walk. */
+interface Listing {
+  /** Files and links git does not ignore, tracked or not. */
+  files: string[];
+  /** Entries that are, or may be read as, a git dir: named `.git`, a file or a directory. */
+  nested: string[];
 }
 
 /**
- * Paths below the worktree's root that are, or may be read as, a git dir:
- * any entry named `.git`, a file or a directory. Links are not followed.
- * `over` when the worktree is too large to look through.
+ * Lists the worktree without git walking it: git would look into a nested git
+ * dir on its way, also into one in an ignored folder. Git is only asked, one
+ * level at a time, which of the names it ignores; an ignored folder is not
+ * looked into. A folder with a git dir in it is left out as a whole and links
+ * are not followed. Undefined when there is too much to look through.
  */
-function nestedGitDirs(root: string): { found: string[]; over: boolean } {
-  const found: string[] = [];
-  const dirs = [""];
+function listWorktree(g: PushGit, root: string): Listing | undefined {
+  const listing: Listing = { files: [], nested: [] };
+  let dirs = [""];
   let seen = 0;
   while (dirs.length > 0) {
-    const dir = dirs.pop() as string;
-    const entries = readdirSync(join(root, dir), { withFileTypes: true });
+    const level = dirs
+      .map((dir) => readLevel(root, dir))
+      .filter((dir) => !noteNested(dir, listing));
+    const entries = level.flatMap((dir) => dir.entries);
     seen += entries.length;
-    if (seen > MAX_WALK) return { found, over: true };
-    for (const entry of entries) sortEntry(dir, entry, found, dirs);
+    if (seen > MAX_WALK) return undefined;
+    const ignored = ignoredOf(
+      g,
+      root,
+      entries.map(({ path }) => path),
+    );
+    const kept = entries.filter(({ path }) => !ignored.has(path));
+    for (const { path, isFile } of kept) if (isFile) listing.files.push(path);
+    dirs = kept.filter(({ isDir }) => isDir).map(({ path }) => path);
   }
-  return { found, over: false };
+  return listing;
 }
 
-/** A git dir goes to `found`, a directory to look through to `dirs`. */
-function sortEntry(dir: string, entry: Dirent, found: string[], dirs: string[]): void {
-  const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
-  if (!isDotGit(entry.name)) {
-    if (entry.isDirectory()) dirs.push(path);
-    return;
-  }
-  // The worktree's own pointer to its admin dir; git is given GIT_DIR and never reads it.
-  if (dir !== "") found.push(path);
+interface Level {
+  gitDir: string | undefined;
+  entries: { path: string; isDir: boolean; isFile: boolean }[];
 }
+
+function readLevel(root: string, dir: string): Level {
+  const below = (name: string): string => (dir === "" ? name : `${dir}/${name}`);
+  const entries = readdirSync(join(root, dir), { withFileTypes: true });
+  // The worktree's own pointer to its admin dir; git is given GIT_DIR and never reads it.
+  const gitDir = dir === "" ? undefined : entries.find(({ name }) => isDotGit(name));
+  return {
+    gitDir: gitDir && below(gitDir.name),
+    entries: entries
+      .filter(({ name }) => !isDotGit(name))
+      .map((entry) => ({
+        path: below(entry.name),
+        isDir: entry.isDirectory(),
+        isFile: entry.isFile() || entry.isSymbolicLink(),
+      })),
+  };
+}
+
+function noteNested({ gitDir }: Level, { nested }: Listing): boolean {
+  if (gitDir !== undefined) nested.push(gitDir);
+  return gitDir !== undefined;
+}
+
+/** Which of the paths git ignores. A tracked path, or a folder that holds one, is not. */
+function ignoredOf(g: PushGit, worktree: string, paths: string[]): Set<string> {
+  if (paths.length === 0) return new Set();
+  // Git reads these as pathspecs: a name that starts with `:` is one only behind `./`.
+  const asked = nameList(paths.map((path) => `./${path}`));
+  try {
+    const ignored = namesOf(g.inTree(worktree, ["check-ignore", "-z", "--stdin"], asked));
+    return new Set(ignored.map((path) => path.slice("./".length)));
+  } catch (e) {
+    // 1: none of them.
+    if ((e as { status?: number }).status === 1) return new Set();
+    throw e;
+  }
+}
+
+const namesOf = (listed: string): string[] => listed.split("\0").filter((name) => name !== "");
+const nameList = (names: string[]): string => names.map((name) => `${name}\0`).join("");
 
 // ---- The agent's containers. ----
 
@@ -385,6 +523,12 @@ async function stopContainer(id: string, exec: AsyncDockerExec): Promise<string 
 /** Ends a push with this reason; pushWip turns it into its result. */
 class WipRefused extends Error {}
 
+/** What the clone holds keeps its commits from being saved: no other try will do better. */
+class CommitsLost extends WipRefused {}
+
+/** The worktree's files cannot be taken; the commits may be. */
+class FilesRefused extends WipRefused {}
+
 /** Ends a push that has nothing to push. */
 class NothingToPush extends Error {
   readonly leftOut: string | null;
@@ -395,7 +539,7 @@ class NothingToPush extends Error {
 }
 
 /** The git calls of one push, each with its own environment (see the top of this file). */
-interface PushGit {
+export interface PushGit {
   /** git with arguments, in `cwd`, with exactly `env`. */
   exec(args: string[], cwd: string, env: NodeJS.ProcessEnv, input?: string): string;
   /** The host's own repo, with the config the operator gave it. */
@@ -409,6 +553,8 @@ interface PushGit {
   hostEnv: NodeJS.ProcessEnv;
   gitDir: string;
   url: string;
+  /** An empty git dir next to the push's own that reads the objects in `dirs` too. */
+  reader(dirs: string[]): string;
 }
 
 /** Whether the push's git dir has the commit (its own objects or the host's). */
@@ -461,7 +607,7 @@ function localGitEnv(from: NodeJS.ProcessEnv, temp: string): NodeJS.ProcessEnv {
 }
 
 /** Makes the push's empty git dir in `temp`, with the host repo's objects as alternates. */
-function pushGit(o: WipOptions, temp: string): PushGit {
+export function pushGit(o: Pick<WipOptions, "env" | "hostRepo">, temp: string): PushGit {
   const from = o.env ?? process.env;
   const hostEnv = hostGitEnv({ ...pick(from, [...LOCAL_ENV, "HOME"]), GIT_TERMINAL_PROMPT: "0" });
   const host = (...args: string[]): string => runGit(args, o.hostRepo, hostEnv).trim();
@@ -474,13 +620,17 @@ function pushGit(o: WipOptions, temp: string): PushGit {
   mkdirSync(join(temp, "home"));
   const localEnv = localGitEnv(from, temp);
   const remoteEnv: NodeJS.ProcessEnv = { ...localEnv, ...pick(from, REMOTE_ENV) };
-  runGit(
-    ["init", "--quiet", "--bare", `--object-format=${format}`, "--initial-branch=wip", gitDir],
-    temp,
-    localEnv,
-  );
-  mkdirSync(join(gitDir, "objects", "info"), { recursive: true });
-  writeFileSync(join(gitDir, "objects", "info", "alternates"), `${hostObjects}\n`);
+  const emptyGitDir = (dir: string, alternates: string[]): string => {
+    runGit(
+      ["init", "--quiet", "--bare", `--object-format=${format}`, "--initial-branch=wip", dir],
+      temp,
+      localEnv,
+    );
+    mkdirSync(join(dir, "objects", "info"), { recursive: true });
+    writeFileSync(join(dir, "objects", "info", "alternates"), `${alternates.join("\n")}\n`);
+    return dir;
+  };
+  emptyGitDir(gitDir, [hostObjects]);
   return {
     exec: runGit,
     host,
@@ -501,6 +651,8 @@ function pushGit(o: WipOptions, temp: string): PushGit {
     hostEnv,
     gitDir,
     url,
+    reader: (dirs) =>
+      emptyGitDir(join(temp, "reader"), [hostObjects, join(gitDir, "objects"), ...dirs]),
   };
 }
 
@@ -516,7 +668,7 @@ async function agentNotStopped(o: WipOptions): Promise<string | undefined> {
 }
 
 /** Origin's tip of the branch, undefined when origin has no such branch. */
-function originTip(g: PushGit, ref: string): string | undefined {
+export function originTip(g: PushGit, ref: string): string | undefined {
   try {
     return g.remote("ls-remote", g.url, ref).split(/\s+/)[0] || undefined;
   } catch (e) {
@@ -543,9 +695,89 @@ function workBase(
   if (worktree) return worktreeHead(o.repo, worktree);
   const local = cloneRef(join(o.repo, ".git"), ref);
   if (local === "absent" || (local !== undefined && local === tip)) throw new NothingToPush();
-  throw new WipRefused(
-    `the run has no worktree of ${o.branch} and its clone has commits origin lacks; commits in the agent's clone are not read`,
+  throw new FilesRefused(
+    `the run has no worktree of ${o.branch} and its clone has commits origin lacks`,
   );
+}
+
+// ---- Commits origin lacks (separateRef). ----
+
+/** Commits of the batch's own that origin's branch lacks, and why they could not be taken over. */
+interface Unpushed {
+  count: number;
+  unread?: string;
+}
+
+/** Where a run's left work stands on: like workBase, but commits without a worktree are kept too. */
+function leftBase(
+  g: PushGit,
+  o: WipOptions,
+  worktree: string | undefined,
+  tip: string | undefined,
+): string | undefined {
+  if (o.trustedWorktree === true || worktree) return workBase(g, o, worktree, tip);
+  const local = cloneBranch(o.repo, o.branch);
+  if (local === "absent" || (local !== undefined && local === tip)) throw new NothingToPush();
+  if (local === undefined)
+    throw new CommitsLost(`branch ${o.branch} of the run's clone could not be read`);
+  return local;
+}
+
+/** Brings the left commits into the push's git dir and counts the batch's own among them. */
+function takeUnpushed(
+  g: PushGit,
+  o: WipOptions,
+  worktree: string | undefined,
+  base: string | undefined,
+  tip: string | undefined,
+): Unpushed {
+  if (base === undefined || base === tip) return { count: 0 };
+  fetchOriginTips(g, o, tip);
+  try {
+    if (!have(g, base)) adoptFromClone(g, o, base);
+  } catch (e) {
+    const unread = `commits of the run's clone could not be read: ${firstLine(e)}`;
+    // The files of a worktree are kept all the same, on top of what origin has.
+    if (!worktree) throw new CommitsLost(unread);
+    o.onCommitsLost?.(unread);
+    return { count: 0, unread };
+  }
+  const not = [`^refs/remotes/origin/${o.baseBranch}`, ...(tip === undefined ? [] : [`^${tip}`])];
+  // The path leaves out commits that change no file (`open batch`).
+  const listed = g.git("rev-list", "--full-history", base, ...not, "--", ".");
+  const shas = listed.split("\n").filter((sha) => sha !== "");
+  return { count: batchOwnCommits((args) => g.git(...args), shas, o.baseBranch).length };
+}
+
+/** What origin has of the branch and of its base branch, so that only what it lacks is counted. */
+function fetchOriginTips(g: PushGit, o: WipOptions, tip: string | undefined): void {
+  const refs = [`+refs/heads/${o.baseBranch}:refs/remotes/origin/${o.baseBranch}`];
+  if (tip !== undefined) refs.push(`+refs/heads/${o.branch}:refs/wip/origin`);
+  try {
+    g.remote("fetch", "--quiet", "--no-tags", g.url, ...refs);
+  } catch (e) {
+    throw new WipRefused(`origin could not be read: ${firstLine(e)}`);
+  }
+}
+
+/**
+ * Fetches `sha` from the clone's object files. Git runs only with git dirs
+ * the host made; it reads the object files, whose content it checks against
+ * their names and for well-formedness.
+ */
+function adoptFromClone(g: PushGit, o: WipOptions, sha: string): void {
+  const reader = g.reader([join(realpathSync(o.repo), ".git", "objects")]);
+  const read = (...args: string[]): string => g.git(`--git-dir=${reader}`, ...args);
+  const known = g
+    .git("for-each-ref", "--format=^%(objectname)", "refs/remotes/origin", "refs/wip")
+    .split("\n")
+    .filter((ref) => ref !== "");
+  const size = Number(read("rev-list", "--objects", "--disk-usage", sha, ...known));
+  const limit = o.limits?.maxTotalBytes ?? WIP_LIMITS.maxTotalBytes;
+  if (!(size <= limit)) throw new Error(`they are ${size} bytes, more than the ${limit} allowed`);
+  read("update-ref", "refs/heads/left", sha);
+  const checked = ["-c", "fetch.fsckObjects=true", "-c", "fetch.unpackLimit=1"];
+  g.git(...checked, "fetch", "--quiet", "--no-tags", reader, "+refs/heads/left:refs/wip/left");
 }
 
 interface Parent {
@@ -594,23 +826,9 @@ function fetchOriginBranch(g: PushGit, branch: string): void {
   }
 }
 
-/** Git must never enter a git dir the agent could write. */
-function refuseNestedGit(worktree: string, branch: string): void {
-  const nested = nestedGitDirs(worktree);
-  if (nested.over)
-    throw new WipRefused(
-      `the worktree of ${branch} has more than ${MAX_WALK} entries and was not looked through for nested git dirs`,
-    );
-  if (nested.found.length === 0) return;
-  const more = nested.found.length > 5 ? ", ..." : "";
-  throw new WipRefused(
-    `the worktree of ${branch} holds a git dir of its own (${nested.found.slice(0, 5).join(", ")}${more}); git is not run over it and nothing was pushed`,
-  );
-}
-
 type Gitlink = { path: string; sha: string };
 
-/** The submodule paths of `parent`, and its tree read into the push's index. */
+/** The submodule paths of `parent`, and the rest of its tree read into the push's index. */
 function readParent(g: PushGit, worktree: string, parent: string | undefined): Gitlink[] {
   if (parent === undefined) {
     g.inTree(worktree, ["read-tree", "--empty"]);
@@ -622,24 +840,21 @@ function readParent(g: PushGit, worktree: string, parent: string | undefined): G
     if (m) gitlinks.push({ sha: m[1] as string, path: m[2] as string });
   }
   g.inTree(worktree, ["read-tree", parent]);
+  // Git compares a gitlink in the index with the git dir at its path.
+  updateIndex(
+    g,
+    worktree,
+    ["--force-remove"],
+    gitlinks.map((link) => link.path),
+  );
   return gitlinks;
 }
 
 /**
- * Submodule paths of the branch stay what they are, and nothing under them
- * is added. Says which of them hold something that was left out.
+ * Submodule paths of the branch stay what they are. Says which of them hold
+ * something that was left out.
  */
 function keepGitlinks(g: PushGit, worktree: string, gitlinks: Gitlink[]): string | null {
-  if (gitlinks.length === 0) return null;
-  const under = (path: string): boolean =>
-    gitlinks.some((link) => path === link.path || path.startsWith(`${link.path}/`));
-  const staged = g.inTree(worktree, ["ls-files", "-z", "--cached"]).split("\0").filter(under);
-  if (staged.length > 0)
-    g.inTree(
-      worktree,
-      ["update-index", "--force-remove", "-z", "--stdin"],
-      `${staged.join("\0")}\0`,
-    );
   for (const link of gitlinks)
     g.inTree(worktree, ["update-index", "--add", "--cacheinfo", `160000,${link.sha},${link.path}`]);
   const filled = gitlinks
@@ -661,6 +876,50 @@ interface Made {
   leftOut: string | null;
 }
 
+/** The files a commit of the worktree takes, and what it cannot take. */
+interface Changes {
+  /** To add as they are on disk. */
+  add: string[];
+  /** Tracked, and no file on disk any more. */
+  gone: string[];
+  leftOut: string[];
+}
+
+/** What changed in the worktree against the push's index. Git is asked about the tracked files alone. */
+function changesOf(g: PushGit, o: WipOptions, worktree: string, gitlinks: Gitlink[]): Changes {
+  const listing = listWorktree(g, worktree);
+  if (!listing)
+    throw new FilesRefused(
+      `the worktree of ${o.branch} has more than ${MAX_WALK} entries and was not looked through for nested git dirs`,
+    );
+  // A nested git dir, or a submodule path, and everything beside or below it.
+  const closed = [...listing.nested.map((path) => dirname(path)), ...gitlinks.map((l) => l.path)];
+  const open = (path: string): boolean =>
+    !closed.some((dir) => path === dir || path.startsWith(`${dir}/`));
+  const files = new Set(listing.files);
+  const tracked = new Set(namesOf(g.inTree(worktree, ["ls-files", "-z", "--cached"])));
+  const modified = new Set(namesOf(g.inTree(worktree, ["ls-files", "-z", "--modified"])));
+  const changed = [...modified, ...listing.files.filter((path) => !tracked.has(path))].filter(open);
+  const limits = { ...WIP_LIMITS, ...o.limits };
+  const onDisk = changed.filter((path) => files.has(path));
+  const big = tooBig(worktree, onDisk, limits);
+  const taken = {
+    add: onDisk.filter((path) => !big.has(path)),
+    gone: changed.filter((path) => !files.has(path)),
+  };
+  const over = overLimits(worktree, taken, limits);
+  if (over) throw new FilesRefused(`the changed files of ${o.branch} are not pushed: ${over}`);
+  return { ...taken, leftOut: [...nestedReason(listing.nested, o.branch), ...big.values()] };
+}
+
+function nestedReason(nested: string[], branch: string): string[] {
+  if (nested.length === 0) return [];
+  const more = nested.length > 5 ? ", ..." : "";
+  return [
+    `the worktree of ${branch} holds a git dir of its own (${nested.slice(0, 5).join(", ")}${more}) and git is not run over it`,
+  ];
+}
+
 /** The worktree as one commit on `parent`; `parent` itself when nothing changed. */
 function commitWorktree(
   g: PushGit,
@@ -668,20 +927,31 @@ function commitWorktree(
   worktree: string,
   parent: string | undefined,
 ): Made {
-  refuseNestedGit(worktree, o.branch);
   const gitlinks = readParent(g, worktree, parent);
-  const changed = g
-    .inTree(worktree, ["ls-files", "-z", "--modified", "--others", "--exclude-standard"])
-    .split("\0")
-    .filter((path) => path !== "");
-  const over = overLimits(worktree, [...new Set(changed)], { ...WIP_LIMITS, ...o.limits });
-  if (over) throw new WipRefused(`the work of ${o.branch} is not pushed: ${over}`);
-  g.inTree(worktree, ["add", "-A", "--ignore-errors"]);
-  const leftOut = keepGitlinks(g, worktree, gitlinks);
+  const { add, gone, leftOut } = changesOf(g, o, worktree, gitlinks);
+  // Only a separate branch takes a part of the files; a stop's commit goes to the branch itself.
+  if (leftOut.length > 0 && !o.separateRef) throw new FilesRefused(leftOut.join("; "));
+  updateIndex(g, worktree, ["--force-remove"], gone);
+  updateIndex(g, worktree, ["--add", "--replace"], add);
+  const links = keepGitlinks(g, worktree, gitlinks);
+  const made = { leftOut: joinReasons(...leftOut, links) || null };
   const tree = g.git("write-tree");
-  if (parent === undefined) return { commit: g.git("commit-tree", tree, "-m", o.message), leftOut };
-  if (tree === g.git("rev-parse", `${parent}^{tree}`)) return { commit: parent, leftOut };
-  return { commit: g.git("commit-tree", tree, "-p", parent, "-m", o.message), leftOut };
+  const message = commitMessage(o);
+  if (parent === undefined) return { commit: g.git("commit-tree", tree, "-m", message), ...made };
+  if (tree === g.git("rev-parse", `${parent}^{tree}`)) return { commit: parent, ...made };
+  return { commit: g.git("commit-tree", tree, "-p", parent, "-m", message), ...made };
+}
+
+/** Git gets the names of the files; it looks for none itself. */
+function updateIndex(g: PushGit, worktree: string, how: string[], paths: string[]): void {
+  if (paths.length > 0)
+    g.inTree(worktree, ["update-index", ...how, "-z", "--stdin"], nameList(paths));
+}
+
+function commitMessage(o: WipOptions): string {
+  if (!o.backup) return o.message;
+  const restored = (o.restored ?? []).map((ref) => `${RESTORED_TRAILER}: ${ref}`);
+  return [o.message, "", `${BACKUP_TRAILER}: ${o.backup}`, ...restored].join("\n");
 }
 
 /** A commit that adds nothing: already origin's, or a branch origin does not have and nothing on it. */
@@ -713,8 +983,11 @@ function isAncestor(g: PushGit, commit: string, of: string): boolean {
   }
 }
 
-/** How many separate branches one run may leave for one branch: slots 1 to 10. */
-const WIP_REF_SLOTS = 10;
+/**
+ * How many separate branches one run may leave for one branch: slots 1 to 50.
+ * Work left between two agent calls takes one each time (maxRuns is 24).
+ */
+const WIP_REF_SLOTS = 50;
 
 /**
  * The run's separate branch for `commit`: the first of its names origin has
@@ -749,35 +1022,61 @@ function freeWipRef(g: PushGit, o: WipOptions, commit: string): { ref: string; t
  * `pushed: true` with no `ref` means there was nothing to push.
  */
 export async function pushWip(o: WipOptions): Promise<WipResult> {
-  const none = (reason: string): WipResult => ({
-    pushed: false,
-    commit: null,
-    ref: null,
-    reason,
-    leftOut: false,
-  });
   const running = await agentNotStopped(o);
   if (running !== undefined)
-    return none(
+    return notPushed(
       `the agent's container is not known to be stopped (${running}), so its clone was not read`,
     );
+  try {
+    return tryPush(o);
+  } catch (e) {
+    // A stop takes the files alone. When it cannot, the commits origin lacks
+    // still go, to the run's separate branch. Host mode keeps them where they are.
+    if (!(e instanceof FilesRefused) || o.separateRef || o.trustedWorktree) return endOf(o, e);
+    const commits = commitsAlone({ ...o, separateRef: true, backup: o.backup ?? "run-end" }, e);
+    return commits.pushed && commits.ref === null ? endOf(o, e) : commits;
+  }
+}
+
+function commitsAlone(o: WipOptions, { message }: FilesRefused): WipResult {
+  try {
+    return tryPush(o, message);
+  } catch (e) {
+    return endOf(o, e);
+  }
+}
+
+const notPushed = (reason: string): WipResult => ({
+  pushed: false,
+  commit: null,
+  ref: null,
+  reason,
+  leftOut: false,
+});
+
+/** `noFiles`: why the worktree's files are not taken, only the commits. */
+function tryPush(o: WipOptions, noFiles?: string): WipResult {
   const temp = mkdtempSync(join(tmpdir(), "sandcastle-wip-"));
   try {
-    return pushFrom(o, temp);
-  } catch (e) {
-    if (e instanceof NothingToPush)
-      return {
-        pushed: true,
-        commit: null,
-        ref: null,
-        reason: e.leftOut,
-        leftOut: e.leftOut !== null,
-      };
-    if (e instanceof WipRefused) return none(e.message);
-    return none(`could not commit the work of ${o.branch}: ${firstLine(e)}`);
+    return pushFrom(o, temp, noFiles);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+}
+
+/** The result of a push that ended with an error. */
+function endOf(o: WipOptions, e: unknown): WipResult {
+  if (e instanceof NothingToPush)
+    return {
+      pushed: true,
+      commit: null,
+      ref: null,
+      reason: e.leftOut,
+      leftOut: e.leftOut !== null,
+    };
+  if (e instanceof CommitsLost) o.onCommitsLost?.(e.message);
+  if (e instanceof WipRefused) return notPushed(e.message);
+  return notPushed(`could not commit the work of ${o.branch}: ${firstLine(e)}`);
 }
 
 /** The worktree, when there is one of its own. */
@@ -785,46 +1084,81 @@ function lookAtWorktree(o: WipOptions): string | undefined {
   if (!lstatSync(o.repo, { throwIfNoEntry: false })) throw new NothingToPush();
   let worktree: ReturnType<typeof ownWorktree>;
   try {
+    if (o.trustedWorktree !== true) refuseOddClone(o);
     worktree = ownWorktree(o.repo, o.branch);
   } catch (e) {
+    if (e instanceof WipRefused) throw e;
     throw new WipRefused(`the worktree of ${o.branch} could not be looked at: ${firstLine(e)}`);
   }
-  if (worktree && "reason" in worktree) throw new WipRefused(worktree.reason);
+  if (worktree && "reason" in worktree) throw new CommitsLost(worktree.reason);
   return worktree?.path;
 }
 
-function pushFrom(o: WipOptions, temp: string): WipResult {
+function pushFrom(o: WipOptions, temp: string, noFiles?: string): WipResult {
   const worktree = lookAtWorktree(o);
-  if (o.separateRef && !worktree) throw new NothingToPush();
   const g = pushGit(o, temp);
   const tip = originTip(g, `refs/heads/${o.branch}`);
-  const chosen = chooseParent(g, o, workBase(g, o, worktree, tip), tip);
+  const base = (o.separateRef ? leftBase : workBase)(g, o, worktree, tip);
+  const unpushed: Unpushed = o.separateRef ? takeUnpushed(g, o, worktree, base, tip) : { count: 0 };
+  const chosen = chooseParent(g, o, base, tip);
   const parent = chosen.parent;
   const onBranch = chosen.onBranch && o.separateRef !== true;
-  const made: Made = worktree
-    ? commitWorktree(g, o, worktree, parent)
-    : { commit: parent, leftOut: null };
-  const commit = worthPushing(g, o, made, parent, tip, onBranch);
+  const made = takeFiles(g, o, worktree, parent, noFiles);
+  const worth = worthPushing(g, o, made, parent, tip, onBranch, unpushed);
   const { leftOut } = made;
-  const dirty = commit !== parent;
+  const dirty = worth !== parent;
+  const commit = dirty || !o.backup ? worth : emptyBackup(g, o, worth);
   const target = onBranch ? { ref: o.branch, there: false } : freeWipRef(g, o, commit);
   const result: WipResult = {
     pushed: true,
     commit: dirty ? commit : null,
     ref: target.ref,
-    reason: leftOut,
+    reason: joinReasons(leftOut, unpushedReason(o, unpushed)) || null,
     leftOut: leftOut !== null,
   };
   if (target.there) return result;
   pushCommit(g, o, commit, target.ref, onBranch);
+  o.onPushed?.(target.ref, commit);
   if (!(dirty && worktree && o.trustedWorktree === true && onBranch)) return result;
   const behind = followPushed(g, o, worktree, commit, parent as string);
   return behind === undefined ? result : { ...result, reason: joinReasons(leftOut, behind) };
 }
 
+/** The worktree's files on `parent`. At a run's end files that cannot be taken are what is left out, not a failure. */
+function takeFiles(
+  g: PushGit,
+  o: WipOptions,
+  worktree: string | undefined,
+  parent: string | undefined,
+  noFiles: string | undefined,
+): Made {
+  const without = (why: string): Made => ({
+    commit: parent,
+    leftOut: `the uncommitted files are not in it: ${why}`,
+  });
+  if (!worktree) return { commit: parent, leftOut: null };
+  if (noFiles !== undefined) return without(noFiles);
+  try {
+    return commitWorktree(g, o, worktree, parent);
+  } catch (e) {
+    if (!o.separateRef) throw e;
+    return without(e instanceof WipRefused ? e.message : firstLine(e));
+  }
+}
+
+/** The backup's own commit when nothing was uncommitted: it carries the trailer. */
+const emptyBackup = (g: PushGit, o: WipOptions, on: string): string =>
+  g.git("commit-tree", `${on}^{tree}`, "-p", on, "-m", commitMessage(o));
+
+const unpushedReason = (o: WipOptions, { count, unread }: Unpushed): string | null =>
+  count > 0
+    ? `it holds ${count} ${count === 1 ? "commit" : "commits"} of the run that ${o.branch} on origin lacks`
+    : (unread ?? null);
+
 /**
  * The commit to push; throws NothingToPush when it adds nothing. A separate
- * ref (work left at the end of a run) is pushed only for uncommitted files.
+ * ref (work left at the end of a run) is pushed for uncommitted files and for
+ * commits of the batch's own that origin's branch lacks.
  */
 function worthPushing(
   g: PushGit,
@@ -833,11 +1167,13 @@ function worthPushing(
   parent: string | undefined,
   tip: string | undefined,
   onBranch: boolean,
+  unpushed: Unpushed,
 ): string {
   const { commit, leftOut } = made;
   if (commit === undefined) throw new NothingToPush();
   if (commit !== parent) return commit;
-  if (o.separateRef || addsNothing(g, o, commit, tip, onBranch)) throw new NothingToPush(leftOut);
+  const nothing = o.separateRef ? unpushed.count === 0 : addsNothing(g, o, commit, tip, onBranch);
+  if (nothing) throw new NothingToPush(leftOut);
   return commit;
 }
 
@@ -854,8 +1190,20 @@ function pushCommit(
     const lease = onBranch ? [] : [`--force-with-lease=refs/heads/${ref}:`];
     g.remote("push", "--quiet", ...lease, g.url, `${commit}:refs/heads/${ref}`);
   } catch (e) {
+    const refusal = workflowRefusal(e);
+    if (refusal) throw new CommitsLost(`git push of ${ref} failed: ${refusal}`);
     throw new WipRefused(`git push of ${ref} failed: ${firstLine(e)}`);
   }
+}
+
+/** GitHub's word that the work changes a workflow file, anywhere in what git prints; nothing for any other failure. */
+function workflowRefusal(e: unknown): string | undefined {
+  const said = String((e as { stderr?: unknown }).stderr ?? "");
+  const refusal = said.split("\n").find((line) => /refusing to allow.*workflow/i.test(line));
+  return (
+    refusal &&
+    `${refusal.trim()} (the work changes a workflow file, and the harness's token never may change .github/workflows)`
+  );
 }
 
 const joinReasons = (...reasons: (string | null)[]): string =>
@@ -880,18 +1228,32 @@ function followPushed(
   }
 }
 
+/** A link is its own few bytes, never what it points at. */
+const sizeOf = (worktree: string, path: string): number => lstatSync(join(worktree, path)).size;
+
+/** Why a file is over the limit of one file, by its path. */
+function tooBig(worktree: string, paths: string[], limits: WipLimits): Map<string, string> {
+  const over = paths
+    .map((path) => ({ path, size: sizeOf(worktree, path) }))
+    .filter(({ size }) => size > limits.maxFileBytes);
+  return new Map(
+    over.map(({ path, size }) => [
+      path,
+      `${path} is ${size} bytes, more than the ${limits.maxFileBytes} a file may have`,
+    ]),
+  );
+}
+
 /** Why the changed files are more than the commit may hold, or nothing. */
-function overLimits(worktree: string, paths: string[], limits: WipLimits): string | undefined {
-  if (paths.length > limits.maxFiles)
-    return `${paths.length} changed files, more than the ${limits.maxFiles} a stopped run may leave`;
-  let total = 0;
-  for (const path of paths) {
-    // A link is its own few bytes, never what it points at; a removed file is nothing.
-    const size = lstatSync(join(worktree, path), { throwIfNoEntry: false })?.size ?? 0;
-    if (size > limits.maxFileBytes)
-      return `${path} is ${size} bytes, more than the ${limits.maxFileBytes} a file may have`;
-    total += size;
-  }
+function overLimits(
+  worktree: string,
+  { add, gone }: Pick<Changes, "add" | "gone">,
+  limits: WipLimits,
+): string | undefined {
+  const count = add.length + gone.length;
+  if (count > limits.maxFiles)
+    return `${count} changed files, more than the ${limits.maxFiles} a stopped run may leave`;
+  const total = add.reduce((sum, path) => sum + sizeOf(worktree, path), 0);
   if (total > limits.maxTotalBytes)
     return `the changed files are ${total} bytes in all, more than the ${limits.maxTotalBytes} allowed`;
   return undefined;

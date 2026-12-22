@@ -23,6 +23,23 @@ export function isLimitError(text: string): boolean {
   return LIMIT_PATTERNS.some((re) => re.test(text));
 }
 
+// An error that is about the account: its subscription window or its spend
+// limit. A bare 429, "rate limit" or "overloaded" is not: the API turned one
+// request away, and the account may serve the next.
+const ACCOUNT_LIMIT_PATTERNS = [
+  /usage limit/i,
+  /(?<!rate.?)limit reached/i,
+  /limit will reset/i,
+  /session limit/i,
+  /spend(?:ing)? limit/i,
+  /resets?\s+(?:at\s+)?\d{1,2}(?::\d{2}|\s*(?:am|pm))/i,
+];
+
+/** Whether a limit error says that the account is out, not just that the API is busy. */
+export function namesAccountLimit(text: string): boolean {
+  return ACCOUNT_LIMIT_PATTERNS.some((re) => re.test(text));
+}
+
 const AUTH_PATTERNS = [
   // Bare 401 would also match a line number in a stack trace.
   /\b(?:error|status|http)[: ]+401\b/i,
@@ -53,25 +70,36 @@ export function waitUntilMs(resetAt: number, now: number = Date.now()): number {
   return now + Math.min(Math.max(resetAt - now, 0) + BUFFER_MS, MAX_WAIT_MS);
 }
 
+/** How long to wait for the reset an error text names, waitUntilMs applied; null when it names none. */
 export function parseResetWaitMs(text: string, now: Date = new Date()): number | null {
-  // Format "usage limit reached|<unix timestamp>"
-  const tsMatch = text.match(/limit reached\|(\d{9,12})/i);
-  if (tsMatch) {
-    const target = Number(tsMatch[1]) * 1000;
-    const wait = target - now.getTime();
-    if (wait > 0) return Math.min(wait + BUFFER_MS, MAX_WAIT_MS);
-  }
+  const reset = parseResetAt(text, now);
+  return reset === null ? null : waitUntilMs(reset, now.getTime()) - now.getTime();
+}
 
-  // Format "resets at 14:00" / "reset at 4pm" / "resets at 4:30pm"
+function clockTimeIn(text: string): { hours: number; minutes: number } | undefined {
   const m = text.match(/resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
-  if (!m) return null;
+  if (!m) return undefined;
   let hours = parseInt(m[1], 10);
   const minutes = m[2] ? parseInt(m[2], 10) : 0;
   const ampm = m[3]?.toLowerCase();
   if (ampm === "pm" && hours < 12) hours += 12;
   if (ampm === "am" && hours === 12) hours = 0;
-  if (hours > 23 || minutes > 59) return null;
+  return hours > 23 || minutes > 59 ? undefined : { hours, minutes };
+}
 
+/** The reset an error text names, in epoch ms. */
+export function parseResetAt(text: string, now: Date = new Date()): number | null {
+  // Format "usage limit reached|<unix timestamp>"
+  const tsMatch = text.match(/limit reached\|(\d{9,12})/i);
+  if (tsMatch) {
+    const target = Number(tsMatch[1]) * 1000;
+    if (target > now.getTime()) return target;
+  }
+
+  // Format "resets at 14:00" / "reset at 4pm" / "resets at 4:30pm"
+  const clock = clockTimeIn(text);
+  if (!clock) return null;
+  const { hours, minutes } = clock;
   const target = new Date(now);
   // "resets 11:30pm (UTC)" states the time in UTC, not in the local zone;
   // computing it locally could end the wait hours before or after the reset.
@@ -82,5 +110,5 @@ export function parseResetWaitMs(text: string, now: Date = new Date()): number |
     target.setHours(hours, minutes, 0, 0);
     if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
   }
-  return Math.min(target.getTime() - now.getTime() + BUFFER_MS, MAX_WAIT_MS);
+  return target.getTime();
 }

@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import {
+  type ChildProcess,
+  execFileSync,
+  type SpawnOptions,
+  spawn,
+  spawnSync,
+} from "node:child_process";
 import { once } from "node:events";
 import {
   appendFileSync,
@@ -45,8 +51,88 @@ function cli(root: string, args: string[], env: NodeJS.ProcessEnv = {}) {
     cwd: root,
     encoding: "utf8",
     env: { ...process.env, ...env },
+    timeout: PROCESS_LIMIT_MS,
+    killSignal: "SIGKILL",
   });
 }
+
+/** No launcher of these tests takes longer; one that does waits for something that never comes. */
+const PROCESS_LIMIT_MS = 120_000;
+/** A launcher whose test never lets go of the lock gives up by itself, before the limit. */
+const LOCK_WAIT_ENV = { ...process.env, SANDCASTLE_LOCK_WAIT_SECONDS: "60" };
+
+/**
+ * Starts a process, gives `body` its exit, and ends it with everything it
+ * started when `body` is over, however it ended: a launcher left waiting for
+ * a lock, or a child of one, would outlive the tests by hours. The exit
+ * rejects when the process outlasts `limitMs`.
+ */
+async function withProcess<T>(
+  command: string,
+  args: string[],
+  options: SpawnOptions,
+  body: (child: ChildProcess, exited: Promise<number | null>) => Promise<T>,
+  limitMs = PROCESS_LIMIT_MS,
+): Promise<T> {
+  // A process group of its own: the group is what a kill reaches whole.
+  const child = spawn(command, args, { ...options, detached: true });
+  const killAll = (): void => {
+    try {
+      if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // Nothing of it is left.
+    }
+  };
+  let limit: NodeJS.Timeout | undefined;
+  const exited = Promise.race([
+    once(child, "exit").then(([code]) => code as number | null),
+    new Promise<never>((_, reject) => {
+      limit = setTimeout(
+        () => reject(new Error(`${command} did not end in ${limitMs} ms`)),
+        limitMs,
+      );
+    }),
+  ]);
+  // A body that fails before it waits for the exit leaves nobody to hear of the limit.
+  exited.catch(() => {});
+  try {
+    return await body(child, exited);
+  } finally {
+    clearTimeout(limit);
+    killAll();
+  }
+}
+
+test("a process of these tests that does not end is ended with its children", async () => {
+  let grandchild = 0;
+  await assert.rejects(
+    withProcess(
+      "sh",
+      ["-c", "sleep 300 & echo $!; wait"],
+      { stdio: ["ignore", "pipe", "ignore"] },
+      async (child, exited) => {
+        child.stdout?.on("data", (chunk) => {
+          grandchild = Number(String(chunk).trim());
+        });
+        return exited;
+      },
+      500,
+    ),
+    /did not end in 500 ms/,
+  );
+  assert.ok(grandchild > 0);
+  // The kill is a signal: the process is gone a moment later.
+  const alive = (): boolean => {
+    try {
+      process.kill(grandchild, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(alive(), false);
+});
 
 const valid = { project: "shop", keychain: { claudeToken: "c", githubToken: "g" } };
 
@@ -107,28 +193,31 @@ test("a start that waited for the lock while the install was replaced hands over
   const root = repo({ ...valid, keyOfANewerHarness: true });
   const lockDir = join(root, UPDATE_LOCK_PATH);
   const other = acquireDirLock(lockDir);
-  const child = spawn("bash", [join(harness, "bin/sandcastle-loop"), "check"], {
-    cwd: root,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
   let out = "";
   let err = "";
-  child.stderr.on("data", (chunk) => (err += chunk));
-  const waiting = new Promise<void>((resolve) => {
-    child.stdout.on("data", (chunk) => {
-      out += chunk;
-      if (out.includes("waiting for it")) resolve();
-    });
-  });
-  await Promise.race([waiting, once(child, "exit")]);
-  assert.match(
-    out,
-    new RegExp(`Another start \\(process ${process.pid}\\) is updating this clone`),
+  const code = await withProcess(
+    "bash",
+    [join(harness, "bin/sandcastle-loop"), "check"],
+    { cwd: root, env: LOCK_WAIT_ENV, stdio: ["ignore", "pipe", "pipe"] },
+    async (child, exited) => {
+      child.stderr?.on("data", (chunk) => (err += chunk));
+      const waiting = new Promise<void>((resolve) => {
+        child.stdout?.on("data", (chunk) => {
+          out += chunk;
+          if (out.includes("waiting for it")) resolve();
+        });
+      });
+      await Promise.race([waiting, exited]);
+      assert.match(
+        out,
+        new RegExp(`Another start \\(process ${process.pid}\\) is updating this clone`),
+      );
+      // The other start "installs" another harness, then lets go.
+      appendFileSync(join(harness, "package.json"), "\n");
+      other();
+      return exited;
+    },
   );
-  // The other start "installs" another harness, then lets go.
-  appendFileSync(join(harness, "package.json"), "\n");
-  other();
-  const [code] = await once(child, "exit");
 
   assert.match(
     out,
@@ -378,20 +467,25 @@ test("a start says it has begun before it waits for the update lock, and takes t
   const lock = acquireDirLock(join(root, UPDATE_LOCK_PATH));
   const pending = pendingStartPath(root, "r7");
   try {
-    const child = spawn(process.execPath, [...process.execArgv, CLI, "start", "--run-id", "r7"], {
-      cwd: root,
-      env: {
-        ...process.env,
-        ...fakeTools({ docker: "exit 0", tmux: NO_SESSION }),
-        SANDCASTLE_LOCK_WAIT_SECONDS: "3",
+    await withProcess(
+      process.execPath,
+      [...process.execArgv, CLI, "start", "--run-id", "r7"],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          ...fakeTools({ docker: "exit 0", tmux: NO_SESSION }),
+          SANDCASTLE_LOCK_WAIT_SECONDS: "3",
+        },
+        stdio: "ignore",
       },
-      stdio: "ignore",
-    });
-    const exited = once(child, "exit");
-    const seen = await noteWhile(child, pending);
-    assert.equal(seen.runId, "r7");
-    assert.equal(seen.pid, child.pid);
-    await exited;
+      async (child, exited) => {
+        const seen = await noteWhile(child, pending);
+        assert.equal(seen.runId, "r7");
+        assert.equal(seen.pid, child.pid);
+        await exited;
+      },
+    );
     assert.equal(existsSync(pending), false);
   } finally {
     lock();
@@ -849,26 +943,28 @@ async function runHandedOver(replace: (harness: string) => void) {
   // The config error path: it takes the update lock and needs no git or Docker.
   const root = repo({ ...valid, keyOfANewerHarness: true });
   const other = acquireDirLock(join(root, UPDATE_LOCK_PATH));
-  const child = spawn(
-    "bash",
-    [join(harness, "bin/sandcastle-loop"), "run", "--theme", "backlog/issue-14", "--run-id", "r5"],
-    { cwd: root, stdio: ["ignore", "pipe", "pipe"] },
-  );
   let out = "";
   let err = "";
-  child.stdout.on("data", (chunk) => (out += chunk));
-  const waiting = new Promise<void>((resolve) => {
-    child.stderr.on("data", (chunk) => {
-      err += chunk;
-      if (err.includes("waiting for it")) resolve();
-    });
-  });
-  await Promise.race([waiting, once(child, "exit")]);
-  replace(harness);
-  appendFileSync(join(harness, "package.json"), "\n");
-  other();
-  const [code] = await once(child, "exit");
-  return { root, code: code as number | null, out, err };
+  const code = await withProcess(
+    "bash",
+    [join(harness, "bin/sandcastle-loop"), "run", "--theme", "backlog/issue-14", "--run-id", "r5"],
+    { cwd: root, env: LOCK_WAIT_ENV, stdio: ["ignore", "pipe", "pipe"] },
+    async (child, exited) => {
+      child.stdout?.on("data", (chunk) => (out += chunk));
+      const waiting = new Promise<void>((resolve) => {
+        child.stderr?.on("data", (chunk) => {
+          err += chunk;
+          if (err.includes("waiting for it")) resolve();
+        });
+      });
+      await Promise.race([waiting, exited]);
+      replace(harness);
+      appendFileSync(join(harness, "package.json"), "\n");
+      other();
+      return exited;
+    },
+  );
+  return { root, code, out, err };
 }
 
 test("run handed over to a harness from before the Dispatcher's commands: a JSON error harness-too-old, exit 1, nothing started", async () => {
