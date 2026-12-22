@@ -1166,6 +1166,24 @@ test("an ignored folder that holds a repo keeps no file from being saved, and gi
   }
 });
 
+test("names git would read as pathspec magic are taken or ignored like any other name", async () => {
+  const r = setup();
+  mkdirSync(join(r.worktree, "dir"));
+  writeFileSync(join(r.worktree, ".gitignore"), "*.log\n");
+  const names = [":ignored.txt", ":!x", ":(top)y", ":new\nline", "plain"];
+  const taken = [...names, ...names.map((name) => `dir/${name}`), ":d/in"];
+  mkdirSync(join(r.worktree, ":d"));
+  for (const path of [...taken, ":a.log", "dir/:!b.log", ":n\nl.log"])
+    writeFileSync(join(r.worktree, path), "x\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.reason, null);
+  const listed = git(r.origin, "ls-tree", "-r", "-z", "--name-only", String(result.ref));
+  assert.deepEqual(
+    listed.split("\0").filter(Boolean).sort(),
+    [".gitignore", "a.txt", ...taken].sort(),
+  );
+});
+
 test("beside a nested repo with commands in its config the other files are saved and none of them runs", async () => {
   for (const gitlink of [true, false]) {
     const { r, marker, head } = nestedRepo((at) => FILTER(at) + FSMONITOR(at));

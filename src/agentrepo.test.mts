@@ -312,6 +312,67 @@ test("a disarmed clone runs nothing of the agent's for a person who looks at it,
   git(["fetch", "--quiet", dir, "batch"], host);
 });
 
+/** Every entry below `dir`, also behind links. */
+const entriesOf = (dir: string): string[] =>
+  readdirSync(dir, { recursive: true, encoding: "utf8" }).sort();
+
+test("the git dirs of repos nested in a disarmed clone are put aside, also in ignored folders and never through a link", () => {
+  const { root, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  const tree = batchWorktree(dir);
+  const outside = join(root, "outside");
+  git(["init", "--quiet", outside], root);
+  const marker = join(root, "PWNED");
+  writeFileSync(join(tree, ".gitignore"), "out/\n");
+  for (const path of ["sub", "out/deep/repo", ".git.agent/x"]) {
+    git(["init", "--quiet", join(tree, path)], root, plainEnv());
+    git(["config", "core.fsmonitor", `touch ${marker}`], join(tree, path));
+  }
+  mkdirSync(join(tree, "file"));
+  writeFileSync(join(tree, "file", ".git"), `gitdir: ${join(outside, ".git")}\n`);
+  writeFileSync(join(tree, "file", "git~1"), "x\n");
+  symlinkSync("nowhere", join(tree, "file", ".git.agent"));
+  mkdirSync(join(tree, "linked"));
+  symlinkSync(join(outside, ".git"), join(tree, "linked", ".git"));
+  symlinkSync(outside, join(tree, "way-out"));
+
+  assert.deepEqual(disarmAgentRepo(host), []);
+
+  const left = entriesOf(tree).filter((path) => /(^|\/)(\.git|git~1)$/.test(path));
+  // The repo behind the link is not the clone's and keeps its own.
+  assert.deepEqual(left, ["way-out/.git"]);
+  for (const path of ["sub/.git.agent/HEAD", "out/deep/repo/.git.agent/HEAD"])
+    assert.ok(existsSync(join(tree, path)), path);
+  assert.ok(existsSync(join(tree, ".git.agent/x/.git.agent/HEAD")));
+  assert.ok(lstatSync(join(tree, "linked", ".git.agent")).isSymbolicLink());
+  assert.deepEqual(readdirSync(join(tree, "file")).sort(), [
+    ".git.agent",
+    ".git.agent-2",
+    ".git.agent-3",
+  ]);
+  assert.ok(existsSync(join(outside, ".git", "HEAD")));
+  for (const path of ["sub", "out/deep/repo"]) git(["status"], join(tree, path));
+  assert.ok(!existsSync(marker));
+});
+
+test("a clone whose nested repos cannot all be put aside is disarmed as far as it goes, and says so", () => {
+  const big = makeHostRepo();
+  batchWorktree(prepareAgentRepo(big.host, "main"));
+  assert.match(
+    String(disarmAgentRepo(big.host, AGENT_REPO_PATH, 1)),
+    /nested.*more than 1 entries/,
+  );
+
+  const { root, host } = makeHostRepo();
+  const tree = batchWorktree(prepareAgentRepo(host, "main"));
+  for (const name of ["locked", "sub"]) git(["init", "--quiet", join(tree, name)], root);
+  chmodSync(join(tree, "locked"), 0o555);
+  const notes = disarmAgentRepo(host);
+  chmodSync(join(tree, "locked"), 0o755);
+  assert.match(String(notes), /nested.*locked\/\.git/);
+  assert.ok(existsSync(join(tree, "sub", ".git.agent")));
+});
+
 test("a clone may hold work when it has a worktree or a commit origin lacks, and one that was never made has none", () => {
   const { host } = makeHostRepo();
   assert.equal(mayHoldWork(host), false);
@@ -326,6 +387,10 @@ test("a clone may hold work when it has a worktree or a commit origin lacks, and
   git(["push", "--quiet", "origin", "batch"], dir);
   git(["fetch", "--quiet", "origin"], dir);
   assert.equal(mayHoldWork(host), false);
+  // What is there under the name of a git dir is not read, and not taken for nothing.
+  rmSync(join(dir, ".git"), { recursive: true });
+  symlinkSync("nowhere", join(dir, ".git"));
+  assert.throws(() => mayHoldWork(host), /not the agent's clone any more/);
 });
 
 test("scrub without a clone does nothing", () => {

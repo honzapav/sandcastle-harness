@@ -1053,11 +1053,14 @@ it (`wip.pushed: false` or `wip.leftOut: true`), the run's clone is moved to
 `.sandcastle/runs/kept/<run id>` (`-2`, `-3` when that is taken) and named in
 `removed`. Without a readable `result.json` the clone is moved when it has a
 worktree or commits origin lacks. Before the move its git config and hooks
-are put back to the harness's and its index and worktree records are removed,
-so git in it runs nothing the agent set up; when that fails, the clone stays
-where it is and is in `left`. Nothing removes or limits `kept`; delete a
-folder there once the work was looked at. `cleanup --run <id>` deletes the
-clone with the run's folder.
+are put back to the harness's, its index and worktree records are removed and
+the `.git` of every repo nested in it is renamed to `.git.agent` (`-2`, `-3`
+when that is taken), so git in it runs nothing the agent set up. The clone's
+own `.git` is renamed the same way when it cannot be put back (a link in it,
+no `HEAD`). The clone stays where it is and is in `left` only when it cannot
+be moved or that `.git` cannot be renamed. Nothing removes or limits `kept`;
+delete a folder there once the work was looked at. `cleanup --run <id>`
+deletes the clone with the run's folder.
 
 To get at the work of a kept clone, from the repo:
 
@@ -1066,8 +1069,11 @@ git fetch .sandcastle/runs/kept/r27 <branch>        # its commits, at FETCH_HEAD
 ls .sandcastle/runs/kept/r27/.sandcastle/worktrees  # its files, to copy from
 ```
 
-A worktree there is plain files, no git worktree any more. Do not run git in a
-repo nested in it: that one still has the agent's config.
+A worktree there is plain files, no git worktree any more. Do not run git
+inside a `.git.agent` folder or rename one back: it still has the agent's
+config. Without a `.git` in the kept folder the fetch does not work, the files
+are there all the same. When `removed` says that nested repos may still have
+the agent's config, run no git in the worktrees at all.
 
 | Exit code | Meaning |
 |---|---|
@@ -1371,9 +1377,10 @@ container could write the run's clone, its git config included, so:
   to add. A folder that holds a `.git` file or directory (a repo the agent
   made, a submodule checkout, a `.git` file pointing elsewhere) is left out
   and `wip.reason` names it; one that git ignores does not count. A gitlink
-  the branch already has stays as
-  it is and nothing under its path is added; `wip.reason` says what was
-  left out and `wip.leftOut` is true;
+  the branch already has stays as it is and nothing under its path is added;
+  `wip.reason` says what was left out and `wip.leftOut` is true. A submodule
+  deleted in the worktree is back in the backup, and an ignored file added
+  with `git add -f` but not committed is missing from it;
 - every git call gets an environment built from a short list (`PATH`,
   `TMPDIR`, `LANG`, the variables of the push's own git dir); the
   credential and the network variables only go to the calls that talk to

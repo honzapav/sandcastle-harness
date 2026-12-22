@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { hostGitEnv } from "./agentrepo.mts";
+import { hostGitEnv, isDotGit, MAX_WALK } from "./agentrepo.mts";
 import {
   type AsyncDockerExec,
   containersMounting,
@@ -168,9 +168,6 @@ const WIP_LIMITS: WipLimits = {
   maxFileBytes: 50 * 1024 * 1024,
   maxTotalBytes: 200 * 1024 * 1024,
 };
-
-/** Entries of a worktree looked at for a nested git dir before giving up. */
-const MAX_WALK = 2_000_000;
 
 export interface WipOptions {
   /** The repo the agent's worktree belongs to: the run's clone (docker) or the host repo. */
@@ -354,15 +351,6 @@ function worktreeHead(repo: string, worktree: string): string | undefined {
 
 // ---- Nested git dirs. ----
 
-/** Characters HFS+ ignores in a name: `.g‌it` is `.git` there. */
-const HFS_IGNORED = /[‌-‏‪-‮⁪-⁯﻿]/g;
-
-/** A name git may take for a git dir on some file system: `.git` in any case, its NTFS short name. */
-function isDotGit(name: string): boolean {
-  const plain = name.replace(HFS_IGNORED, "").toLowerCase();
-  return plain === ".git" || plain === "git~1";
-}
-
 /** What the worktree holds, by the host's own walk. */
 interface Listing {
   /** Files and links git does not ignore, tracked or not. */
@@ -431,8 +419,11 @@ function noteNested({ gitDir }: Level, { nested }: Listing): boolean {
 /** Which of the paths git ignores. A tracked path, or a folder that holds one, is not. */
 function ignoredOf(g: PushGit, worktree: string, paths: string[]): Set<string> {
   if (paths.length === 0) return new Set();
+  // Git reads these as pathspecs: a name that starts with `:` is one only behind `./`.
+  const asked = nameList(paths.map((path) => `./${path}`));
   try {
-    return new Set(namesOf(g.inTree(worktree, ["check-ignore", "-z", "--stdin"], nameList(paths))));
+    const ignored = namesOf(g.inTree(worktree, ["check-ignore", "-z", "--stdin"], asked));
+    return new Set(ignored.map((path) => path.slice("./".length)));
   } catch (e) {
     // 1: none of them.
     if ((e as { status?: number }).status === 1) return new Set();

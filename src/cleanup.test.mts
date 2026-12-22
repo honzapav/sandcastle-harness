@@ -725,11 +725,38 @@ test("a kept clone never goes over one that is there already", async () => {
   assert.equal(existsSync(kept()), false);
 });
 
-test("a clone whose git dir cannot be put back is not moved: it stays, and is reported as left", async () => {
-  const { s, clone, worktree } = await leaveWork(undefined);
-  symlinkSync("/etc", join(clone, ".git", "refs", "elsewhere"));
+for (const [name, damage, aside] of [
+  [
+    "with a link for a hook",
+    (dir) => {
+      mkdirSync(join(dir, "hooks"), { recursive: true });
+      symlinkSync("/bin/sh", join(dir, "hooks", "pre-commit"));
+    },
+    true,
+  ],
+  ["without a HEAD", (dir) => rmSync(join(dir, "HEAD")), true],
+  ["that is gone", (dir) => rmSync(dir, { recursive: true }), false],
+] as [string, (gitDir: string) => void, boolean][]) {
+  test(`a clone with a git dir ${name} is kept with the git dir put aside, and holds no later run back`, async () => {
+    const { s, clone, kept, runDir } = await leaveWork(undefined);
+    damage(join(clone, ".git"));
+    const [result] = (await cleanupOrphans("shop", s.deps)).runs;
+    assert.deepEqual(result?.left, []);
+    assert.equal(existsSync(runDir), false);
+    assert.equal(existsSync(kept()), true);
+    const moved = join(s.root, ".sandcastle", "runs", "kept", "r7");
+    assert.equal(existsSync(join(moved, ".git")), false);
+    assert.equal(existsSync(join(moved, ".git.agent")), aside);
+    assert.equal(/its git dir .*\.git\.agent/.test(String(result?.removed)), aside);
+    assert.deepEqual((await cleanupOrphans("shop", s.deps)).runs, []);
+  });
+}
+
+test("a clone that cannot be moved stays, and is reported as left", async () => {
+  const { s, worktree } = await leaveWork(undefined);
+  writeFileSync(join(s.root, ".sandcastle", "runs", "kept"), "in the way\n");
   const [result] = (await cleanupOrphans("shop", s.deps)).runs;
-  assert.match(String(result?.left), /agent-repo.*not the agent's clone any more/);
+  assert.match(String(result?.left), /agent-repo.*it was not moved/);
   assert.equal(existsSync(join(worktree, "work.txt")), true);
 });
 

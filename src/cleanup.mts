@@ -1040,11 +1040,20 @@ function removeGhDir({ project, id, paths, deps, result }: Work): void {
   );
 }
 
-/** Whether the run's clone holds work origin lacks: what its result says, or without one a look at the clone. */
+/**
+ * Whether the run's clone holds work origin lacks: what its result says, or
+ * without one a look at the clone. One that cannot be looked at may hold some.
+ */
 function holdsWork({ paths, deps }: Work): boolean {
   const { wip } =
     readJsonFile<{ wip?: WipResult | null }>(runFile(deps.repoRoot, paths, RESULT_FILE)) ?? {};
-  if (wip === undefined) return mayHoldWork(deps.repoRoot, paths.agentRepo);
+  if (wip === undefined) {
+    try {
+      return mayHoldWork(deps.repoRoot, paths.agentRepo);
+    } catch {
+      return true;
+    }
+  }
   return wip !== null && (!wip.pushed || wip.leftOut);
 }
 
@@ -1064,12 +1073,15 @@ function moveUnsavedWork(work: Work): boolean {
   const clone = join(deps.repoRoot, paths.agentRepo);
   try {
     if (!existsSync(clone) || !holdsWork(work)) return true;
-    disarmAgentRepo(deps.repoRoot, paths.agentRepo);
+    const notes = disarmAgentRepo(deps.repoRoot, paths.agentRepo);
     const kept = freeKeptDir(deps.repoRoot, id);
     mkdirSync(join(deps.repoRoot, KEPT_DIR), { recursive: true });
     renameSync(clone, join(deps.repoRoot, kept));
     result.removed.push(
-      `clone ${paths.agentRepo}: its work may not all be on origin, moved to ${kept}`,
+      [
+        `clone ${paths.agentRepo}: its work may not all be on origin, moved to ${kept}`,
+        ...notes,
+      ].join("; "),
     );
     return true;
   } catch (e) {
