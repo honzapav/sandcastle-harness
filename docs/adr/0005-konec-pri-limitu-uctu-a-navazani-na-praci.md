@@ -22,11 +22,13 @@ Zvažované možnosti pro záznam o dokončeném review:
 ## Rozhodnutí
 
 - Když je nejbližší reset dál než `accountWaitMinutes` (15), číslovaný run uloží práci, skončí s `state: "done"`, `outcome: "account-limit"`, `resumeAt` a `fault: null` a uvolní Slot. Issues neblokuje a draft PR nechá otevřený. Interaktivní loop čeká.
-- Takhle skončí, jen dokud má Theme aspoň jednu issue, na které jde pracovat. Když agent zavřel poslední (typicky ve fázi review a oprav) nebo backlog nejde přečíst, `themes` už Theme nevrátí, další run by se nespustil a PR by zůstal draft bez review. Run proto čeká na reset, Slot drží a práci dokončí. Druhá možnost, vracet v `themes --json` i Themes s nedokončeným PR, mění kontrakt i Dispatcher.
+- Takhle skončí, jen dokud má Theme aspoň jednu issue, na které jde pracovat. Když agent zavřel poslední (typicky ve fázi review a oprav) nebo backlog nejde přečíst, `themes` už Theme nevrátí, další run by se nespustil a PR by zůstal draft bez review. Run proto čeká na reset, Slot drží a práci dokončí. Když je reset dál než 10 hodin, nečeká (Dispatcher run po 12 hodinách zastaví): skončí jako `failed` bez `fault` a review nebo opravu PR musí dokončit člověk. Druhá možnost, vracet v `themes --json` i Themes s nedokončeným PR, mění kontrakt i Dispatcher.
 - `account-limit` vyžaduje důkaz, že je účet vyčerpaný: stav účtu z proudu událostí, nebo hlášku s limitem předplatného či časem resetu. Samotné 429, „rate limit“ nebo „overloaded“ je vytížené API: účet se odloží na 5, 10, 20, 40, 80 a 160 minut.
-- Číslovaný run uloží na záložní větev, co v klonu zbylo, na konci runu a před každým novým založením klonu, i když volání agenta skončilo bez chyby. Když se práce nedá uložit celá, klon zůstane, jak je, a run skončí s `fault: environment` a cestou k práci. `cleanup --orphans` takový klon nemaže, přesune ho do `.sandcastle/runs/kept/<run>`, aby další runy na stroji nestály.
-- Záložní větev nese necommitnuté soubory i commity, které na origin chybí. Když soubory worktree uložit nejde (vnořený git adresář, limity), commity se uloží i tak. Proti ADR-0004 se tak čtou i nepushnuté commity agenta a run smí nechat až 50 záložních větví.
-- Další run téhož Theme obnoví nejnovější zálohu větve bez ohledu na to, proč vznikla: commity na větev dávky a zbytek jako necommitnuté. Starší zálohu místo ní nikdy nevezme.
+- Číslovaný run uloží na záložní větev, co v klonu zbylo, na konci runu a před každým novým založením klonu, i když volání agenta skončilo bez chyby. Novější záloha téhož runu nahradí starší, jen když ji na origin prokazatelně celou obsahuje.
+- Soubory, které uložit nejde, run nezastaví, jen je jmenuje log a `wip.reason`. Když práci nepřijme origin ani po 5, 10 a 20 minutách, klon zůstane, jak je, a run skončí s `fault: environment` a cestou k práci na stroji. Když uložení commitů brání obsah klonu, skončí hned a bez `fault`.
+- `cleanup --orphans` nemaže klon, jehož práce není celá na origin nebo se to neví. Přesune ho do `.sandcastle/runs/kept/<run>`, aby další runy na stroji nestály, a předtím z něj odstraní konfiguraci gitu, hooks, index a záznamy worktree od agenta. Když to nejde, klon zůstane v `left`.
+- Záložní větev nese necommitnuté soubory i commity, které na origin chybí. Co uložit nejde (složka s vnořeným git adresářem, soubor nad limitem), se vynechá a zbytek se uloží; `stop` v tom případě uloží jen commity. Seznam souborů dělá harness, git worktree neprochází a do vnořeného git adresáře nevstoupí. Proti ADR-0004 se tak čtou i nepushnuté commity agenta a run smí nechat až 50 záložních větví.
+- Další run téhož Theme obnoví nejnovější zálohu větve bez ohledu na to, proč vznikla: commity na větev dávky a zbytek jako necommitnuté. Starší zálohu místo ní nikdy nevezme, ani když je nejnovější `taken-over`.
 - Obsah worktree je to jediné, o čem záloha rozhoduje. Gate, review ani označení PR jako ready na ní nezávisí.
 - Obnova nikdy neshodí run. Co koliduje nebo nejde ověřit, zůstane na záložní větvi.
 - Zálohu harness smaže, jen když je každá její změna souboru, se stejným obsahem, v commitech větve dávky na origin. Bez důkazu záloha zůstává. Když v klonu nic nezbylo, dostane navrch commit s `Sandcastle-Backup: taken-over` a další run ji už neobnoví.
@@ -36,9 +38,9 @@ Zvažované možnosti pro záznam o dokončeném review:
 ## Důsledky
 
 - Dispatcher musí umět `account-limit` a naplánovat Theme znovu po `resumeAt`. Starší Dispatcher vidí run ve stavu `done`. Nejdřív se proto nasazuje Dispatcher (ai-queue-runner #418), pak teprve harness 0.40.0.
-- Limit po zavření poslední issue drží Slot dál, u týdenního limitu nejdéle sedm čekání po šesti hodinách. Pak run skončí a PR zůstane draft pro člověka.
+- Limit po zavření poslední issue drží Slot dál, nejdéle 10 hodin na jeden reset.
 - Zálohy bez důkazu na origin a klony v `.sandcastle/runs/kept` přibývají a maže je člověk.
-- Agent, který po sobě nechá ve worktree vnořené repo nebo soubory nad limity, run ukončí.
+- Vnořené repo a soubory nad limity, které agent nechá ve worktree mezi voláními, se s klonem ztratí.
 - App smí dostat další práva pro jiné procesy, aniž by je dostal agent.
 - Repo bez `webhook` platí review při každém startu.
 - V host módu se nic neobnovuje, worktree zůstává na stroji.

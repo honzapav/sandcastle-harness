@@ -1050,9 +1050,24 @@ removes nothing and succeeds.
 `cleanup --orphans` does not delete work that is on this machine alone: when
 `result.json` says that the run's work did not get to origin, or not all of
 it (`wip.pushed: false` or `wip.leftOut: true`), the run's clone is moved to
-`.sandcastle/runs/kept/<run id>` and named in `removed`. Nothing removes that
-folder; delete it once the work was looked at. `cleanup --run <id>` deletes
-the clone with the run's folder.
+`.sandcastle/runs/kept/<run id>` (`-2`, `-3` when that is taken) and named in
+`removed`. Without a readable `result.json` the clone is moved when it has a
+worktree or commits origin lacks. Before the move its git config and hooks
+are put back to the harness's and its index and worktree records are removed,
+so git in it runs nothing the agent set up; when that fails, the clone stays
+where it is and is in `left`. Nothing removes or limits `kept`; delete a
+folder there once the work was looked at. `cleanup --run <id>` deletes the
+clone with the run's folder.
+
+To get at the work of a kept clone, from the repo:
+
+```sh
+git fetch .sandcastle/runs/kept/r27 <branch>        # its commits, at FETCH_HEAD
+ls .sandcastle/runs/kept/r27/.sandcastle/worktrees  # its files, to copy from
+```
+
+A worktree there is plain files, no git worktree any more. Do not run git in a
+repo nested in it: that one still has the agent's config.
 
 | Exit code | Meaning |
 |---|---|
@@ -1351,10 +1366,12 @@ container could write the run's clone, its git config included, so:
   config: hooks, `core.fsmonitor`, filters named in `.gitattributes`, a
   changed `origin`, `url.*.insteadOf` and `include.path` of the clone are
   never read;
-- git never enters a git dir nested in the worktree: a worktree that holds
-  a `.git` file or directory anywhere below its root (a repo the agent made,
-  a submodule checkout, a `.git` file pointing elsewhere) is left out as a
-  whole and `wip.reason` names it. A gitlink the branch already has stays as
+- git never enters a git dir nested in the worktree. The harness lists the
+  files itself, asks git only which names it ignores, and gives git the names
+  to add. A folder that holds a `.git` file or directory (a repo the agent
+  made, a submodule checkout, a `.git` file pointing elsewhere) is left out
+  and `wip.reason` names it; one that git ignores does not count. A gitlink
+  the branch already has stays as
   it is and nothing under its path is added; `wip.reason` says what was
   left out and `wip.leftOut` is true;
 - every git call gets an environment built from a short list (`PATH`,
@@ -1375,13 +1392,14 @@ container could write the run's clone, its git config included, so:
   when all of them are taken nothing is pushed. Commits the agent made and did
   not push are not read as commits: their files are in the worktree and go in
   the one commit. It goes to the URL of the host repo's `origin`;
-- a link is committed as a link; more than 5,000 changed files, a file over
-  50 MiB or more than 200 MiB in all leaves the worktree out as a whole, and
-  `wip.reason` says which limit;
-- a worktree that is left out never holds back commits origin lacks: they go
-  to `sandcastle-wip/<run id>/<slot>/<branch>` as they are, `wip.leftOut` is
-  true and `wip.reason` says what is missing. Without such commits nothing is
-  pushed;
+- a link is committed as a link; a file over 50 MiB is left out, and more than
+  5,000 changed files or more than 200 MiB in all leave the whole worktree
+  out. `wip.reason` says which;
+- when something is left out, a stopped run pushes no file at all. Commits
+  origin lacks go to `sandcastle-wip/<run id>/<slot>/<branch>` all the same,
+  `wip.leftOut` is true and `wip.reason` says what is missing. Work that is
+  saved at any other time (see Work an agent call left) goes there with the
+  files that can be taken;
 - a run whose worktree is gone (the agent's call had ended and the worktree
   was clean) has nothing uncommitted: nothing is pushed when the clone's
   branch is what origin has; commits origin lacks go to the separate branch;
@@ -1434,16 +1452,25 @@ In docker mode the saved work is picked up again:
   has not passed the gate. What the backup was made for makes no difference;
   the trailer `Sandcastle-Backup` (`account-limit`, `run-end`,
   `interrupted-call`) only tells a reader. An older backup is never laid back
-  in place of the latest one; the log names it.
+  in place of the latest one, also not when the latest is `taken-over` (see
+  below); the log names it.
 - Within a numbered run, what an agent call left in the clone, uncommitted or
   not pushed, is saved before the clone is made anew and laid back for the
   next call, also when the call ended without an error. A loop without a run
   id does this after `callTimeoutMinutes` alone. When the run ends before
-  that next call, `wip.ref` or `wip.reason` names the branch.
-- When that work cannot be saved whole, the clone is not made anew: a push
-  that fails is tried three times, a minute apart, then the run ends as
-  `failed` with `fault: environment` and the path of the kept work in
-  `reason` (`cleanup --orphans` keeps it, see Cleanup). Files left out of the push (see above) end the run at once.
+  that next call, `wip.ref` or `wip.reason` names the branch. An earlier
+  backup of the same run is deleted once the new one on origin holds all of
+  it.
+- Files that cannot be saved then (see above) do not end the run: they are
+  gone with the clone, and the log and `wip.reason` at the run's end name
+  them.
+- When origin does not take that work, it is tried again after 5, 10 and 20
+  minutes, as far as `maxHours` allows. Then the run ends as `failed` with
+  `fault: environment`, the clone is not made anew, and `reason` says where on
+  this machine it is (`cleanup --orphans` keeps it, see Cleanup). When commits
+  cannot be saved for what the clone holds (objects that lead elsewhere, a
+  change in `.github/workflows`), the run ends the same way at once, with
+  `fault: null`.
 - The backup is taken only when its last commit is the harness's and every
   push to its branch on GitHub's record is the agent's own account's. No
   hook, filter or merge driver of the machine runs over it.
@@ -1498,7 +1525,10 @@ as extra usage; the supervisor reads that report from the agent's stream:
   that is still workable. When the agent has closed the last one (as a rule
   in the review and fix phases), or the backlog cannot be read, no other run
   would be started for the theme and its PR would stay an unreviewed draft:
-  the run waits for the reset, holds its place and finishes the work.
+  the run waits for the reset, holds its place and finishes the work. When
+  that reset is more than ten hours away, it ends as `failed` with
+  `fault: null` instead: a person has to finish the review and the fixes, and
+  `reason` names the PR and the reset.
 - An account whose token Claude rejects is dropped for the rest of the loop
   when another one is left; with none left the loop stops.
 - Seven waits in a row without an agent call finishing stop the loop: that

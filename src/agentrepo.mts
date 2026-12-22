@@ -221,3 +221,32 @@ export function scrubAgentRepo(repoRoot: string, agentRepoPath: string = AGENT_R
     for (const name of readdirSync(admin)) removeInside(admin, `${name}/config.worktree`);
   writeConfig(gitDir, agentRepoConfig(originUrl, objectFormat));
 }
+
+/**
+ * Whether the clone may hold work that is nowhere else: a worktree, or a
+ * commit on a branch that origin lacks. Throws when the clone is not one to
+ * run git in (scrubAgentRepo).
+ */
+export function mayHoldWork(repoRoot: string, agentRepoPath: string = AGENT_REPO_PATH): boolean {
+  const dir = resolve(repoRoot, agentRepoPath);
+  const worktrees = join(dir, WORKTREES_PATH);
+  if (existsSync(worktrees) && readdirSync(worktrees).length > 0) return true;
+  if (!existsSync(join(dir, ".git", "HEAD"))) return false;
+  scrubAgentRepo(repoRoot, agentRepoPath);
+  return hostGit(["rev-list", "--max-count=1", "--branches", "--not", "--remotes"], dir) !== "";
+}
+
+/**
+ * Makes the clone safe for a person to run git in, files and commits kept:
+ * scrubAgentRepo, and no worktree or index of the agent's. A worktree's admin
+ * dir names the git dir its config comes from, and git runs git in every
+ * submodule an index names. Throws like scrubAgentRepo.
+ */
+export function disarmAgentRepo(repoRoot: string, agentRepoPath: string = AGENT_REPO_PATH): void {
+  scrubAgentRepo(repoRoot, agentRepoPath);
+  const dir = resolve(repoRoot, agentRepoPath);
+  for (const path of ["worktrees", "index"]) removeInside(join(dir, ".git"), path);
+  const worktrees = join(dir, WORKTREES_PATH);
+  if (!existsSync(worktrees)) return;
+  for (const name of readdirSync(worktrees)) removeInside(dir, `${WORKTREES_PATH}/${name}/.git`);
+}

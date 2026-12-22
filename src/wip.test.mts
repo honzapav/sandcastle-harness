@@ -1082,45 +1082,175 @@ test("separateRef, host mode: commits of the local branch origin lacks are kept"
   assert.notEqual(git(r.origin, "rev-parse", BRANCH), tip);
 });
 
-// Files that cannot be taken never cost the commits: only the worktree is left out.
+// Files that cannot be taken never cost the commits, nor, at a run's end, the other files.
 const REFUSED: [string, (r: Repos) => Partial<WipOptions>, RegExp][] = [
   [
     "a nested repo",
     (r) => {
       git(r.worktree, "init", "--quiet", "sub");
+      writeFileSync(join(r.worktree, "sub", "f.txt"), "f\n");
       return {};
     },
     /git dir of its own.*sub/,
   ],
-  ["a file over the limit", () => ({ limits: { maxFileBytes: 5 } }), /a\.txt is 9 bytes/],
-  ["too many files", () => ({ limits: { maxFiles: 0 } }), /1 changed files, more than the 0/],
+  [
+    "a file over the limit",
+    (r) => {
+      writeFileSync(join(r.worktree, "big.bin"), "x".repeat(20));
+      return { limits: { maxFileBytes: 9 } };
+    },
+    /big\.bin is 20 bytes/,
+  ],
 ];
+const TOO_MANY: Partial<WipOptions> = { limits: { maxFiles: 0 } };
+const TOO_MANY_RE = /1 changed files, more than the 0/;
+
 for (const [name, make, why] of REFUSED) {
-  for (const separateRef of [true, false]) {
-    test(`${separateRef ? "a run's end" : "a stop"} with ${name} in the worktree keeps the commits origin lacks and says what is left out`, async () => {
+  test(`a run's end with ${name} in the worktree saves the commits and the other files, and names what is left out`, async () => {
+    for (const committed of [true, false]) {
       const r = setup();
-      const tip = unpushedCommit(r, "b.txt");
+      const tip = committed ? unpushedCommit(r, "b.txt") : git(r.origin, "rev-parse", BRANCH);
       writeFileSync(join(r.worktree, "a.txt"), "changed!\n");
-      const options = { ...make(r), separateRef };
-      const result = await wip(r, options);
+      const result = await wip(r, { ...make(r), separateRef: true });
       assert.equal(result.pushed, true, String(result.reason));
-      assert.equal(result.ref, wipRef("r7", BRANCH));
       assert.equal(result.leftOut, true);
       assert.match(String(result.reason), why);
-      assert.match(String(result.reason), /1 commit .*on origin lacks/);
       git(r.origin, "merge-base", "--is-ancestor", tip, result.ref as string);
-      assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "one");
-    });
+      assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "changed!");
+      assert.doesNotMatch(git(r.origin, "ls-tree", "-r", String(result.ref)), /sub|big/);
+    }
+  });
 
-    test(`${separateRef ? "a run's end" : "a stop"} with ${name} and no commit of its own is not pushed`, async () => {
-      const r = setup();
-      writeFileSync(join(r.worktree, "a.txt"), "changed!\n");
-      const result = await wip(r, { ...make(r), separateRef });
-      assert.equal(result.pushed, false);
-      assert.match(String(result.reason), why);
-    });
-  }
+  test(`a stop with ${name} in the worktree takes no file, only the commits origin lacks`, async () => {
+    const r = setup();
+    const tip = unpushedCommit(r, "b.txt");
+    writeFileSync(join(r.worktree, "a.txt"), "changed!\n");
+    const result = await wip(r, make(r));
+    assert.equal(result.leftOut, true);
+    assert.match(String(result.reason), why);
+    git(r.origin, "merge-base", "--is-ancestor", tip, result.ref as string);
+    const bare = setup();
+    writeFileSync(join(bare.worktree, "a.txt"), "changed!\n");
+    const refused = await wip(bare, make(bare));
+    assert.equal(refused.pushed, false);
+    assert.match(String(refused.reason), why);
+  });
 }
+
+test("too many changed files leave the worktree out as a whole; what cannot be taken is no failed push", async () => {
+  const r = setup();
+  unpushedCommit(r, "b.txt");
+  writeFileSync(join(r.worktree, "a.txt"), "changed!\n");
+  const result = await wip(r, { ...TOO_MANY, separateRef: true });
+  assert.equal(result.leftOut, true);
+  assert.match(String(result.reason), TOO_MANY_RE);
+  assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "one");
+  const bare = setup();
+  writeFileSync(join(bare.worktree, "a.txt"), "changed!\n");
+  const none = await wip(bare, { ...TOO_MANY, separateRef: true });
+  assert.deepEqual([none.pushed, none.ref, none.leftOut], [true, null, true]);
+  assert.match(String(none.reason), TOO_MANY_RE);
+  assert.equal((await wip(bare, TOO_MANY)).pushed, false);
+});
+
+test("an ignored folder that holds a repo keeps no file from being saved, and git never enters it", async () => {
+  for (const separateRef of [true, false]) {
+    const { r, marker } = nestedRepo((at) => FILTER(at) + FSMONITOR(at));
+    writeFileSync(join(r.worktree, ".gitignore"), "sub/\n");
+    const result = await wip(r, { separateRef });
+    assert.equal(existsSync(marker), false);
+    assert.equal(result.pushed, true, String(result.reason));
+    assert.deepEqual([result.reason, result.leftOut], [null, false]);
+    assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "two");
+    assert.doesNotMatch(git(r.origin, "ls-tree", "-r", String(result.ref)), /sub/);
+  }
+});
+
+test("beside a nested repo with commands in its config the other files are saved and none of them runs", async () => {
+  for (const gitlink of [true, false]) {
+    const { r, marker, head } = nestedRepo((at) => FILTER(at) + FSMONITOR(at));
+    if (gitlink) gitlinkOnBranch(r, head);
+    const result = await wip(r, { separateRef: true });
+    assert.equal(existsSync(marker), false);
+    assert.equal(git(r.origin, "show", `${result.ref}:a.txt`), "two");
+    const tree = git(r.origin, "ls-tree", "-r", String(result.ref));
+    assert.equal(/^160000 commit [0-9a-f]+\tsub$/m.test(tree), gitlink);
+    assert.match(String(result.reason), /git dir of its own.*sub\/\.git/);
+  }
+});
+
+test("the worktree is saved as it stands: removed, replaced, executable, linked, and tracked although ignored", async () => {
+  const r = setup();
+  git(r.host, "checkout", "--quiet", "-b", "tmp", `refs/remotes/origin/${BRANCH}`);
+  mkdirSync(join(r.host, "dir"));
+  mkdirSync(join(r.host, "out"));
+  for (const path of ["dir/x", "gone", "file", "tool", "out/kept"])
+    writeFileSync(join(r.host, path), `${path}\n`);
+  writeFileSync(join(r.host, ".gitignore"), "out/\n*.log\n!keep.log\n");
+  git(r.host, "add", "-f", ".gitignore", "dir", "gone", "file", "tool", "out");
+  git(r.host, "commit", "--quiet", "-m", "files");
+  git(r.host, "push", "--quiet", "origin", `tmp:refs/heads/${BRANCH}`);
+  git(r.clone, "fetch", "--quiet", "origin");
+  git(r.worktree, "reset", "--quiet", "--hard", `refs/remotes/origin/${BRANCH}`);
+  const at = (path: string): string => join(r.worktree, path);
+  rmSync(at("gone"));
+  rmSync(at("file"));
+  mkdirSync(at("file"));
+  writeFileSync(at("file/in"), "in\n");
+  rmSync(at("dir"), { recursive: true });
+  symlinkSync("tool", at("dir"));
+  chmodSync(at("tool"), 0o755);
+  writeFileSync(at("out/kept"), "changed\n");
+  writeFileSync(at("out/new"), "ignored\n");
+  writeFileSync(at("a.log"), "ignored\n");
+  writeFileSync(at("keep.log"), "kept\n");
+  writeFileSync(at("na me\nč.txt"), "odd\n");
+  const result = await wip(r, { separateRef: true });
+  assert.equal(result.reason, null);
+  const listed = git(r.origin, "ls-tree", "-r", "-z", String(result.ref)).split("\0");
+  const tree = new Map(
+    listed.filter(Boolean).map((l) => l.split("\t").reverse()) as [string, string][],
+  );
+  assert.deepEqual([...tree.keys()].sort(), [
+    ".gitignore",
+    "a.txt",
+    "dir",
+    "file/in",
+    "keep.log",
+    "na me\nč.txt",
+    "out/kept",
+    "tool",
+  ]);
+  assert.match(tree.get("dir") as string, /^120000/);
+  assert.match(tree.get("tool") as string, /^100755/);
+  assert.equal(git(r.origin, "show", `${result.ref}:out/kept`), "changed");
+});
+
+test("commits that content of the clone keeps from being saved are told apart from a failed push", async () => {
+  const said: string[] = [];
+  const onCommitsLost = (why: string): void => void said.push(why);
+  const odd = setup();
+  unpushedCommit(odd, "b.txt");
+  symlinkSync("/etc", join(odd.clone, ".git", "objects", "zz"));
+  assert.equal((await wip(odd, { separateRef: true, onCommitsLost })).pushed, false);
+  assert.match(said.join(), /lead elsewhere/);
+  const large = setup();
+  unpushedCommit(large, "b.txt");
+  writeFileSync(join(large.worktree, "a.txt"), "x");
+  const files = await wip(large, {
+    separateRef: true,
+    onCommitsLost,
+    limits: { maxTotalBytes: 2 },
+  });
+  assert.equal(files.pushed, true);
+  assert.match(String(said[1]), /could not be read.*more than the 2 allowed/);
+  // A push that fails for any other reason says nothing of the kind.
+  const down = setup();
+  unpushedCommit(down, "b.txt");
+  writeFileSync(join(down.origin, "hooks", "update"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  assert.equal((await wip(down, { separateRef: true, onCommitsLost })).pushed, false);
+  assert.equal(said.length, 2);
+});
 
 test("a push GitHub refuses for a workflow file says so, however much else git printed", async () => {
   const r = setup();
@@ -1134,8 +1264,10 @@ test("a push GitHub refuses for a workflow file says so, however much else git p
     `#!/bin/sh\nfor i in 1 2 3 4 5; do echo "notice $i"; done\necho '${line}'\nexit 1\n`,
     { mode: 0o755 },
   );
-  const result = await wip(r, { separateRef: true });
+  const lost: string[] = [];
+  const result = await wip(r, { separateRef: true, onCommitsLost: (why) => lost.push(why) });
   assert.equal(result.pushed, false);
+  assert.equal(lost.length, 1);
   assert.match(String(result.reason), /refusing to allow.*workflows\/ci\.yml/);
   assert.match(String(result.reason), /the harness's token never may change \.github\/workflows/);
 });

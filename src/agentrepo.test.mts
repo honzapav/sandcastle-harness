@@ -20,8 +20,10 @@ import { test } from "node:test";
 import {
   AGENT_REPO_PATH,
   agentRepoConfig,
+  disarmAgentRepo,
   HOST_GIT_CONFIG,
   hostGitEnv,
+  mayHoldWork,
   prepareAgentRepo,
   scrubAgentRepo,
 } from "./agentrepo.mts";
@@ -269,6 +271,61 @@ test("scrub puts the clone's config back and keeps its worktrees", () => {
   assert.equal(git(["rev-parse", "--abbrev-ref", "HEAD"], tree), "batch");
   git(["fetch", "--quiet", "origin"], dir);
   assert.ok(!existsSync(marker));
+});
+
+/** A worktree of the clone where sandcastle makes them. */
+function batchWorktree(dir: string, name = "batch"): string {
+  const tree = join(dir, ".sandcastle", "worktrees", name);
+  git(["worktree", "add", "--quiet", "-b", name, tree, "refs/remotes/origin/main"], dir);
+  return tree;
+}
+
+test("a disarmed clone runs nothing of the agent's for a person who looks at it, and keeps files and commits", () => {
+  const { root, host } = makeHostRepo();
+  const dir = prepareAgentRepo(host, "main");
+  const gitDir = join(dir, ".git");
+  const tree = batchWorktree(dir);
+  const marker = join(root, "PWNED");
+  writeFileSync(join(tree, "work.txt"), "work\n");
+  // A repo inside the clone, as a submodule in its index: git runs git in it.
+  const inner = join(dir, "inner");
+  git(["init", "--quiet", inner], root);
+  const commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet"];
+  git([...commit, "--allow-empty", "-m", "inner"], inner);
+  git(["config", "core.fsmonitor", `touch ${marker}`], inner);
+  const sha = git(["rev-parse", "HEAD"], inner);
+  git(["update-index", "--add", "--cacheinfo", `160000,${sha},inner`], dir);
+  // The worktree reads its config from a git dir of the agent's.
+  const elsewhere = join(root, "elsewhere");
+  git(["init", "--quiet", elsewhere], root);
+  git(["config", "core.fsmonitor", `touch ${marker}`], elsewhere);
+  writeFileSync(join(gitDir, "worktrees", "batch", "commondir"), `${join(elsewhere, ".git")}\n`);
+  git(["config", "core.fsmonitor", `touch ${marker}`], dir);
+  plantHook(gitDir, "post-index-change", marker);
+  rmSync(marker, { force: true });
+
+  disarmAgentRepo(host);
+
+  for (const cwd of [dir, tree]) git(["status"], cwd);
+  assert.ok(!existsSync(marker));
+  assert.equal(readFileSync(join(tree, "work.txt"), "utf8"), "work\n");
+  git(["fetch", "--quiet", dir, "batch"], host);
+});
+
+test("a clone may hold work when it has a worktree or a commit origin lacks, and one that was never made has none", () => {
+  const { host } = makeHostRepo();
+  assert.equal(mayHoldWork(host), false);
+  const dir = prepareAgentRepo(host, "main");
+  assert.equal(mayHoldWork(host), false);
+  const tree = batchWorktree(dir);
+  assert.equal(mayHoldWork(host), true);
+  const commit = ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet"];
+  git([...commit, "--allow-empty", "-m", "work"], tree);
+  git(["worktree", "remove", tree], dir);
+  assert.equal(mayHoldWork(host), true);
+  git(["push", "--quiet", "origin", "batch"], dir);
+  git(["fetch", "--quiet", "origin"], dir);
+  assert.equal(mayHoldWork(host), false);
 });
 
 test("scrub without a clone does nothing", () => {

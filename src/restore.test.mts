@@ -411,6 +411,8 @@ test("a backup that was laid back and is not proven on origin stays with its con
   assert.deepEqual(settle(s, [ref]), { landed: [], takenOver: [ref], kept: [] });
   assert.equal(git(s.origin, "rev-parse", `${ref}^`), before);
   assert.equal(git(s.origin, "show", `${ref}:new.txt`), "new");
+  // Nor an older one that this backup did not hold.
+  git(s.origin, "update-ref", `refs/heads/sandcastle-wip/r6/1/${BRANCH}`, before);
   assert.deepEqual(restore(s.clone("r8")), { restored: undefined, log: "" });
 });
 

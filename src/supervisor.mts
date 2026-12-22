@@ -223,9 +223,10 @@ const LOG_PRUNE_BUDGET_MS = 30_000;
 /** Tries of the sandbox's services before a numbered run starts, and the time between them. */
 const STARTUP_PROBES = 3;
 const STARTUP_PROBE_GAP_MS = 5_000;
-/** Tries to save the work in the clone before it would be made anew, and the time between them. */
-const SAVE_TRIES = 3;
-const SAVE_GAP_MS = 60_000;
+/** Waits before the work in the clone is tried to be saved again, in minutes. */
+const SAVE_RETRIES_MIN = [5, 10, 20];
+/** The longest reset a numbered run waits for to finish a PR; the Dispatcher stops a run after 12 hours. */
+const FINISH_WAIT_MS = 10 * 3_600_000;
 
 function log(message: string): void {
   console.log(`[loop ${new Date().toISOString()}] ${secretFree(message)}`);
@@ -1395,6 +1396,9 @@ export async function runSupervisor(
       onPushed: (ref, sha) => {
         savedWork = { ref, sha };
       },
+      onCommitsLost: (why) => {
+        commitsLost = why;
+      },
       agentStopped: leftWorkStopped,
     });
   };
@@ -1413,33 +1417,56 @@ export async function runSupervisor(
   // interactive loop looks only after a call that ran out of time.
   let unsaved = report.active;
 
+  // Why commits of the clone cannot be saved whatever is tried, set by a push of left work.
+  let commitsLost: string | undefined;
+  // Files of earlier calls that could not be saved and are gone with their clone.
+  const lostFiles = new Set<string>();
+
   // Before the clone is made anew: what is left in it goes to the run's
-  // separate branch, for the next call to go on from. A clone whose work is
-  // not all on origin is not touched any more.
+  // separate branch, for the next call to go on from. Files that cannot be
+  // taken are named and the run goes on; a clone whose commits are not on
+  // origin is not touched any more.
   async function saveCloneWork(): Promise<void> {
     if (!inContainer || !unsaved || !pushLeftWork) return;
     savedWork = undefined;
-    const save = () => keepLeftWork(() => pushLeft("interrupted-call"));
+    const result = await saveUntilPushed();
+    if (commitsLost !== undefined) await endKeepingClone(commitsLost);
+    if (result?.pushed === false) await endKeepingClone(result.reason, "environment");
+    unsaved = false;
+    if (result?.leftOut && result.reason) {
+      lostFiles.add(result.reason);
+      log(`Files a call left in the clone of ${branch} are not saved: ${result.reason}.`);
+    }
+    if (!savedWork) return;
+    interrupted = savedWork;
+    // What was left out goes with this clone: a later one has nothing to keep for it.
+    strandedWip = result ? { ...result, leftOut: false } : undefined;
+  }
+  async function saveUntilPushed(): Promise<WipResult | null> {
+    const save = () => {
+      commitsLost = undefined;
+      return keepLeftWork(() => pushLeft("interrupted-call"));
+    };
     let result = await save();
-    for (let attempt = 1; result?.pushed === false && attempt < SAVE_TRIES; attempt++) {
-      await wait(SAVE_GAP_MS);
+    for (const minutes of SAVE_RETRIES_MIN) {
+      const waitMs = minutes * 60_000;
+      if (result?.pushed !== false || commitsLost !== undefined || now() + waitMs >= deadline)
+        break;
+      log(`Trying to save the work in the clone again in ${minutes} minutes.`);
+      await wait(waitMs);
       await haltIfEnding();
       result = await save();
     }
-    if (result && (!result.pushed || result.leftOut)) await endKeepingClone(result);
-    unsaved = false;
-    if (!savedWork) return;
-    interrupted = savedWork;
-    strandedWip = result ?? undefined;
+    return result;
   }
-  async function endKeepingClone({ reason }: WipResult): Promise<never> {
+  async function endKeepingClone(why: string | null, fault?: RunFault): Promise<never> {
     const worktree = worktreeOf(runClone, branch);
     const kept = existsSync(worktree) ? worktree : runClone;
-    const end = `stopped, the work in the run's clone could not be saved whole (${secretFree(reason ?? "no reason given")}); it is kept in ${kept}${report.active ? `, and in ${KEPT_DIR}/${paths.runId} once \`cleanup --orphans\` ran` : ""}`;
+    const end = `stopped, the work in the run's clone could not be saved (${secretFree(why ?? "no reason given")}); it is on this machine in ${kept}, which \`cleanup --orphans\` moves to ${KEPT_DIR}`;
     const message = `The run ends before its clone is made anew: ${end}.`;
     log(message);
     await notifier.send("stopped", message, lastRunId);
-    await finishLoop(end, lastRunId, false, "environment");
+    await finishLoop(end, lastRunId, false, fault);
     return exit(1);
   }
   const pushLeft = (backup?: BackupKind): Promise<WipResult> =>
@@ -1500,11 +1527,11 @@ export async function runSupervisor(
     return other ? `${other[0] || "an unknown account"} pushed to it, not the agent's` : undefined;
   }
 
-  function deleteBackups(refs: string[]): void {
+  function deleteBackups(refs: string[], holder = branch): void {
     for (const ref of refs) {
       try {
         ghBatch(["api", "--method", "DELETE", `repos/{owner}/{repo}/git/refs/heads/${ref}`]);
-        log(`Origin's ${branch} holds the work saved on ${ref}; that branch is deleted.`);
+        log(`Origin's ${holder} holds the work saved on ${ref}; that branch is deleted.`);
       } catch (e) {
         log(`Could not delete ${ref}: ${(e as Error).message}`);
       }
@@ -1519,6 +1546,24 @@ export async function runSupervisor(
     const refs = laidBack;
     laidBack = [];
     if (refs.length > 0) settleWork(refs, !(report.active ? leftInClone : mayHaveLeftWork()));
+  }
+
+  // Right after a save: an earlier backup of this run goes once the new one is
+  // seen on origin to hold all of it.
+  function dropSuperseded(newer: string): void {
+    const own = `sandcastle-wip/${paths.runId}/`;
+    const older = laidBack.filter((ref) => ref !== newer && ref.startsWith(own));
+    if (older.length === 0) return;
+    try {
+      const settle = deps.settleBackups ?? settleBackups;
+      const { landed } = settle({ hostRepo: repoRoot, branch: newer, refs: older, retire: false });
+      deleteBackups(landed, newer);
+      laidBack = laidBack.filter((ref) => !landed.includes(ref));
+    } catch (e) {
+      log(
+        `Could not compare ${older.join(", ")} with ${newer}: ${secretFree((e as Error).message)}`,
+      );
+    }
   }
 
   function settleWork(refs: string[], retire: boolean): void {
@@ -1823,6 +1868,17 @@ export async function runSupervisor(
     return exit(0);
   }
 
+  /** The reset is too far away to wait for, and no other run would finish the PR. */
+  async function endForAPerson(notify: Notify): Promise<never> {
+    await haltIfEnding();
+    const pr = batchPr ? `PR #${batchPr.number}` : `the PR of ${branch}`;
+    const end = `stopped, every Claude account is out until ${at(pool.nearestReset())} and no issue of ${branch} is left that another run would be started for: a person has to finish the review and the fixes of ${pr}`;
+    log(`${end}.`);
+    await notify("stopped", end);
+    await finishLoop(end, lastRunId);
+    return exit(1);
+  }
+
   /** An account whose request the API only turned away is no account limit. */
   const farFromReset = (): boolean =>
     !pool.someBusy() && pool.nearestReset() - now() > config.accountWaitMinutes * 60_000;
@@ -1842,6 +1898,7 @@ export async function runSupervisor(
       .join("; ");
     if (report.active && farFromReset()) {
       if (anotherRunComesBack()) await endAtAccountLimit(out, notify);
+      if (pool.nearestReset() - now() > FINISH_WAIT_MS) await endForAPerson(notify);
       log(
         `The nearest reset is more than ${config.accountWaitMinutes} minutes away, but no issue of ${branch} is left that another run would be started for: this run waits and finishes the work itself.`,
       );
@@ -2745,6 +2802,7 @@ export async function runSupervisor(
       log(
         `Work on ${branch} was left; it is on origin, branch ${result.ref}${result.commit ? ` (commit ${result.commit} holds what was not committed and has not been through the gate)` : ""}.${result.reason ? ` ${result.reason}.` : ""}`,
       );
+      dropSuperseded(result.ref);
       return result;
     }
     if (!result.pushed) log(`Work on ${branch} may be left and was not pushed: ${result.reason}`);
@@ -2757,10 +2815,24 @@ export async function runSupervisor(
     leftInClone =
       left !== null &&
       !(left.pushed && !left.leftOut && (left.ref === null || left.ref === branch));
-    if (!strandedWip) return left;
-    if (left === null || (left.pushed && !left.leftOut && left.ref === null)) return strandedWip;
+    if (!strandedWip) return withLostFiles(left);
+    if (left === null || (left.pushed && !left.leftOut && left.ref === null))
+      return withLostFiles(strandedWip);
     const earlier = `work of an earlier call of the run is on ${strandedWip.ref}`;
-    return { ...left, reason: left.reason ? `${left.reason}; ${earlier}` : earlier };
+    return withLostFiles({ ...left, reason: alsoSaying(left.reason, earlier) });
+  }
+  const alsoSaying = (reason: string | null, more: string): string =>
+    reason ? `${reason}; ${more}` : more;
+
+  function withLostFiles(wip: WipResult | null): WipResult | null {
+    const gone = [...lostFiles].filter((why) => !wip?.reason?.includes(why));
+    if (gone.length === 0) return wip;
+    const nothing = { pushed: true, commit: null, ref: null, reason: null, leftOut: false };
+    const { reason, ...rest } = wip ?? nothing;
+    return {
+      ...rest,
+      reason: alsoSaying(reason, `not saved from earlier calls: ${gone.join("; ")}`),
+    };
   }
 
   async function pushStoppedWork(): Promise<WipResult> {

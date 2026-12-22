@@ -28,12 +28,13 @@ function fakeGh(answers: [string, Answer][]): {
   calls: string[][];
 } {
   const calls: string[][] = [];
+  // A PR with changes, unless the test says otherwise.
+  const files = answers.filter(([prefix]) => prefix.includes("changedFiles"));
+  const table = [...files, ["pr view 9 --json changedFiles", "1"] as [string, Answer], ...answers];
   const gh = (args: string[]): string => {
     calls.push(args);
     const joined = args.join(" ");
-    const hit = answers.find(([prefix]) => joined.startsWith(prefix));
-    // A PR with changes, unless the test says otherwise.
-    if (joined.includes("--json changedFiles") && !hit?.[0].includes("changedFiles")) return "1";
+    const hit = table.find(([prefix]) => joined.startsWith(prefix));
     if (!hit) throw new Error(`unexpected gh ${joined}`);
     const answer = hit[1];
     if (answer instanceof Error) throw answer;

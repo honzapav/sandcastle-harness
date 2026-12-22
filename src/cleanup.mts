@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { activeRuns } from "./active-runs.mts";
+import { disarmAgentRepo, mayHoldWork } from "./agentrepo.mts";
 import type { DockerExec } from "./egress.mts";
 import { type HostPostStopResult, type HostPostStopState, hostPostStopState } from "./host.mts";
 import { LOGS_DIR } from "./logs.mts";
@@ -522,9 +523,8 @@ export interface CleanupDeps {
    */
   keepRunDir?: string;
   /**
-   * The run's clone is moved to KEPT_DIR when its result says
-   * that work in it did not get to origin (`cleanup --orphans`, which nobody
-   * looks at before the folder is gone).
+   * The run's clone is moved to KEPT_DIR when work in it may not have got to
+   * origin (`cleanup --orphans`: nobody looks before the folder is gone).
    */
   keepUnsavedWork?: boolean;
   /** The shared clone the runs were started in. */
@@ -1040,23 +1040,44 @@ function removeGhDir({ project, id, paths, deps, result }: Work): void {
   );
 }
 
-/** Moves the clone of a run whose work is not all on origin out of its folder; false when that failed. */
-function moveUnsavedWork({ id, paths, deps, result }: Work): boolean {
+/** Whether the run's clone holds work origin lacks: what its result says, or without one a look at the clone. */
+function holdsWork({ paths, deps }: Work): boolean {
+  const { wip } =
+    readJsonFile<{ wip?: WipResult | null }>(runFile(deps.repoRoot, paths, RESULT_FILE)) ?? {};
+  if (wip === undefined) return mayHoldWork(deps.repoRoot, paths.agentRepo);
+  return wip !== null && (!wip.pushed || wip.leftOut);
+}
+
+/** The first of `kept/<id>`, `kept/<id>-2`, ... that is not taken. */
+function freeKeptDir(repoRoot: string, id: string): string {
+  let dir = `${KEPT_DIR}/${id}`;
+  for (let n = 2; existsSync(join(repoRoot, dir)); n++) dir = `${KEPT_DIR}/${id}-${n}`;
+  return dir;
+}
+
+/**
+ * Moves the clone of a run whose work is not all on origin out of its folder,
+ * without what the agent could make git run there. False when it had to stay.
+ */
+function moveUnsavedWork(work: Work): boolean {
+  const { id, paths, deps, result } = work;
   const clone = join(deps.repoRoot, paths.agentRepo);
-  const wip = readJsonFile<{ wip?: WipResult | null }>(
-    runFile(deps.repoRoot, paths, RESULT_FILE),
-  )?.wip;
-  if (!wip || (wip.pushed && !wip.leftOut) || !existsSync(clone)) return true;
-  const kept = `${KEPT_DIR}/${id}`;
-  attempt(
-    result,
-    `clone ${paths.agentRepo}: its work is not all on origin, moved to ${kept}`,
-    () => {
-      mkdirSync(join(deps.repoRoot, KEPT_DIR), { recursive: true });
-      renameSync(clone, join(deps.repoRoot, kept));
-    },
-  );
-  return !existsSync(clone);
+  try {
+    if (!existsSync(clone) || !holdsWork(work)) return true;
+    disarmAgentRepo(deps.repoRoot, paths.agentRepo);
+    const kept = freeKeptDir(deps.repoRoot, id);
+    mkdirSync(join(deps.repoRoot, KEPT_DIR), { recursive: true });
+    renameSync(clone, join(deps.repoRoot, kept));
+    result.removed.push(
+      `clone ${paths.agentRepo}: its work may not all be on origin, moved to ${kept}`,
+    );
+    return true;
+  } catch (e) {
+    result.left.push(
+      `clone ${paths.agentRepo}: its work may not all be on origin and it was not moved: ${reason(e)}`,
+    );
+    return false;
+  }
 }
 
 function removeRunDir(work: Work): void {
