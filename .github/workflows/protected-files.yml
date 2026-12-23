@@ -16,5 +16,6 @@ jobs:
     name: Guard
     permissions:
       contents: read
+      actions: read # only the recipe's Revoke approval job: the workflow run on the PR's previous head
       pull-requests: write # only the recipe's Revoke approval job uses it
-    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@fa3e476101612d55a0769530f6c9bec9b5bf2699 # v1.2.0
+    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@ce87b0b4bb8ceeafaa9693342543dfe43f130124 # v1.6.0
